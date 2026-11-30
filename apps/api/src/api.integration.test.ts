@@ -6,6 +6,8 @@
  * (CI service container or local dev). Skipped otherwise.
  */
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
@@ -137,7 +139,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     for (const [suffix, group] of [
       ['platform', 'np_platform_rw'], ['iam', 'np_iam_rw'], ['audit', 'np_audit_reader'], ['relay', 'np_audit_relay'],
       ['registry', 'np_registry_rw'], ['citizen', 'np_citizen_rw'], ['org', 'np_org_rw'], ['intake', 'np_intake_rw'], ['case', 'np_case_rw'],
-      ['accountability', 'np_accountability_rw']
+      ['accountability', 'np_accountability_rw'], ['media', 'np_media_rw'], ['notify', 'np_notify_rw'], ['consent', 'np_consent_rw'], ['appeal', 'np_appeal_rw']
     ]) {
       await admin.query(`CREATE ROLE np_t_${suffix}_${tag} LOGIN PASSWORD '${loginPw}' IN ROLE ${group}`);
     }
@@ -169,8 +171,9 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
       NODE_ENV: 'test', LOG_LEVEL: (process.env.TEST_LOG_LEVEL as string) ?? 'fatal', PUBLIC_ORIGIN: 'http://localhost:5173', COOKIE_SECURE: 'false',
       DATABASE_URL_PLATFORM: roleUrl('platform'), DATABASE_URL_IAM: roleUrl('iam'), DATABASE_URL_AUDIT: roleUrl('audit'), DATABASE_URL_REGISTRY: roleUrl('registry'),
       DATABASE_URL_CITIZEN: roleUrl('citizen'), DATABASE_URL_ORG: roleUrl('org'), DATABASE_URL_INTAKE: roleUrl('intake'), DATABASE_URL_CASE: roleUrl('case'),
-      DATABASE_URL_ACCOUNTABILITY: roleUrl('accountability'),
-      FIELD_ENCRYPTION_KEYS: `v1:${ring.keys.get('v1')!.toString('base64')}`, FIELD_ENCRYPTION_ACTIVE_KEY: 'v1'
+      DATABASE_URL_ACCOUNTABILITY: roleUrl('accountability'), DATABASE_URL_MEDIA: roleUrl('media'), DATABASE_URL_NOTIFY: roleUrl('notify'), DATABASE_URL_CONSENT: roleUrl('consent'), DATABASE_URL_APPEAL: roleUrl('appeal'),
+      FIELD_ENCRYPTION_KEYS: `v1:${ring.keys.get('v1')!.toString('base64')}`, FIELD_ENCRYPTION_ACTIVE_KEY: 'v1',
+      MEDIA_DIR: mkdtempSync(path.join(tmpdir(), 'np-media-'))
     });
     const log = createLogger('api-test', cfg.LOG_LEVEL);
     pools = createPools(cfg, log);
@@ -190,7 +193,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     if (pools) await closePools(pools);
     await relayPool?.end();
     await admin.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
-    for (const s of ['platform', 'iam', 'audit', 'relay', 'registry', 'citizen', 'org', 'intake', 'case', 'accountability']) await admin.query(`DROP ROLE IF EXISTS np_t_${s}_${tag}`);
+    for (const s of ['platform', 'iam', 'audit', 'relay', 'registry', 'citizen', 'org', 'intake', 'case', 'accountability', 'media', 'notify', 'consent', 'appeal']) await admin.query(`DROP ROLE IF EXISTS np_t_${s}_${tag}`);
     await admin.end();
   });
 
@@ -832,6 +835,98 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     expect((await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${mine.json().id}`, headers: { cookie: me.cookie } })).json()).toMatchObject({ subject: 'Road pothole', timeline: [{ status: 'NEW' }] });
     expect((await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${mine.json().id}`, headers: { cookie: other.cookie } })).json().error.code).toBe('NP-INTAKE-0001');
     expect((await app.inject({ method: 'GET', url: '/api/v1/citizen/grievances' })).json().error.code).toBe('NP-CIT-0008');
+    await rl.end();
+  });
+
+  it('F07 evidence: checks, strips metadata, encrypts, attaches, and opens only through short-lived signed links', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username IN ('dm1', 'clerk1')`);
+    const dm = await signIn('dm1');
+    async function citizenSession(mobile: string) {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp: otpSender.sent.get(`+91${mobile}`)! } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    }
+    const me = await citizenSession('9123451001');
+    const other = await citizenSession('9123451002');
+    const g = (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers: me, payload: { nodeId: 'SUB_A', subject: 'Garbage dump', description: 'Uncollected for a week.', complainant: { type: 'CITIZEN' } } })).json();
+
+    // A small JPEG carrying an EXIF segment with a GPS marker and a comment.
+    const seg = (marker: number, data: Buffer) => { const h = Buffer.alloc(4); h.writeUInt16BE(0xff00 | marker); h.writeUInt16BE(data.length + 2, 2); return Buffer.concat([h, data]); };
+    const jpeg = Buffer.concat([
+      Buffer.from([0xff, 0xd8]), seg(0xe0, Buffer.from('JFIF\0\x01\x01\0\0\x01\0\x01\0\0', 'latin1')),
+      seg(0xe1, Buffer.from('Exif\0\0GPSLatitude 28.47N', 'latin1')), seg(0xfe, Buffer.from('owner Ramesh', 'latin1')),
+      seg(0xdb, Buffer.alloc(67, 1)), Buffer.from([0xff, 0xda, 0x00, 0x08, 1, 1, 0, 0, 0x3f, 0]), Buffer.from([0x12, 0x34, 0x56]), Buffer.from([0xff, 0xd9])
+    ]);
+    const declare = (headers: Record<string, string>, body: object) => app.inject({ method: 'POST', url: '/api/v1/media/uploads', headers, payload: body });
+    const put = (id: string, headers: Record<string, string>, mime: string, bytes: Buffer) =>
+      app.inject({ method: 'PUT', url: `/api/v1/media/uploads/${id}`, headers: { ...headers, 'content-type': mime }, payload: bytes });
+
+    // Type and size rules at declaration.
+    expect((await declare(me, { mime: 'application/zip', size: 10 })).json().error.code).toBe('NP-MEDIA-0002');
+    expect((await declare(me, { mime: 'image/jpeg', size: 200 * 1024 * 1024 })).json().error.code).toBe('NP-MEDIA-0003');
+
+    // Upload: metadata is stripped, content hashed, stored encrypted.
+    const up = (await declare(me, { mime: 'image/jpeg', size: jpeg.length })).json();
+    expect((await put(up.id, other, 'image/jpeg', jpeg)).json().error.code).toBe('NP-MEDIA-0001'); // not the uploader
+    const done = await put(up.id, me, 'image/jpeg', jpeg);
+    expect(done.statusCode, done.body).toBe(200);
+    expect(done.json()).toMatchObject({ status: 'READY', metadataStripped: true });
+    expect(done.json().size).toBeLessThan(jpeg.length);
+    expect((await put(up.id, me, 'image/jpeg', jpeg)).json().error.code).toBe('NP-MEDIA-0007'); // only once
+
+    // Content must match the declared type; the EICAR test signature is refused.
+    const fake = (await declare(me, { mime: 'image/png', size: jpeg.length })).json();
+    expect((await put(fake.id, me, 'image/png', jpeg)).json().error.code).toBe('NP-MEDIA-0004');
+    const eicarBytes = Buffer.concat([jpeg.subarray(0, 20), Buffer.from('X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*', 'latin1'), jpeg.subarray(20)]);
+    const bad = (await declare(me, { mime: 'image/jpeg', size: eicarBytes.length })).json();
+    expect((await put(bad.id, me, 'image/jpeg', eicarBytes)).json().error.code).toBe('NP-MEDIA-0005');
+    expect((await rl.query('SELECT status FROM media.objects WHERE id = $1', [bad.id])).rows[0].status).toBe('INFECTED');
+
+    // Attach to own complaint only; another citizen cannot attach to it.
+    expect((await app.inject({ method: 'POST', url: `/api/v1/intake/grievances/${g.id}/evidence`, headers: me, payload: { mediaId: up.id } })).statusCode).toBe(200);
+    const theirs = (await declare(other, { mime: 'image/jpeg', size: jpeg.length })).json();
+    await put(theirs.id, other, 'image/jpeg', jpeg);
+    expect((await app.inject({ method: 'POST', url: `/api/v1/intake/grievances/${g.id}/evidence`, headers: other, payload: { mediaId: theirs.id } })).json().error.code).toBe('NP-MEDIA-0008');
+
+    // The filer, and staff with view rights in the area, get a signed link; the file opens clean; others see "not found".
+    const view = (await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${g.id}`, headers: { cookie: me.cookie } })).json();
+    expect(view.evidence).toEqual([expect.objectContaining({ id: up.id, mime: 'image/jpeg', byOffice: false })]);
+    const link = (await app.inject({ method: 'POST', url: `/api/v1/media/${up.id}/link`, headers: me, payload: {} })).json();
+    const file = await app.inject({ method: 'GET', url: link.url });
+    expect(file.statusCode).toBe(200);
+    expect(file.headers['content-type']).toBe('image/jpeg');
+    expect(file.rawPayload.includes(Buffer.from('GPSLatitude'))).toBe(false);
+    expect(file.rawPayload.includes(Buffer.from('Ramesh'))).toBe(false);
+    expect(file.rawPayload.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
+    expect((await call(dm, 'POST', `/api/v1/media/${up.id}/link`, {})).statusCode).toBe(200);
+    expect((await app.inject({ method: 'POST', url: `/api/v1/media/${up.id}/link`, headers: other, payload: {} })).json().error.code).toBe('NP-MEDIA-0001');
+    expect((await app.inject({ method: 'GET', url: link.url.replace(/sig=[^&]+/, 'sig=forged') })).json().error.code).toBe('NP-MEDIA-0006');
+    expect((await app.inject({ method: 'GET', url: link.url.replace(/exp=\d+/, 'exp=1000') })).json().error.code).toBe('NP-MEDIA-0006');
+    // Encrypted at rest: the stored bytes are not the image.
+    expect((await rl.query('SELECT key_enc IS NOT NULL AS k, sha256 IS NOT NULL AS h FROM media.objects WHERE id = $1', [up.id])).rows[0]).toEqual({ k: true, h: true });
+
+    // Anonymous: photos only, attached with the receipt plus the one-time upload token.
+    const anon = (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', payload: { nodeId: 'SUB_A', subject: 'Illegal dumping', description: 'Truck dumps waste at night.', complainant: { type: 'ANONYMOUS' } } })).json();
+    expect((await declare({}, { mime: 'application/pdf', size: 100 })).json().error.code).toBe('NP-MEDIA-0009');
+    const au = (await declare({}, { mime: 'image/jpeg', size: jpeg.length })).json();
+    expect(au.uploadToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect((await put(au.id, { 'x-upload-token': au.uploadToken }, 'image/jpeg', jpeg)).statusCode).toBe(200);
+    const attach = (secret?: string) => app.inject({ method: 'POST', url: `/api/v1/intake/grievances/${anon.id}/evidence`, headers: { 'x-upload-token': au.uploadToken }, payload: { mediaId: au.id, ...(secret ? { receiptSecret: secret } : {}) } });
+    expect((await attach('A'.repeat(43))).json().error.code).toBe('NP-MEDIA-0008');
+    expect((await attach(anon.receiptSecret)).statusCode).toBe(200);
+    const track = (await app.inject({ method: 'POST', url: '/api/v1/receipts/lookup', payload: { secret: anon.receiptSecret } })).json();
+    expect(track.evidence).toHaveLength(1);
+    expect((await app.inject({ method: 'POST', url: `/api/v1/media/${au.id}/link`, payload: { receiptSecret: anon.receiptSecret } })).statusCode).toBe(200);
+
+    // Staff detail lists the evidence; closure proof is staff-only.
+    expect((await call(dm, 'GET', `/api/v1/intake/grievances/${g.id}`)).json().evidence).toHaveLength(1);
+    expect((await declare(me, { mime: 'image/jpeg', size: 10, purpose: 'CLOSURE_PROOF' })).json().error.code).toBe('NP-MEDIA-0008');
+    const proof = (await call(dm, 'POST', '/api/v1/media/uploads', { mime: 'image/png', size: 100, purpose: 'CLOSURE_PROOF' })).json();
+    expect(proof.uploadToken).toBeUndefined();
     await rl.end();
   });
 

@@ -57,7 +57,11 @@ const OUTBOXES = [
   { source: 'org', table: 'org.audit_outbox' },
   { source: 'intake', table: 'intake.audit_outbox' },
   { source: 'case', table: '"case".audit_outbox' },
-  { source: 'accountability', table: 'accountability.audit_outbox' }
+  { source: 'accountability', table: 'accountability.audit_outbox' },
+  { source: 'media', table: 'media.audit_outbox' },
+  { source: 'notify', table: 'notify.audit_outbox' },
+  { source: 'consent', table: 'consent.audit_outbox' },
+  { source: 'appeal', table: 'appeal.audit_outbox' }
 ] as const;
 
 /**

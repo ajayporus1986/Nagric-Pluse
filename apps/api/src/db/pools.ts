@@ -22,6 +22,10 @@ export interface Pools {
   intake: pg.Pool;
   case: pg.Pool;
   accountability: pg.Pool;
+  media: pg.Pool;
+  notify: pg.Pool;
+  consent: pg.Pool;
+  appeal: pg.Pool;
 }
 
 /** Creates one pool with safe defaults and error logging. */
@@ -54,7 +58,11 @@ export function createPools(cfg: Config, log: Logger): Pools {
     org: makePool('org', cfg.db.org, cfg, log),
     intake: makePool('intake', cfg.db.intake, cfg, log),
     case: makePool('case', cfg.db.case, cfg, log),
-    accountability: makePool('accountability', cfg.db.accountability, cfg, log)
+    accountability: makePool('accountability', cfg.db.accountability, cfg, log),
+    media: makePool('media', cfg.db.media, cfg, log),
+    notify: makePool('notify', cfg.db.notify, cfg, log),
+    consent: makePool('consent', cfg.db.consent, cfg, log),
+    appeal: makePool('appeal', cfg.db.appeal, cfg, log)
   };
 }
 

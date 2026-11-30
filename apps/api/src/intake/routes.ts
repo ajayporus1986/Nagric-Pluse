@@ -251,6 +251,16 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
     }
   );
 
+  /** Files attached to a complaint that have passed checks (F07). Opened through POST /media/:id/link. */
+  async function evidenceOf(grievanceId: string) {
+    const m = await query<{ id: string; purpose: string; mime: string; size: number; ready_at: string; owner_kind: string }>(
+      pools.intake,
+      `SELECT id, purpose, mime, size, ready_at, owner_kind FROM media.objects WHERE grievance_id = $1 AND status = 'READY' ORDER BY ready_at`,
+      [grievanceId]
+    );
+    return m.rows.map((x) => ({ id: x.id, purpose: x.purpose, mime: x.mime, size: x.size, addedAt: x.ready_at, byOffice: x.owner_kind === 'STAFF' }));
+  }
+
   /** Status timeline and closure-confirmation state shown to the filer (citizen or receipt holder). */
   async function publicView(grievanceId: string) {
     const g = await query<{
@@ -268,12 +278,14 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
     );
     const node = policy.node(row.node_id);
     const c = cc.rows[0];
+    const ev2 = await evidenceOf(grievanceId);
     return {
       id: row.id, referenceCode: row.reference_code, subject: row.subject, status: row.status, complainantType: row.complainant_type,
       area: { id: node.id, nameEn: node.nameEn, nameHi: node.nameHi },
       createdAt: row.created_at, slaDueAt: row.sla_due_at, resolvedAt: row.resolved_at, hasService: Boolean(row.service_id),
       timeline: ev.rows.map((e) => ({ status: e.to_status, at: e.created_at })),
-      closure: c ? { windowExpiresAt: c.window_expires_at, confirmed: c.confirmed, autoClosed: c.auto_closed } : null
+      closure: c ? { windowExpiresAt: c.window_expires_at, confirmed: c.confirmed, autoClosed: c.auto_closed } : null,
+      evidence: ev2
     };
   }
 
@@ -398,6 +410,7 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
         subject: row.subject, description: row.description, summaryScrubbed: row.summary_scrubbed, areaUnsure: row.area_unsure, locale: row.locale, status: row.status, subtype: row.subtype,
         slaDays: row.sla_days, slaDueAt: row.sla_due_at, createdAt: row.created_at, updatedAt: row.updated_at, resolvedAt: row.resolved_at,
         departments: departments.rows.map((d) => ({ entityId: d.entity_id, isPrimary: d.is_primary, nameEn: d.name_en, nameHi: d.name_hi })),
+        evidence: await evidenceOf(req.params.id),
         events: events.rows.map((e) => ({
           id: e.id, fromStatus: e.from_status, toStatus: e.to_status, note: e.note, actorUserId: e.actor_user_id, createdAt: e.created_at
         }))

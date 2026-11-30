@@ -70,6 +70,8 @@ export interface AppDeps {
   ring: KeyRing;
   /** Chosen once at startup from SMS_PROVIDER; injectable so tests can capture OTPs instead of sending them. */
   otpSender: OtpSender;
+  /** Virus scanner for uploads; chosen from MEDIA_SCANNER when not injected (tests inject one). */
+  scanner?: import('../media/scanner.js').Scanner;
 }
 
 /** Fastify instance with the zod type provider, as passed to route modules. */

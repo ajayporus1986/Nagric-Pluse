@@ -29,6 +29,10 @@ x-db-urls: &db-urls
   DATABASE_URL_INTAKE: postgres://np_intake:${NP_DB_PASSWORD_INTAKE:?}@db:5432/nagrik_pulse
   DATABASE_URL_CASE: postgres://np_case:${NP_DB_PASSWORD_CASE:?}@db:5432/nagrik_pulse
   DATABASE_URL_ACCOUNTABILITY: postgres://np_accountability:${NP_DB_PASSWORD_ACCOUNTABILITY:?}@db:5432/nagrik_pulse
+  DATABASE_URL_MEDIA: postgres://np_media:${NP_DB_PASSWORD_MEDIA:?}@db:5432/nagrik_pulse
+  DATABASE_URL_NOTIFY: postgres://np_notify:${NP_DB_PASSWORD_NOTIFY:?}@db:5432/nagrik_pulse
+  DATABASE_URL_CONSENT: postgres://np_consent:${NP_DB_PASSWORD_CONSENT:?}@db:5432/nagrik_pulse
+  DATABASE_URL_APPEAL: postgres://np_appeal:${NP_DB_PASSWORD_APPEAL:?}@db:5432/nagrik_pulse
 
 services:
   db:
