@@ -1,7 +1,7 @@
 /** Unit tests for password hashing, field encryption and TOTP. */
 import { randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { buildKeyRing, decryptField, encryptField, hashPassword, passwordProblems, verifyPassword } from './crypto.js';
+import { buildKeyRing, citizenLookupKey, decryptField, encryptField, hashPassword, lookupHash, passwordProblems, sha256, verifyPassword } from './crypto.js';
 import { base32Decode, base32Encode, totpAt, verifyTotp } from './totp.js';
 
 const key = () => randomBytes(32).toString('base64');
@@ -72,5 +72,28 @@ describe('TOTP', () => {
     expect(verifyTotp(secret, totpAt(secret, now - 90_000), now, null)).toBeNull();
     expect(verifyTotp(secret, '12345', now, null)).toBeNull();
     expect(verifyTotp(secret, 'abcdef', now, null)).toBeNull();
+  });
+});
+
+describe('citizen lookup hashes', () => {
+  const ring = buildKeyRing([`v1:${randomBytes(32).toString('base64')}`], 'v1');
+
+  it('are keyed: not a plain SHA-256, and different under a different key', () => {
+    const k1 = citizenLookupKey(undefined, ring);
+    const k2 = citizenLookupKey(randomBytes(32).toString('base64'), ring);
+    const h1 = lookupHash(k1, 'mobile', '9876543210');
+    expect(h1.equals(sha256('9876543210'))).toBe(false);
+    expect(h1.equals(lookupHash(k2, 'mobile', '9876543210'))).toBe(false);
+    expect(h1.equals(lookupHash(k1, 'mobile', '9876543210'))).toBe(true);
+  });
+
+  it('separate purposes so a mobile hash never equals an OTP hash of the same text', () => {
+    const k = citizenLookupKey(undefined, ring);
+    expect(lookupHash(k, 'mobile', '123456').equals(lookupHash(k, 'otp', '123456'))).toBe(false);
+  });
+
+  it('derives a stable key from the field key, and rejects an explicit key of the wrong size', () => {
+    expect(citizenLookupKey(undefined, ring).equals(citizenLookupKey(undefined, ring))).toBe(true);
+    expect(() => citizenLookupKey(randomBytes(16).toString('base64'), ring)).toThrow();
   });
 });

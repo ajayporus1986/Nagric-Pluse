@@ -70,6 +70,9 @@ const schema = z
     // "webhook" POSTs to the operator's own SMS-gateway bridge. See
     // citizen/otp-sender.ts for why no vendor SDK is wired in directly.
     SMS_PROVIDER: z.enum(['console', 'webhook']).default('console'),
+    // Key for citizen lookup hashes (HMAC of the mobile number and OTP). 32 bytes, base64.
+    // Required in production; dev/test derive one from the field key (security/crypto.ts).
+    CITIZEN_LOOKUP_KEY: z.string().optional(),
     SMS_WEBHOOK_URL: z.string().url().optional(),
     SMS_WEBHOOK_SECRET: z.string().min(16).optional(),
 
@@ -100,6 +103,8 @@ const schema = z
       }
       if (!c.COOKIE_SECURE) ctx.addIssue({ code: 'custom', path: ['COOKIE_SECURE'], message: 'must be true in production' });
       if (!c.PUBLIC_ORIGIN.startsWith('https://')) ctx.addIssue({ code: 'custom', path: ['PUBLIC_ORIGIN'], message: 'must be https in production' });
+      // A derived lookup key would change on every field-key rotation, orphaning every citizen's lookup hash.
+      if (!c.CITIZEN_LOOKUP_KEY) ctx.addIssue({ code: 'custom', path: ['CITIZEN_LOOKUP_KEY'], message: 'required in production (32 bytes, base64)' });
       // The console OTP sender only logs the code: never acceptable once real citizens use it.
       if (c.SMS_PROVIDER === 'console') ctx.addIssue({ code: 'custom', path: ['SMS_PROVIDER'], message: 'console stub cannot be used in production; set webhook' });
     } else if (

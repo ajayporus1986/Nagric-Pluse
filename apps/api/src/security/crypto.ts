@@ -8,7 +8,7 @@
  *     prefix so keys can be rotated: "v1:<iv>:<tag>:<ciphertext>" (base64url).
  *   - Tokens: 256-bit random values; only their SHA-256 is stored.
  */
-import { createCipheriv, createDecipheriv, createHash, randomBytes, randomInt, scrypt, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, randomInt, scrypt, timingSafeEqual } from 'node:crypto';
 import { AppError } from '../core/errors.js';
 
 // ---------------------------------------------------------------------------
@@ -23,6 +23,32 @@ export function randomToken(): string {
 /** SHA-256 digest of a string as a Buffer (used to store session/CSRF tokens). */
 export function sha256(value: string): Buffer {
   return createHash('sha256').update(value, 'utf8').digest();
+}
+
+/**
+ * Keyed lookup hash (HMAC-SHA256). Use this, never plain SHA-256, for any
+ * low-entropy identifier that must be findable (a mobile number has only ~10^10
+ * values, so an unkeyed hash is reversed by enumeration in minutes). The
+ * `purpose` prefix keeps hashes for different uses unlinkable.
+ */
+export function lookupHash(key: Buffer, purpose: string, value: string): Buffer {
+  return createHmac('sha256', key).update(`${purpose}|${value}`, 'utf8').digest();
+}
+
+/**
+ * Resolves the citizen lookup key: CITIZEN_LOOKUP_KEY (32 bytes, base64) when set;
+ * otherwise, outside production only, a key derived by HKDF from the active field
+ * key, so development and tests need no extra secret. Production config refuses
+ * to start without CITIZEN_LOOKUP_KEY (see core/config.ts), because a derived key
+ * would change whenever the field-encryption key is rotated.
+ */
+export function citizenLookupKey(explicitB64: string | undefined, ring: KeyRing): Buffer {
+  if (explicitB64) {
+    const k = Buffer.from(explicitB64, 'base64');
+    if (k.length !== 32) throw new AppError('NP-CFG-0002', { reason: 'CITIZEN_LOOKUP_KEY must be 32 bytes base64' });
+    return k;
+  }
+  return Buffer.from(hkdfSync('sha256', ring.keys.get(ring.active)!, Buffer.alloc(0), 'np.citizen.lookup.v1', 32));
 }
 
 /** Constant-time comparison of two buffers of possibly different length. */

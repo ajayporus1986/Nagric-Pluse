@@ -1,8 +1,9 @@
 /**
- * Vite build for the admin console.
+ * Vite build for the admin console and the citizen web app (/citizen/).
  * - Dev server proxies /api to the local API so cookies stay same-origin.
  * - Production build emits hashed assets with no inline scripts (strict CSP in nginx).
  */
+import { resolve } from 'node:path';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
@@ -22,6 +23,8 @@ export default defineConfig({
   build: {
     sourcemap: false,
     // Keep module preload polyfill out: it injects an inline script that a strict CSP would block.
-    modulePreload: { polyfill: false }
+    modulePreload: { polyfill: false },
+    // Two pages: the staff console (/) and the citizen web app (/citizen/).
+    rollupOptions: { input: { console: resolve(import.meta.dirname, 'index.html'), citizen: resolve(import.meta.dirname, 'citizen/index.html') } }
   }
 });

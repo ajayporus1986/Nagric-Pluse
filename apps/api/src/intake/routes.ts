@@ -10,15 +10,24 @@
  *
  *   POST /intake/grievances                       file a grievance (public; citizen session optional unless ANONYMOUS)
  *   GET  /intake/grievances/lookup?referenceCode=  status-only lookup by reference code (public, no PII)
+ *   POST /receipts/lookup                          anonymous filer tracks by receipt secret (public; secret in the body, never the URL)
+ *   GET  /citizen/grievances                       a signed-in citizen's own complaints
+ *   GET  /citizen/grievances/:id                   one of them, with its status timeline and closure-confirmation state
  *   GET  /intake/grievances?nodeId=                staff list in a node's subtree (Lego-gated)
  *   GET  /intake/grievances/:id                    staff detail incl. complainant block and event history
  *   PATCH /intake/grievances/:id/status            staff status transition (Lego-gated, audited)
+ *
+ * Phase 5 (F01, F03): Idempotency-Key replay, the personal-data scrubber
+ * (summary_scrubbed), the area rule (finest available area, or "not sure"),
+ * a service may be offered at the filing node or any ancestor, and anonymous
+ * filings get a one-time receipt secret and keep no IP address.
  *
  * Filing is checked against the Lego module/feature toggle directly via
  * PolicyService.featureAvailable('intake.grievances', nodeId), the same
  * mechanism citizen.identity uses: citizens hold no role in the Lego model,
  * so the generic staff decision pipeline does not apply to that one route.
  */
+import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import type { FastifyRequest } from 'fastify';
 import { AppError } from '../core/errors.js';
@@ -29,6 +38,8 @@ import { authOf, rolesOf } from '../http/app.js';
 import { citizenCookieName, csrfValid, loadCitizenSession, type CitizenAuthContext } from '../citizen/sessions.js';
 import { bucketKey, dbRateLimit } from './rate-limit.js';
 import { complainantSchema } from '@np/shared';
+import { decryptField, encryptField, sha256 } from '../security/crypto.js';
+import { scrubPersonalData } from './scrub.js';
 
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
@@ -50,9 +61,17 @@ const grievanceCreateBody = z
     subject: z.string().trim().min(3).max(300),
     description: z.string().trim().min(1).max(5000),
     locale: z.enum(['hi', 'en']).default('hi'),
+    // The filer could not find their exact ward or village (spec F01 area rule): the office routes it.
+    areaUnsure: z.boolean().default(false),
     complainant: complainantSchema
   })
   .strict();
+
+const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{16,128}$/;
+const receiptBody = z.object({ secret: z.string().regex(/^[A-Za-z0-9_-]{43}$/) }).strict();
+
+/** What a citizen or receipt-holder sees of a grievance: status and dates, never staff notes or other filers. */
+interface PublicTimelineRow { to_status: string; created_at: string }
 
 const STATUSES = ['NEW', 'ACKNOWLEDGED', 'IN_PROGRESS', 'RESOLVED', 'REJECTED', 'CLOSED'] as const;
 const statusChangeBody = z.object({ toStatus: z.enum(STATUSES), note: z.string().trim().max(2000).optional() }).strict();
@@ -68,7 +87,7 @@ const TRANSITIONS: Record<string, readonly string[]> = {
 };
 
 export function registerIntakeRoutes(app: App, deps: AppDeps): void {
-  const { pools, policy, cfg } = deps;
+  const { pools, policy, cfg, ring } = deps;
   const cookieName = citizenCookieName(cfg.COOKIE_SECURE);
   const times = { idleMinutes: cfg.CITIZEN_SESSION_IDLE_MINUTES, absoluteHours: cfg.CITIZEN_SESSION_ABSOLUTE_HOURS };
 
@@ -103,28 +122,56 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
       const citizen = await optionalCitizen(req);
       requireCsrfIfCitizen(req, citizen);
 
-      if (b.complainant.type === 'ANONYMOUS' && citizen) {
-        // An authenticated citizen may still choose to file anonymously; the record carries no citizen_id either way.
-      }
+      // An authenticated citizen may still choose to file anonymously; the record then carries no citizen_id.
       if (b.complainant.type !== 'ANONYMOUS' && !citizen) throw new AppError('NP-INTAKE-0005', {});
-      const citizenId = b.complainant.type === 'ANONYMOUS' ? null : (citizen?.citizenId ?? null);
+      const anonymous = b.complainant.type === 'ANONYMOUS';
+      const citizenId = anonymous ? null : (citizen?.citizenId ?? null);
+
+      // Area rule: the finest area available, unless the filer says they are not sure.
+      if (!b.areaUnsure && policy.hasActiveChildren(b.nodeId)) throw new AppError('NP-INTAKE-0006', { nodeId: b.nodeId });
+
+      // Idempotency-Key: a retried request (lost response, double tap) returns the first result.
+      const rawKey = req.headers['idempotency-key'];
+      const idemKey = typeof rawKey === 'string' ? rawKey : undefined;
+      if (idemKey !== undefined && !IDEMPOTENCY_KEY.test(idemKey)) throw new AppError('NP-INTAKE-0009', {});
+      const keyHash = idemKey ? sha256(`${citizenId ?? 'anonymous'}|${idemKey}`) : null;
+      const bodyHash = createHash('sha256').update(JSON.stringify(b)).digest();
+      const keyAad = (h: Buffer) => `intake.idempotency:${h.toString('hex')}`;
+      if (keyHash) {
+        const prior = await query<{ body_hash: Buffer; response_enc: string | null }>(
+          pools.intake, `SELECT body_hash, response_enc FROM intake.idempotency WHERE key_hash = $1 AND created_at > now() - interval '24 hours'`, [keyHash]
+        );
+        const p = prior.rows[0];
+        if (p) {
+          if (!p.body_hash.equals(bodyHash) || !p.response_enc) throw new AppError('NP-INTAKE-0007', {});
+          void reply.status(201);
+          return { ...(JSON.parse(decryptField(ring, p.response_enc, keyAad(keyHash))) as object), replayed: true };
+        }
+      }
 
       await dbRateLimit(pools.intake, bucketKey('intake-file-ip', req.ip), 20, 3600);
+      const scrub = scrubPersonalData(b.description);
+      const receiptSecret = anonymous ? randomBytes(32).toString('base64url') : null;
 
-      const id = await withTx(pools.intake, async (c) => {
+      const result = await withTx(pools.intake, async (c) => {
+        if (keyHash) {
+          // Claims the key; a concurrent request with the same key waits here, then finds it taken.
+          await c.query(`DELETE FROM intake.idempotency WHERE created_at < now() - interval '24 hours'`);
+          const claimed = await c.query('INSERT INTO intake.idempotency (key_hash, body_hash) VALUES ($1, $2) ON CONFLICT (key_hash) DO NOTHING', [keyHash, bodyHash]);
+          if (!claimed.rowCount) throw new AppError('NP-INTAKE-0007', {});
+        }
         let slaDays: number | null = null;
-        let sNode: string | null = null;
         if (b.serviceId) {
           const s = await c.query<{ node_id: string; sla_days: number }>('SELECT node_id, sla_days FROM registry.services WHERE id = $1 AND active', [b.serviceId]);
-          if (!s.rows[0] || s.rows[0].node_id !== b.nodeId) throw new AppError('NP-INTAKE-0002', { reason: 'unknown or mismatched service', serviceId: b.serviceId });
+          if (!s.rows[0]) throw new AppError('NP-INTAKE-0002', { reason: 'unknown service', serviceId: b.serviceId });
+          // A service notified at the district is offered in every tehsil, block and village below it.
+          if (!policy.pathOf(b.nodeId).includes(s.rows[0].node_id)) throw new AppError('NP-INTAKE-0010', { serviceId: b.serviceId, nodeId: b.nodeId });
           slaDays = s.rows[0].sla_days;
-          sNode = s.rows[0].node_id;
         }
         if (b.entityId) {
           const e = await c.query('SELECT 1 FROM org.entities WHERE id = $1 AND active', [b.entityId]);
           if (!e.rowCount) throw new AppError('NP-INTAKE-0002', { reason: 'unknown entity', entityId: b.entityId });
         }
-        void sNode;
 
         const subtypeCheck = await c.query('SELECT 1 FROM platform.classification_values WHERE axis_code = $1 AND code = $2', ['grievanceSubtype', b.subtype]);
         if (!subtypeCheck.rowCount) throw new AppError('NP-INTAKE-0002', { reason: 'unknown subtype', subtype: b.subtype });
@@ -143,14 +190,16 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
         const r = await c.query<{ id: string }>(
           `INSERT INTO intake.grievances
              (reference_code, node_id, service_id, entity_id, citizen_id, complainant_type, business_profile, friction_report,
-              subject, description, locale, subtype, sla_days, sla_due_at, created_by_ip)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, CASE WHEN $13::int IS NULL THEN NULL ELSE now() + make_interval(days => $13) END, $14)
+              subject, description, locale, subtype, sla_days, sla_due_at, created_by_ip, receipt_hash, summary_scrubbed, area_unsure)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, CASE WHEN $13::int IS NULL THEN NULL ELSE now() + make_interval(days => $13) END, $14, $15, $16, $17)
            RETURNING id`,
           [
             refCode, b.nodeId, b.serviceId ?? null, b.entityId ?? null, citizenId, b.complainant.type,
             b.complainant.businessProfile ? JSON.stringify(b.complainant.businessProfile) : null,
             b.complainant.frictionReport ? JSON.stringify(b.complainant.frictionReport) : null,
-            b.subject, b.description, b.locale, b.subtype, slaDays, req.ip
+            b.subject, b.description, b.locale, b.subtype, slaDays,
+            anonymous ? null : req.ip, // F03: no IP kept for an anonymous filing
+            receiptSecret ? sha256(receiptSecret) : null, scrub.scrubbed, b.areaUnsure
           ]
         );
         const newId = r.rows[0]!.id;
@@ -164,13 +213,24 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
           scopePath: policy.pathOf(b.nodeId).join('.'), targetType: 'grievance', targetId: newId,
           detail: {
             complainantType: b.complainant.type, hasService: Boolean(b.serviceId), hasEntity: Boolean(b.entityId),
-            additionalDepartments: extraIds.length, subtype: b.subtype, friction: b.complainant.frictionReport?.occurred ?? false
+            additionalDepartments: extraIds.length, subtype: b.subtype, friction: b.complainant.frictionReport?.occurred ?? false,
+            areaUnsure: b.areaUnsure, scrubbed: scrub.found
           }
         });
-        return { id: newId, referenceCode: refCode };
+        const response = {
+          id: newId, referenceCode: refCode,
+          // Shown once. Only its hash is stored, so it cannot be recovered later.
+          ...(receiptSecret ? { receiptSecret } : {}),
+          // Personal data found in the description (masked in the shared summary); the client warns the filer.
+          personalDataFound: scrub.found
+        };
+        if (keyHash) {
+          await c.query('UPDATE intake.idempotency SET response_enc = $2 WHERE key_hash = $1', [keyHash, encryptField(ring, JSON.stringify(response), keyAad(keyHash))]);
+        }
+        return response;
       });
       void reply.status(201);
-      return id;
+      return result;
     }
   );
 
@@ -190,6 +250,83 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
       return { referenceCode: g.reference_code, status: g.status, subject: g.subject, createdAt: g.created_at, slaDueAt: g.sla_due_at };
     }
   );
+
+  /** Status timeline and closure-confirmation state shown to the filer (citizen or receipt holder). */
+  async function publicView(grievanceId: string) {
+    const g = await query<{
+      id: string; reference_code: string; node_id: string; subject: string; status: string; complainant_type: string;
+      created_at: string; sla_due_at: string | null; resolved_at: string | null; service_id: string | null;
+    }>(
+      pools.intake,
+      'SELECT id, reference_code, node_id, subject, status, complainant_type, created_at, sla_due_at, resolved_at, service_id FROM intake.grievances WHERE id = $1',
+      [grievanceId]
+    );
+    const row = g.rows[0]!;
+    const ev = await query<PublicTimelineRow>(pools.intake, 'SELECT to_status, created_at FROM intake.grievance_events WHERE grievance_id = $1 ORDER BY created_at', [grievanceId]);
+    const cc = await query<{ window_expires_at: string; confirmed: boolean | null; auto_closed: boolean }>(
+      pools.intake, 'SELECT window_expires_at, confirmed, auto_closed FROM "case".closure_confirmations WHERE grievance_id = $1', [grievanceId]
+    );
+    const node = policy.node(row.node_id);
+    const c = cc.rows[0];
+    return {
+      id: row.id, referenceCode: row.reference_code, subject: row.subject, status: row.status, complainantType: row.complainant_type,
+      area: { id: node.id, nameEn: node.nameEn, nameHi: node.nameHi },
+      createdAt: row.created_at, slaDueAt: row.sla_due_at, resolvedAt: row.resolved_at, hasService: Boolean(row.service_id),
+      timeline: ev.rows.map((e) => ({ status: e.to_status, at: e.created_at })),
+      closure: c ? { windowExpiresAt: c.window_expires_at, confirmed: c.confirmed, autoClosed: c.auto_closed } : null
+    };
+  }
+
+  // ===== POST /receipts/lookup (anonymous filer, public) ======================
+  app.post(
+    '/api/v1/receipts/lookup',
+    { config: { access: { kind: 'public' } }, schema: { body: receiptBody } },
+    async (req) => {
+      await dbRateLimit(pools.intake, bucketKey('intake-receipt-ip', req.ip), 30, 3600);
+      const r = await query<{ id: string }>(pools.intake, 'SELECT id FROM intake.grievances WHERE receipt_hash = $1', [sha256(req.body.secret)]);
+      // Same answer whether the receipt is wrong or never existed.
+      if (!r.rows[0]) throw new AppError('NP-INTAKE-0008', {});
+      return publicView(r.rows[0].id);
+    }
+  );
+
+  /** The signed-in citizen, or NP-CIT-0008. */
+  async function requireCitizen(req: FastifyRequest): Promise<CitizenAuthContext> {
+    const c = await optionalCitizen(req);
+    if (!c) throw new AppError('NP-CIT-0008', {});
+    return c;
+  }
+
+  // ===== GET /citizen/grievances (own list) ===================================
+  app.get('/api/v1/citizen/grievances', { config: { access: { kind: 'public' } } }, async (req) => {
+    const c = await requireCitizen(req);
+    const { rows } = await query<{ id: string; reference_code: string; subject: string; status: string; created_at: string; sla_due_at: string | null; node_id: string; awaiting: boolean }>(
+      pools.intake,
+      `SELECT g.id, g.reference_code, g.subject, g.status, g.created_at, g.sla_due_at, g.node_id,
+              (cc.grievance_id IS NOT NULL AND cc.confirmed IS NULL AND g.status = 'RESOLVED' AND cc.window_expires_at > now()) AS awaiting
+         FROM intake.grievances g LEFT JOIN "case".closure_confirmations cc ON cc.grievance_id = g.id
+        WHERE g.citizen_id = $1 ORDER BY g.created_at DESC LIMIT 200`,
+      [c.citizenId]
+    );
+    return {
+      grievances: rows.map((r) => {
+        const n = policy.node(r.node_id);
+        return {
+          id: r.id, referenceCode: r.reference_code, subject: r.subject, status: r.status, createdAt: r.created_at, slaDueAt: r.sla_due_at,
+          area: { id: n.id, nameEn: n.nameEn, nameHi: n.nameHi }, awaitingConfirmation: r.awaiting
+        };
+      })
+    };
+  });
+
+  // ===== GET /citizen/grievances/:id (own detail) =============================
+  app.get('/api/v1/citizen/grievances/:id', { config: { access: { kind: 'public' } }, schema: { params: uuidParam } }, async (req) => {
+    const c = await requireCitizen(req);
+    const own = await query(pools.intake, 'SELECT 1 FROM intake.grievances WHERE id = $1 AND citizen_id = $2', [req.params.id, c.citizenId]);
+    // Someone else's complaint looks exactly like a missing one.
+    if (!own.rowCount) throw new AppError('NP-INTAKE-0001', {});
+    return publicView(req.params.id);
+  });
 
   // ===== GET /intake/grievances (staff list) =================================
   app.get(
@@ -237,7 +374,7 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
       const g = await query(
         pools.intake,
         `SELECT id, reference_code, node_id, service_id, entity_id, complainant_type, business_profile, friction_report,
-                subject, description, locale, status, subtype, sla_days, sla_due_at, created_at, updated_at, resolved_at
+                subject, description, summary_scrubbed, area_unsure, locale, status, subtype, sla_days, sla_due_at, created_at, updated_at, resolved_at
            FROM intake.grievances WHERE id = $1`,
         [req.params.id]
       );
@@ -258,7 +395,7 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
       return {
         id: row.id, referenceCode: row.reference_code, nodeId: row.node_id, serviceId: row.service_id, entityId: row.entity_id,
         complainantType: row.complainant_type, businessProfile: row.business_profile, frictionReport: row.friction_report,
-        subject: row.subject, description: row.description, locale: row.locale, status: row.status, subtype: row.subtype,
+        subject: row.subject, description: row.description, summaryScrubbed: row.summary_scrubbed, areaUnsure: row.area_unsure, locale: row.locale, status: row.status, subtype: row.subtype,
         slaDays: row.sla_days, slaDueAt: row.sla_due_at, createdAt: row.created_at, updatedAt: row.updated_at, resolvedAt: row.resolved_at,
         departments: departments.rows.map((d) => ({ entityId: d.entity_id, isPrimary: d.is_primary, nameEn: d.name_en, nameHi: d.name_hi })),
         events: events.rows.map((e) => ({

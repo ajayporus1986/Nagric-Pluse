@@ -161,6 +161,8 @@ const en = {
   sourceAct: 'Notified under',
   proposeSlaChange: 'Propose new time limit',
   retire: 'Retire',
+  confirmRetire: 'Confirm retire',
+  confirmEndHolder: 'Confirm end',
   selectOffice: 'Select an office to see its posts',
   // Org directory
   nav_org: 'Organizations',
@@ -443,6 +445,8 @@ const hi: Dict = {
   sourceAct: 'अंतर्गत सूचित',
   proposeSlaChange: 'नई समय-सीमा का प्रस्ताव',
   retire: 'हटाएँ',
+  confirmRetire: 'हटाने की पुष्टि करें',
+  confirmEndHolder: 'समाप्ति की पुष्टि करें',
   selectOffice: 'पद देखने के लिए कार्यालय चुनें',
   nav_org: 'संगठन',
   orgTitle: 'विभाग, प्राधिकरण एवं सेवा प्रदाता',

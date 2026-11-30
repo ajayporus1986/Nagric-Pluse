@@ -132,6 +132,11 @@ export const ERRORS = {
   'NP-INTAKE-0003': { http: 400, level: 'info', en: 'That status change is not allowed from the current status.', hi: 'वर्तमान स्थिति से यह बदलाव स्वीकार्य नहीं है।' },
   'NP-INTAKE-0004': { http: 403, level: 'info', en: 'Grievance intake is not switched on here yet.', hi: 'शिकायत दर्ज करना अभी यहाँ सक्रिय नहीं है।' },
   'NP-INTAKE-0005': { http: 400, level: 'info', en: 'Only an authenticated citizen may file under their own identity; use ANONYMOUS otherwise.', hi: 'केवल प्रमाणित नागरिक ही अपनी पहचान से दर्ज कर सकता है; अन्यथा गुमनाम विकल्प का उपयोग करें।' },
+  'NP-INTAKE-0006': { http: 400, level: 'info', en: 'Please choose your ward or village, or tick "Not sure of the exact area".', hi: 'कृपया अपना वार्ड या गाँव चुनें, या "सटीक क्षेत्र पता नहीं" चुनें।' },
+  'NP-INTAKE-0007': { http: 409, level: 'warn', en: 'This request was already sent with different details. Start a new complaint instead.', hi: 'यह अनुरोध अलग विवरण के साथ पहले ही भेजा जा चुका है। कृपया नई शिकायत शुरू करें।' },
+  'NP-INTAKE-0008': { http: 404, level: 'info', en: 'No complaint matches that receipt. Check that you copied it completely.', hi: 'इस रसीद से कोई शिकायत नहीं मिली। जाँचें कि आपने पूरी रसीद कॉपी की है।' },
+  'NP-INTAKE-0009': { http: 400, level: 'info', en: 'The Idempotency-Key header must be 16 to 128 letters, digits, dashes or underscores.', hi: 'Idempotency-Key हेडर में 16 से 128 अक्षर, अंक, डैश या अंडरस्कोर होने चाहिए।' },
+  'NP-INTAKE-0010': { http: 400, level: 'info', en: 'That service is not offered in the chosen area.', hi: 'चुने गए क्षेत्र में यह सेवा उपलब्ध नहीं है।' },
 
   // ---- Case engine (CASE) ----------------------------------------------------
   'NP-CASE-0001': { http: 404, level: 'info', en: 'Case not found.', hi: 'मामला नहीं मिला।' },

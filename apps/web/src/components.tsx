@@ -130,3 +130,29 @@ export class ErrorBoundary extends Component<{ children: ReactNode; fallback: (r
 export function Pill({ tone, children }: { tone: 'ok' | 'off' | 'warn' | 'info'; children: ReactNode }) {
   return <span className={`pill pill-${tone}`}>{children}</span>;
 }
+
+/**
+ * A destructive action that asks once, inline, before it runs: the first click
+ * turns the button into "Confirm" + "Cancel". Browser confirm() dialogs are
+ * avoided on purpose (blocked in embedded views, and not translatable).
+ */
+export function ConfirmButton({ label, confirmLabel, busy, onConfirm, className = 'danger small' }: { label: string; confirmLabel: string; busy?: boolean; onConfirm: () => void; className?: string }) {
+  const { t } = useT();
+  const [asking, setAsking] = useState(false);
+  if (!asking)
+    return (
+      <button type="button" className={className} disabled={busy} onClick={() => setAsking(true)}>
+        {label}
+      </button>
+    );
+  return (
+    <span className="confirm-inline" role="group" aria-label={confirmLabel}>
+      <button type="button" className={className} disabled={busy} onClick={() => { setAsking(false); onConfirm(); }}>
+        {confirmLabel}
+      </button>
+      <button type="button" className="secondary small" onClick={() => setAsking(false)}>
+        {t('cancel')}
+      </button>
+    </span>
+  );
+}

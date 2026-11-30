@@ -1,0 +1,12 @@
+{
+  "name": "Nagrik Pulse · नागरिक पल्स",
+  "short_name": "Nagrik Pulse",
+  "description": "File and track public grievances",
+  "lang": "hi",
+  "start_url": "/citizen/",
+  "scope": "/citizen/",
+  "display": "standalone",
+  "background_color": "#f3f7f8",
+  "theme_color": "#0f766e",
+  "icons": [{ "src": "/citizen/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}

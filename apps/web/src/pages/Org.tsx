@@ -6,7 +6,7 @@
  */
 import { useState, type FormEvent } from 'react';
 import { del, get, post } from '../api';
-import { Dialog, ErrorBox, Field, useAction, useAsync } from '../components';
+import { ConfirmButton, Dialog, ErrorBox, Field, useAction, useAsync } from '../components';
 import { useT } from '../i18n';
 import type { Capabilities, OrgEntity } from '../types';
 
@@ -70,9 +70,7 @@ export function OrgPage({ nodeId, caps }: { nodeId: string; caps: Capabilities }
                 <td>{nameOf(o.parentEntityId)}</td>
                 <td className="actions">
                   {canCreate && (
-                    <button type="button" className="danger small" disabled={retire.busy} onClick={() => void retire.run(o.id)}>
-                      {t('retire')}
-                    </button>
+                    <ConfirmButton label={t('retire')} confirmLabel={t('confirmRetire')} busy={retire.busy} onConfirm={() => void retire.run(o.id)} />
                   )}
                 </td>
               </tr>

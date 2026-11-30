@@ -29,6 +29,9 @@ import type { App, AppDeps } from '../http/app.js';
 import { authOf, rolesOf } from '../http/app.js';
 import { bucketKey, dbRateLimit } from './rate-limit.js';
 
+/** Postgres `numeric` arrives as a string from node-pg; the API contract (and the console) expects a number. */
+const toNum = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
+
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
 
@@ -84,7 +87,7 @@ export function registerAccountabilityRoutes(app: App, deps: AppDeps): void {
           nodeId: r.node_id, entityId: r.entity_id, entityNameEn: r.entity_name_en, entityNameHi: r.entity_name_hi,
           metricDate: r.metric_date, filedCount: r.filed_count, resolvedCount: r.resolved_count, closedCount: r.closed_count,
           reopenedCount: r.reopened_count, escalatedCount: r.escalated_count, slaMetCount: r.sla_met_count, slaBreachedCount: r.sla_breached_count,
-          avgTimeToResolutionHours: r.avg_time_to_resolution_hours, avgTimeToFirstAckHours: r.avg_time_to_first_ack_hours,
+          avgTimeToResolutionHours: toNum(r.avg_time_to_resolution_hours), avgTimeToFirstAckHours: toNum(r.avg_time_to_first_ack_hours),
           citizenConfirmedCount: r.citizen_confirmed_count, computedAt: r.computed_at
         }))
       };
@@ -118,7 +121,7 @@ export function registerAccountabilityRoutes(app: App, deps: AppDeps): void {
         rows: rows.map((r) => ({
           assigneeUserId: r.assignee_user_id, assigneeName: r.display_name, nodeId: r.node_id, windowDays: r.window_days,
           assignedCount: r.assigned_count, resolvedCount: r.resolved_count, slaMetCount: r.sla_met_count, slaBreachedCount: r.sla_breached_count,
-          avgTimeToResolutionHours: r.avg_time_to_resolution_hours, distinctCitizens: r.distinct_citizens, computedAt: r.computed_at
+          avgTimeToResolutionHours: toNum(r.avg_time_to_resolution_hours), distinctCitizens: r.distinct_citizens, computedAt: r.computed_at
         }))
       };
     }
