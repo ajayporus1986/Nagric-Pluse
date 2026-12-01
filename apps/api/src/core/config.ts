@@ -92,6 +92,8 @@ const schema = z
     MEDIA_MAX_VIDEO_MB: z.coerce.number().int().min(1).max(200).default(50),
     MEDIA_MAX_AUDIO_MB: z.coerce.number().int().min(1).max(50).default(10),
     MEDIA_MAX_PER_GRIEVANCE: z.coerce.number().int().min(1).max(50).default(10),
+    // Data-rights requests (F12): days the DPO has to decide; shown to the citizen as the due date.
+    DSR_DUE_DAYS: z.coerce.number().int().min(1).max(90).default(30),
     MEDIA_LINK_TTL_SECONDS: z.coerce.number().int().min(30).max(3600).default(300),
 
     // Case engine: SLA-breach escalation sweep and the citizen closure-

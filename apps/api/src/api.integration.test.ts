@@ -1154,6 +1154,86 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     await rl.end();
   });
 
+  it('F12 consent and data rights: notice, consent, access export, nominee, DPO-approved erasure that crypto-shreds, receipt erasure', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`DELETE FROM citizen.rate_limits`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username IN ('dpo1', 'clerk1')`);
+    async function citizenSession(mobile: string) {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp: otpSender.sent.get(`+91${mobile}`)! } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    }
+    const me = await citizenSession('9123455001');
+    const get = (url: string, h: Record<string, string> = me) => app.inject({ method: 'GET', url, headers: { cookie: h.cookie ?? '' } });
+    const send = (method: 'POST' | 'PUT', url: string, payload: object, h: Record<string, string> = me) => app.inject({ method, url, headers: h, payload });
+
+    // Notice and consent, against the version read.
+    const n = (await app.inject({ method: 'GET', url: '/api/v1/privacy/notice' })).json();
+    expect(n.version).toBe(1);
+    expect(n.purposes.map((p: { code: string }) => p.code)).toEqual(['GOVT_FOLLOWUP', 'PARTY_CONTACT', 'PUBLISHER_POLLS']);
+    expect((await send('PUT', '/api/v1/privacy/consents', { noticeVersion: 99, decisions: { GOVT_FOLLOWUP: true } })).json().error.code).toBe('NP-CONSENT-0006');
+    expect((await send('PUT', '/api/v1/privacy/consents', { noticeVersion: 1, decisions: { SELL_DATA: true } })).json().error.code).toBe('NP-CONSENT-0002');
+    expect((await send('PUT', '/api/v1/privacy/consents', { noticeVersion: 1, decisions: { GOVT_FOLLOWUP: true, PARTY_CONTACT: true } })).statusCode).toBe(200);
+    expect((await send('PUT', '/api/v1/privacy/consents', { noticeVersion: 1, decisions: { PARTY_CONTACT: false } })).statusCode).toBe(200); // withdraw
+    const cons = (await get('/api/v1/privacy/consents')).json().consents;
+    expect(cons.find((c: { code: string }) => c.code === 'PARTY_CONTACT').granted).toBe(false);
+    expect(cons.find((c: { code: string }) => c.code === 'PUBLISHER_POLLS').granted).toBeNull();
+
+    // Data held: a complaint with a photo.
+    const g = (await send('POST', '/api/v1/intake/grievances', { nodeId: 'SUB_A', subject: 'Pension not credited for Ram Lal', description: 'My father Ram Lal, pension stopped.', complainant: { type: 'CITIZEN' } })).json().id;
+    const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('0000000d49484452000000010000000108060000001f15c4890000000049454e44ae426082', 'hex')]);
+    const up = (await send('POST', '/api/v1/media/uploads', { mime: 'image/png', size: png.length })).json();
+    expect((await app.inject({ method: 'PUT', url: `/api/v1/media/uploads/${up.id}`, headers: { ...me, 'content-type': 'image/png' }, payload: png })).statusCode).toBe(200);
+    await send('POST', `/api/v1/intake/grievances/${g}/evidence`, { mediaId: up.id });
+
+    // Right of access: one export with everything, logged as a completed request.
+    const ex = (await get('/api/v1/privacy/export')).json();
+    expect(ex.profile.mobile).toBe('+919123455001');
+    expect(ex.complaints).toEqual([expect.objectContaining({ description: 'My father Ram Lal, pension stopped.', history: [expect.objectContaining({ status: 'NEW' })] })]);
+    expect(ex.files).toHaveLength(1);
+    expect(ex.consents.length).toBe(3);
+
+    // Nominee recorded at once (encrypted); erasure waits for the DPO, one open at a time.
+    expect((await send('POST', '/api/v1/privacy/requests', { kind: 'NOMINEE', nominee: { name: 'Sita Devi', mobile: '9812345678' } })).statusCode).toBe(201);
+    expect((await rl.query(`SELECT nominee_enc FROM consent.dsr_requests WHERE kind = 'NOMINEE' ORDER BY created_at DESC LIMIT 1`)).rows[0].nominee_enc).not.toContain('Sita');
+    const er = await send('POST', '/api/v1/privacy/requests', { kind: 'ERASURE', detail: 'Please delete my data.' });
+    expect(er.statusCode).toBe(201);
+    expect((await send('POST', '/api/v1/privacy/requests', { kind: 'ERASURE' })).json().error.code).toBe('NP-CONSENT-0005');
+    const mine = (await get('/api/v1/privacy/requests')).json().requests;
+    expect(mine.map((r: { kind: string; status: string }) => `${r.kind}:${r.status}`)).toEqual(expect.arrayContaining(['ERASURE:OPEN', 'NOMINEE:DONE', 'ACCESS:DONE']));
+
+    // DPO queue and decision; others may not decide.
+    const clerk = await signIn('clerk1');
+    expect((await call(clerk, 'GET', '/api/v1/privacy/dsr?nodeId=D144')).json().error.code).toBe('NP-POL-0001');
+    const dpo = await signIn('dpo1');
+    const queue = (await call(dpo, 'GET', '/api/v1/privacy/dsr?nodeId=D144&status=OPEN')).json().requests;
+    expect(queue).toEqual(expect.arrayContaining([expect.objectContaining({ id: er.json().id, kind: 'ERASURE', overdue: false })]));
+    const done = await call(dpo, 'POST', `/api/v1/privacy/dsr/${er.json().id}/decide?nodeId=D144`, { approve: true, outcome: 'No legal hold; erased.' });
+    expect(done.json()).toMatchObject({ status: 'DONE', complaints: 1, files: 1 });
+    expect((await call(dpo, 'POST', `/api/v1/privacy/dsr/${er.json().id}/decide?nodeId=D144`, { approve: true, outcome: 'again' })).json().error.code).toBe('NP-CONSENT-0004');
+
+    // Crypto-shredded: identity gone, session revoked, text replaced, file key destroyed; the de-identified record stays.
+    const cz = (await rl.query(`SELECT status, display_name FROM citizen.citizens c JOIN citizen.sessions s ON s.citizen_id = c.id WHERE s.revoked_at IS NOT NULL AND s.revoke_reason = 'data erased' LIMIT 1`)).rows[0];
+    expect(cz).toEqual({ status: 'DISABLED', display_name: null });
+    expect((await get('/api/v1/privacy/consents')).json().error.code).toBe('NP-CIT-0008');
+    const gr = (await rl.query('SELECT description, subject, status, node_id FROM intake.grievances WHERE id = $1', [g])).rows[0];
+    expect(gr).toMatchObject({ description: '[erased at the request of the person who filed it]', status: 'NEW', node_id: 'SUB_A' });
+    expect((await rl.query('SELECT status, key_enc FROM media.objects WHERE id = $1', [up.id])).rows[0]).toEqual({ status: 'ERASED', key_enc: null });
+    // The same number can register afresh as a new person.
+    const again = await citizenSession('9123455001');
+    expect((await get('/api/v1/citizen/grievances', again)).json().grievances).toEqual([]);
+
+    // Anonymous: export and erase with the receipt alone.
+    const anon = (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', payload: { nodeId: 'SUB_A', subject: 'Bribe asked at ration shop', description: 'Dealer at shop 12 asks Rs 50 extra.', complainant: { type: 'ANONYMOUS' } } })).json();
+    expect((await app.inject({ method: 'POST', url: '/api/v1/privacy/receipt/export', payload: { secret: anon.receiptSecret } })).json().complaint.description).toContain('shop 12');
+    expect((await app.inject({ method: 'POST', url: '/api/v1/privacy/receipt/erase', payload: { secret: anon.receiptSecret } })).statusCode).toBe(200);
+    expect((await rl.query('SELECT description FROM intake.grievances WHERE id = $1', [anon.id])).rows[0].description).toContain('[erased');
+    await rl.end();
+  });
+
   it('assigns a case, escalates it past its SLA, and closes it by citizen confirmation (and by auto-close on timeout)', async () => {
     const rl = new pg.Client({ connectionString: ownerUrl });
     await rl.connect();
