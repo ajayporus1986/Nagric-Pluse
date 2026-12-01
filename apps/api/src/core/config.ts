@@ -162,7 +162,8 @@ export type Config = z.output<typeof schema> & {
  * offending variable names (never their values).
  */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-  const parsed = schema.safeParse(env);
+  // An empty variable (e.g. "${X:-}" in compose) means "not set".
+  const parsed = schema.safeParse(Object.fromEntries(Object.entries(env).filter(([, v]) => v !== '')));
   if (!parsed.success) {
     // Only variable names and reasons are reported; values may be secrets.
     const problems = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`);
