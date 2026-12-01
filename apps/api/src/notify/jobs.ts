@@ -39,6 +39,23 @@ export async function enqueueNotifications(pool: pg.Pool, lookbackHours = 48): P
      ON CONFLICT (dedupe_key) DO NOTHING`,
     [lookbackHours]
   );
+  // Co-reporters (filers of merged duplicates, F08) get the main complaint's updates too.
+  const co = await pool.query(
+    `INSERT INTO notify.outbox (recipient_id, grievance_id, template_code, vars, dedupe_key)
+     SELECT cr.citizen_id, g.id,
+            CASE e.to_status ${Object.entries(STATUS_TEMPLATE).map(([k, v]) => `WHEN '${k}' THEN '${v}'`).join(' ')} END,
+            jsonb_build_object('ref', g.reference_code, 'date', to_char(cc.window_expires_at AT TIME ZONE 'Asia/Kolkata', 'DD-MM-YYYY')),
+            'ev:' || e.id || ':' || cr.citizen_id
+       FROM intake.grievance_events e
+       JOIN intake.grievances g ON g.id = e.grievance_id
+       JOIN intake.co_reporters cr ON cr.grievance_id = g.id AND cr.created_at <= e.created_at
+       LEFT JOIN "case".closure_confirmations cc ON cc.grievance_id = g.id
+      WHERE e.created_at > now() - make_interval(hours => $1)
+        AND e.to_status IN (${Object.keys(STATUS_TEMPLATE).filter((k) => k !== 'NEW').map((k) => `'${k}'`).join(',')})
+      ORDER BY e.created_at, e.id
+     ON CONFLICT (dedupe_key) DO NOTHING`,
+    [lookbackHours]
+  );
   const ap = await pool.query(
     `INSERT INTO notify.outbox (recipient_id, grievance_id, template_code, vars, dedupe_key)
      SELECT a.citizen_id, g.id, 'APPEAL_DECIDED', jsonb_build_object('ref', g.reference_code), 'appeal:' || a.id
@@ -47,7 +64,7 @@ export async function enqueueNotifications(pool: pg.Pool, lookbackHours = 48): P
      ON CONFLICT (dedupe_key) DO NOTHING`,
     [lookbackHours]
   );
-  return (ev.rowCount ?? 0) + (ap.rowCount ?? 0);
+  return (ev.rowCount ?? 0) + (co.rowCount ?? 0) + (ap.rowCount ?? 0);
 }
 
 export interface DispatchOptions {

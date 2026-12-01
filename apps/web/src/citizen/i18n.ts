@@ -78,6 +78,7 @@ const en = {
   s_RESOLVED: 'Office says resolved',
   s_REJECTED: 'Rejected by office',
   s_CLOSED: 'Closed',
+  s_MERGED: 'Joined with another report of the same problem',
   // Closure
   closureAsk: 'The office says this is resolved. Is it really fixed?',
   closureUntil: 'Please answer by {d}. If you do not, it closes automatically.',
@@ -167,6 +168,7 @@ const hi: Dict = {
   s_RESOLVED: 'कार्यालय के अनुसार हल',
   s_REJECTED: 'कार्यालय ने अस्वीकार की',
   s_CLOSED: 'बंद',
+  s_MERGED: 'उसी समस्या की दूसरी शिकायत से जोड़ी गई',
   closureAsk: 'कार्यालय के अनुसार यह हल हो गई है। क्या सच में ठीक हो गया?',
   closureUntil: 'कृपया {d} तक उत्तर दें। उत्तर न देने पर यह अपने आप बंद हो जाएगी।',
   closureYes: 'हाँ, ठीक हो गया',

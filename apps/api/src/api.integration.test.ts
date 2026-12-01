@@ -767,6 +767,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     await rl.connect();
     await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
     await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`DELETE FROM citizen.rate_limits`);
     await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username = 'dm1'`);
     const dm = await signIn('dm1');
     const file = (payload: object, headers: Record<string, string> = {}) => app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers, payload });
@@ -845,6 +846,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     await rl.connect();
     await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
     await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`DELETE FROM citizen.rate_limits`);
     await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username IN ('dm1', 'clerk1')`);
     const dm = await signIn('dm1');
     async function citizenSession(mobile: string) {
@@ -937,6 +939,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     await rl.connect();
     await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
     await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`DELETE FROM citizen.rate_limits`);
     await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username = 'dm1'`);
     // Earlier tests' events: mark them sent so this test sees only its own.
     await enqueueNotifications(pools.notify);
@@ -998,6 +1001,70 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     const failed = (await call(dm, 'GET', '/api/v1/notify/outbox?nodeId=D144&status=FAILED')).json().messages;
     expect(failed).toEqual(expect.arrayContaining([expect.objectContaining({ template: 'STATUS_RESOLVED', attempts: 3, reason: 'gateway failed after retries' })]));
     expect(JSON.stringify(failed)).not.toContain('9123452001');
+    await rl.end();
+  });
+
+  it('F08 add my voice and duplicate merge: one support per person, rule-based candidates, merge keeps everyone informed', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`DELETE FROM citizen.rate_limits`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username IN ('dm1', 'obs1')`);
+    const dm = await signIn('dm1');
+    async function citizenSession(mobile: string) {
+      const rq = await app.inject({ method: "POST", url: "/api/v1/citizen/otp/request", payload: { mobileNumber: mobile, nodeId: "SUB_A" } });
+      if (rq.statusCode >= 400) throw new Error(rq.body);
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp: otpSender.sent.get(`+91${mobile}`)! } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    }
+    const a = await citizenSession('9123453001');
+    const b = await citizenSession('9123453002');
+    const c = await citizenSession('9123453003');
+    const file = async (h: Record<string, string>, subject: string, shareable: boolean) =>
+      (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers: h, payload: { nodeId: 'SUB_B', subject, description: 'Water logging for days, call 9810099999.', shareable, complainant: { type: 'CITIZEN' } } })).json().id as string;
+    const main = await file(a, 'Water logging near Sector 4 market', true);
+    const dup = await file(b, 'Severe water logging Sector 4 market road', false);
+    const unrelated = await file(c, 'Streetlight not working', true);
+
+    // Neighbours see only shared problems, with scrubbed titles and a support count.
+    const listed = (await app.inject({ method: 'GET', url: '/api/v1/public/grievances?nodeId=SUB_B' })).json().problems;
+    expect(listed.map((p: { id: string }) => p.id)).toEqual(expect.arrayContaining([main, unrelated]));
+    expect(listed.map((p: { id: string }) => p.id)).not.toContain(dup);
+    expect(JSON.stringify(listed)).not.toContain('9810099999');
+
+    // One support per person; not on your own; not on an unshared complaint.
+    const support = (h: Record<string, string>, id: string) => app.inject({ method: 'POST', url: `/api/v1/intake/grievances/${id}/support`, headers: h });
+    expect((await support(c, main)).json()).toEqual({ supports: 1 });
+    expect((await support(c, main)).json().error.code).toBe('NP-INTAKE-0011');
+    expect((await support(a, main)).json().error.code).toBe('NP-INTAKE-0011');
+    expect((await support(a, dup)).json().error.code).toBe('NP-INTAKE-0001');
+    expect((await support({}, main)).json().error.code).toBe('NP-CIT-0008');
+    expect((await rl.query('SELECT count(*)::int AS n FROM intake.supports WHERE grievance_id = $1', [main])).rows[0].n).toBe(1);
+    expect(Object.keys((await rl.query('SELECT * FROM intake.supports LIMIT 1')).rows[0]).sort()).toEqual(['created_at', 'grievance_id', 'nullifier']); // no citizen id
+
+    // Rule-based duplicates: same area and service, close in time, overlapping title words.
+    const cands = (await call(dm, 'GET', `/api/v1/intake/grievances/${dup}/duplicates`)).json().candidates;
+    expect(cands[0]).toMatchObject({ id: main });
+    expect(cands.map((x: { id: string }) => x.id)).not.toContain(unrelated);
+
+    // Merge: duplicate becomes MERGED, its filer follows the main complaint, supports carry over.
+    expect((await call(dm, 'POST', `/api/v1/intake/grievances/${dup}/merge`, { intoId: dup })).json().error.code).toBe('NP-CASE-0006');
+    const merged = await call(dm, 'POST', `/api/v1/intake/grievances/${dup}/merge`, { intoId: main });
+    expect(merged.statusCode, merged.body).toBe(200);
+    expect((await call(dm, 'POST', `/api/v1/intake/grievances/${dup}/merge`, { intoId: main })).json().error.code).toBe('NP-CASE-0006');
+    const bView = (await app.inject({ method: 'GET', url: '/api/v1/citizen/grievances', headers: { cookie: b.cookie } })).json().grievances;
+    expect(bView.map((g: { id: string; status: string }) => [g.id, g.status])).toEqual(expect.arrayContaining([[dup, 'MERGED'], [main, 'NEW']]));
+    const dupView = (await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${dup}`, headers: { cookie: b.cookie } })).json();
+    expect(dupView.mergedInto).toMatch(/^NP-/);
+    expect((await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${main}`, headers: { cookie: b.cookie } })).json().supports).toBe(2);
+
+    // Both filers get the main complaint's next update.
+    await enqueueNotifications(pools.notify);
+    await call(dm, 'PATCH', `/api/v1/intake/grievances/${main}/status`, { toStatus: 'ACKNOWLEDGED' });
+    await enqueueNotifications(pools.notify);
+    const rcpt = (await rl.query(`SELECT recipient_id FROM notify.outbox WHERE grievance_id = $1 AND template_code = 'STATUS_ACKNOWLEDGED'`, [main])).rows.map((r) => r.recipient_id);
+    expect(rcpt).toHaveLength(2);
     await rl.end();
   });
 

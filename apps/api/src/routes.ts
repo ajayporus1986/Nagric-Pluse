@@ -13,6 +13,7 @@ import { registerCitizenRoutes } from './citizen/routes.js';
 import { registerOrgRoutes } from './org/routes.js';
 import { registerIntakeRoutes } from './intake/routes.js';
 import { registerPublicIntakeRoutes } from './intake/public.js';
+import { registerVoiceRoutes } from './intake/voice.js';
 import { registerCaseRoutes } from './case/routes.js';
 import { registerAccountabilityRoutes } from './accountability/routes.js';
 import { registerMediaRoutes } from './media/routes.js';
@@ -29,6 +30,7 @@ export function registerRoutes(app: App, deps: AppDeps): void {
   registerOrgRoutes(app, deps);
   registerIntakeRoutes(app, deps);
   registerPublicIntakeRoutes(app, deps);
+  registerVoiceRoutes(app, deps);
   registerCaseRoutes(app, deps);
   registerAccountabilityRoutes(app, deps);
   registerMediaRoutes(app, deps);

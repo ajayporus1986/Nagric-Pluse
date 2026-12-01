@@ -63,6 +63,8 @@ const grievanceCreateBody = z
     locale: z.enum(['hi', 'en']).default('hi'),
     // The filer could not find their exact ward or village (spec F01 area rule): the office routes it.
     areaUnsure: z.boolean().default(false),
+    // F08: neighbours may see the (scrubbed) title and add their voice. Off unless the filer turns it on.
+    shareable: z.boolean().default(false),
     complainant: complainantSchema
   })
   .strict();
@@ -73,7 +75,7 @@ const receiptBody = z.object({ secret: z.string().regex(/^[A-Za-z0-9_-]{43}$/) }
 /** What a citizen or receipt-holder sees of a grievance: status and dates, never staff notes or other filers. */
 interface PublicTimelineRow { to_status: string; created_at: string }
 
-const STATUSES = ['NEW', 'ACKNOWLEDGED', 'IN_PROGRESS', 'RESOLVED', 'REJECTED', 'CLOSED'] as const;
+const STATUSES = ['NEW', 'ACKNOWLEDGED', 'IN_PROGRESS', 'RESOLVED', 'REJECTED', 'CLOSED', 'MERGED'] as const;
 const statusChangeBody = z.object({ toStatus: z.enum(STATUSES), note: z.string().trim().max(2000).optional() }).strict();
 
 /** Allowed forward transitions; anything else throws NP-INTAKE-0003. */
@@ -83,7 +85,9 @@ const TRANSITIONS: Record<string, readonly string[]> = {
   IN_PROGRESS: ['RESOLVED', 'REJECTED'],
   RESOLVED: ['CLOSED', 'IN_PROGRESS'],
   REJECTED: ['CLOSED'],
-  CLOSED: []
+  CLOSED: [],
+  // Reached only through POST /intake/grievances/:id/merge (F08); final.
+  MERGED: []
 };
 
 export function registerIntakeRoutes(app: App, deps: AppDeps): void {
@@ -190,8 +194,8 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
         const r = await c.query<{ id: string }>(
           `INSERT INTO intake.grievances
              (reference_code, node_id, service_id, entity_id, citizen_id, complainant_type, business_profile, friction_report,
-              subject, description, locale, subtype, sla_days, sla_due_at, created_by_ip, receipt_hash, summary_scrubbed, area_unsure)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, CASE WHEN $13::int IS NULL THEN NULL ELSE now() + make_interval(days => $13) END, $14, $15, $16, $17)
+              subject, description, locale, subtype, sla_days, sla_due_at, created_by_ip, receipt_hash, summary_scrubbed, area_unsure, shareable)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, CASE WHEN $13::int IS NULL THEN NULL ELSE now() + make_interval(days => $13) END, $14, $15, $16, $17, $18)
            RETURNING id`,
           [
             refCode, b.nodeId, b.serviceId ?? null, b.entityId ?? null, citizenId, b.complainant.type,
@@ -199,7 +203,7 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
             b.complainant.frictionReport ? JSON.stringify(b.complainant.frictionReport) : null,
             b.subject, b.description, b.locale, b.subtype, slaDays,
             anonymous ? null : req.ip, // F03: no IP kept for an anonymous filing
-            receiptSecret ? sha256(receiptSecret) : null, scrub.scrubbed, b.areaUnsure
+            receiptSecret ? sha256(receiptSecret) : null, scrub.scrubbed, b.areaUnsure, b.shareable
           ]
         );
         const newId = r.rows[0]!.id;
@@ -265,10 +269,13 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
   async function publicView(grievanceId: string) {
     const g = await query<{
       id: string; reference_code: string; node_id: string; subject: string; status: string; complainant_type: string;
-      created_at: string; sla_due_at: string | null; resolved_at: string | null; service_id: string | null;
+      created_at: string; sla_due_at: string | null; resolved_at: string | null; service_id: string | null; merged_ref: string | null; supports: number; shareable: boolean;
     }>(
       pools.intake,
-      'SELECT id, reference_code, node_id, subject, status, complainant_type, created_at, sla_due_at, resolved_at, service_id FROM intake.grievances WHERE id = $1',
+      `SELECT g.id, g.reference_code, g.node_id, g.subject, g.status, g.complainant_type, g.created_at, g.sla_due_at, g.resolved_at, g.service_id, g.shareable,
+              m.reference_code AS merged_ref,
+              g.carried_supports + (SELECT count(*)::int FROM intake.supports s WHERE s.grievance_id = g.id) AS supports
+         FROM intake.grievances g LEFT JOIN intake.grievances m ON m.id = g.merged_into WHERE g.id = $1`,
       [grievanceId]
     );
     const row = g.rows[0]!;
@@ -285,7 +292,8 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
       createdAt: row.created_at, slaDueAt: row.sla_due_at, resolvedAt: row.resolved_at, hasService: Boolean(row.service_id),
       timeline: ev.rows.map((e) => ({ status: e.to_status, at: e.created_at })),
       closure: c ? { windowExpiresAt: c.window_expires_at, confirmed: c.confirmed, autoClosed: c.auto_closed } : null,
-      evidence: ev2
+      evidence: ev2,
+      supports: row.supports, shareable: row.shareable, mergedInto: row.merged_ref
     };
   }
 
@@ -317,7 +325,9 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
       `SELECT g.id, g.reference_code, g.subject, g.status, g.created_at, g.sla_due_at, g.node_id,
               (cc.grievance_id IS NOT NULL AND cc.confirmed IS NULL AND g.status = 'RESOLVED' AND cc.window_expires_at > now()) AS awaiting
          FROM intake.grievances g LEFT JOIN "case".closure_confirmations cc ON cc.grievance_id = g.id
-        WHERE g.citizen_id = $1 ORDER BY g.created_at DESC LIMIT 200`,
+        WHERE g.citizen_id = $1
+           OR g.id IN (SELECT grievance_id FROM intake.co_reporters WHERE citizen_id = $1)
+        ORDER BY g.created_at DESC LIMIT 200`,
       [c.citizenId]
     );
     return {
@@ -334,7 +344,11 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
   // ===== GET /citizen/grievances/:id (own detail) =============================
   app.get('/api/v1/citizen/grievances/:id', { config: { access: { kind: 'public' } }, schema: { params: uuidParam } }, async (req) => {
     const c = await requireCitizen(req);
-    const own = await query(pools.intake, 'SELECT 1 FROM intake.grievances WHERE id = $1 AND citizen_id = $2', [req.params.id, c.citizenId]);
+    const own = await query(
+      pools.intake,
+      `SELECT 1 FROM intake.grievances WHERE id = $1 AND (citizen_id = $2 OR id IN (SELECT grievance_id FROM intake.co_reporters WHERE citizen_id = $2))`,
+      [req.params.id, c.citizenId]
+    );
     // Someone else's complaint looks exactly like a missing one.
     if (!own.rowCount) throw new AppError('NP-INTAKE-0001', {});
     return publicView(req.params.id);
