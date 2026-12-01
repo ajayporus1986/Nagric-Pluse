@@ -201,6 +201,19 @@ export class PolicyService {
     return featureAvailability(this.current().snapshot, featureCode, this.pathOf(nodeId), new Date());
   }
 
+  /** Cached node, or NP-SCOPE-0001 if unknown. */
+  node(nodeId: string): CachedNode {
+    const n = this.current().nodes.get(nodeId);
+    if (!n) throw new AppError('NP-SCOPE-0001', { nodeId });
+    return n;
+  }
+
+  /** Whether a node has any active child node (i.e. a finer area exists below it). */
+  hasActiveChildren(nodeId: string): boolean {
+    const st = this.current();
+    return (st.children.get(nodeId) ?? []).some((id) => st.nodes.get(id)?.active);
+  }
+
   /** Node ids in the subtree of `rootId` (breadth-first, including the root), capped at `limit`. */
   subtree(rootId: string, limit: number): string[] {
     const st = this.current();

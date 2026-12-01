@@ -8,7 +8,7 @@
  */
 import { useState, type FormEvent } from 'react';
 import { del, get, post } from '../api';
-import { Dialog, ErrorBox, Field, useAction, useAsync } from '../components';
+import { ConfirmButton, Dialog, ErrorBox, Field, useAction, useAsync } from '../components';
 import { useT } from '../i18n';
 import type { Capabilities, NotifiedService, Office, OrgEntity, Post } from '../types';
 import { ProposeDialog, type Proposal } from './Propose';
@@ -131,9 +131,7 @@ function OfficesSection({
               <td className="mono">{o.phone ?? ''}</td>
               <td className="actions">
                 {canCreate && (
-                  <button type="button" className="danger small" disabled={retire.busy} onClick={() => void retire.run(o.id)}>
-                    {t('retire')}
-                  </button>
+                  <ConfirmButton label={t('retire')} confirmLabel={t('confirmRetire')} busy={retire.busy} onConfirm={() => void retire.run(o.id)} />
                 )}
               </td>
             </tr>
@@ -250,14 +248,10 @@ function PostsSection({
                   </button>
                 )}
                 {canCreate && p.holder && (
-                  <button type="button" className="secondary small" disabled={endHolder.busy} onClick={() => void endHolder.run(p.id)}>
-                    {t('endHolder')}
-                  </button>
+                  <ConfirmButton className="secondary small" label={t('endHolder')} confirmLabel={t('confirmEndHolder')} busy={endHolder.busy} onConfirm={() => void endHolder.run(p.id)} />
                 )}
                 {canCreate && !p.holder && (
-                  <button type="button" className="danger small" disabled={retire.busy} onClick={() => void retire.run(p.id)}>
-                    {t('retire')}
-                  </button>
+                  <ConfirmButton label={t('retire')} confirmLabel={t('confirmRetire')} busy={retire.busy} onConfirm={() => void retire.run(p.id)} />
                 )}
               </td>
             </tr>
@@ -392,9 +386,7 @@ function ServicesSection({
                   </>
                 )}
                 {canCreate && (
-                  <button type="button" className="danger small" disabled={retire.busy} onClick={() => void retire.run(s.id)}>
-                    {t('retire')}
-                  </button>
+                  <ConfirmButton label={t('retire')} confirmLabel={t('confirmRetire')} busy={retire.busy} onConfirm={() => void retire.run(s.id)} />
                 )}
               </td>
             </tr>

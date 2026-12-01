@@ -665,7 +665,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     const filed = await app.inject({
       method: 'POST', url: '/api/v1/intake/grievances', headers: { cookie: cCookie, 'x-csrf-token': cCsrf },
       payload: {
-        nodeId: 'D144', serviceId, entityId, additionalEntityIds: [extraEntityId], subtype: 'ENFORCEMENT_EVICTION',
+        nodeId: 'D144', areaUnsure: true, serviceId, entityId, additionalEntityIds: [extraEntityId], subtype: 'ENFORCEMENT_EVICTION',
         subject: 'Had to pay to get a water connection', description: 'Office demanded cash before processing.',
         complainant: {
           type: 'BUSINESS',
@@ -681,7 +681,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     // Filing anonymously needs no citizen session at all.
     const anon = await app.inject({
       method: 'POST', url: '/api/v1/intake/grievances',
-      payload: { nodeId: 'D144', subject: 'Streetlight broken for weeks', description: 'Outside house 12, dark since a month.', complainant: { type: 'ANONYMOUS' } }
+      payload: { nodeId: 'D144', areaUnsure: true, subject: 'Streetlight broken for weeks', description: 'Outside house 12, dark since a month.', complainant: { type: 'ANONYMOUS' } }
     });
     expect(anon.statusCode, anon.body).toBe(201);
 
@@ -707,7 +707,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
       (
         await app.inject({
           method: 'POST', url: '/api/v1/intake/grievances',
-          payload: { nodeId: 'D144', subtype: 'NOT_A_REAL_SUBTYPE', subject: 'Streetlight broken', description: 'Dark for a month.', complainant: { type: 'ANONYMOUS' } }
+          payload: { nodeId: 'D144', areaUnsure: true, subtype: 'NOT_A_REAL_SUBTYPE', subject: 'Streetlight broken', description: 'Dark for a month.', complainant: { type: 'ANONYMOUS' } }
         })
       ).json().error.code
     ).toBe('NP-INTAKE-0002');
@@ -716,7 +716,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
         await app.inject({
           method: 'POST', url: '/api/v1/intake/grievances',
           payload: {
-            nodeId: 'D144', additionalEntityIds: ['00000000-0000-0000-0000-000000000000'],
+            nodeId: 'D144', areaUnsure: true, additionalEntityIds: ['00000000-0000-0000-0000-000000000000'],
             subject: 'Streetlight broken', description: 'Dark for a month.', complainant: { type: 'ANONYMOUS' }
           }
         })
@@ -755,6 +755,84 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     expect(after.json().status).toBe('RESOLVED');
     expect(after.json().resolvedAt).not.toBeNull();
     expect(after.json().events.map((e: { toStatus: string }) => e.toStatus)).toEqual(['NEW', 'ACKNOWLEDGED', 'IN_PROGRESS', 'RESOLVED']);
+  });
+
+  it('Phase 5 intake: area rule, service inheritance, scrubber, idempotency, anonymous receipt and citizen tracking', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username = 'dm1'`);
+    const dm = await signIn('dm1');
+    const file = (payload: object, headers: Record<string, string> = {}) => app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers, payload });
+    const anonBase = { subject: 'Drain overflowing', description: 'Sewage on the road near the school.', complainant: { type: 'ANONYMOUS' } };
+
+    // Area rule: D144 has finer areas below it, so filing there needs "not sure"; a leaf (SUB_A) does not.
+    expect((await file({ nodeId: 'D144', ...anonBase })).json().error.code).toBe('NP-INTAKE-0006');
+    expect((await file({ nodeId: 'D144', areaUnsure: true, ...anonBase })).statusCode).toBe(201);
+
+    // A district service is offered in every tehsil below; a tehsil service is not offered in its sibling.
+    const dSvc = (await call(dm, 'POST', '/api/v1/registry/services', { nodeId: 'D144', code: 'drain_cleaning', nameEn: 'Drain cleaning', nameHi: 'नाली सफाई', departmentEn: 'Municipal', departmentHi: 'नगर', slaDays: 3 })).json().id;
+    const bSvc = (await call(dm, 'POST', '/api/v1/registry/services', { nodeId: 'SUB_B', code: 'drain_cleaning_b', nameEn: 'Drain cleaning B', nameHi: 'नाली सफाई बी', departmentEn: 'Municipal', departmentHi: 'नगर', slaDays: 3 })).json().id;
+    const inherited = await file({ nodeId: 'SUB_A', serviceId: dSvc, ...anonBase });
+    expect(inherited.statusCode, inherited.body).toBe(201);
+    expect((await file({ nodeId: 'SUB_A', serviceId: bSvc, ...anonBase })).json().error.code).toBe('NP-INTAKE-0010');
+
+    // Public lookups for the citizen app: area drill-down, search, and services offered in an area.
+    const top = (await app.inject({ method: 'GET', url: '/api/v1/public/areas' })).json();
+    expect(top.areas.map((a: { id: string }) => a.id)).toContain('UP');
+    const d = (await app.inject({ method: 'GET', url: '/api/v1/public/areas?parentId=D144' })).json();
+    expect(d.path.map((p: { id: string }) => p.id)).toEqual(['UP', 'D144']);
+    expect(d.areas).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'SUB_A', childCount: 0, filingOpen: true })]));
+    expect((await app.inject({ method: 'GET', url: '/api/v1/public/areas?q=Tehsil' })).json().areas.length).toBeGreaterThanOrEqual(2);
+    const offered = (await app.inject({ method: 'GET', url: '/api/v1/public/services?nodeId=SUB_A' })).json().services.map((x: { id: string }) => x.id);
+    expect(offered).toContain(dSvc);
+    expect(offered).not.toContain(bSvc);
+
+    // Anonymous: a one-time 256-bit receipt, no IP kept, and tracking by receipt (same 404 for a wrong one).
+    const { id: anonId, receiptSecret, referenceCode } = inherited.json() as { id: string; receiptSecret: string; referenceCode: string };
+    expect(receiptSecret).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect((await rl.query('SELECT created_by_ip, receipt_hash IS NOT NULL AS has FROM intake.grievances WHERE id = $1', [anonId])).rows[0]).toEqual({ created_by_ip: null, has: true });
+    const track = await app.inject({ method: 'POST', url: '/api/v1/receipts/lookup', payload: { secret: receiptSecret } });
+    expect(track.json()).toMatchObject({ referenceCode, status: 'NEW', area: { id: 'SUB_A' }, timeline: [{ status: 'NEW' }], closure: null });
+    expect(track.json().description).toBeUndefined();
+    const wrong = await app.inject({ method: 'POST', url: '/api/v1/receipts/lookup', payload: { secret: 'A'.repeat(43) } });
+    expect(wrong.json().error.code).toBe('NP-INTAKE-0008');
+
+    // Scrubber: personal data is masked in the shared summary and reported back so the filer can be warned.
+    const leaky = await file({ nodeId: 'SUB_A', subject: 'Water bill wrong', description: 'Call me on +91 98100 11101 or mail a.b@example.com; Aadhaar 2345 6789 0123.', complainant: { type: 'ANONYMOUS' } });
+    expect(leaky.json().personalDataFound.sort()).toEqual(['AADHAAR', 'EMAIL', 'PHONE']);
+    const det = await call(dm, 'GET', `/api/v1/intake/grievances/${leaky.json().id}`);
+    expect(det.json().summaryScrubbed).toBe('Call me on [PHONE] or mail [EMAIL]; Aadhaar [AADHAAR].');
+    expect(det.json().description).toContain('98100 11101');
+
+    // Idempotency: a retry returns the first result (receipt included); same key + different body is refused.
+    const key = { 'idempotency-key': 'retry-test-0000000001' };
+    const first = await file({ nodeId: 'SUB_A', ...anonBase }, key);
+    const again = await file({ nodeId: 'SUB_A', ...anonBase }, key);
+    expect(again.statusCode).toBe(201);
+    expect(again.json()).toMatchObject({ id: first.json().id, referenceCode: first.json().referenceCode, receiptSecret: first.json().receiptSecret, replayed: true });
+    expect((await file({ nodeId: 'SUB_A', ...anonBase, subject: 'Something else' }, key)).json().error.code).toBe('NP-INTAKE-0007');
+    expect((await file({ nodeId: 'SUB_A', ...anonBase }, { 'idempotency-key': 'short' })).json().error.code).toBe('NP-INTAKE-0009');
+    expect((await rl.query('SELECT count(*)::int AS n FROM intake.grievances WHERE subject = $1 AND node_id = $2', ['Drain overflowing', 'SUB_A'])).rows[0].n).toBe(2);
+
+    // Citizen tracking: own list and detail; another citizen's complaint looks missing.
+    async function citizenSession(mobile: string) {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp: otpSender.sent.get(`+91${mobile}`)! } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    }
+    const me = await citizenSession('9123450001');
+    const other = await citizenSession('9123450002');
+    const mine = await file({ nodeId: 'SUB_A', subject: 'Road pothole', description: 'Deep pothole near the market.', complainant: { type: 'CITIZEN' } }, me);
+    expect(mine.statusCode, mine.body).toBe(201);
+    expect(mine.json().receiptSecret).toBeUndefined();
+    const list = await app.inject({ method: 'GET', url: '/api/v1/citizen/grievances', headers: { cookie: me.cookie } });
+    expect(list.json().grievances).toEqual([expect.objectContaining({ id: mine.json().id, status: 'NEW', awaitingConfirmation: false, area: expect.objectContaining({ id: 'SUB_A' }) })]);
+    expect((await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${mine.json().id}`, headers: { cookie: me.cookie } })).json()).toMatchObject({ subject: 'Road pothole', timeline: [{ status: 'NEW' }] });
+    expect((await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${mine.json().id}`, headers: { cookie: other.cookie } })).json().error.code).toBe('NP-INTAKE-0001');
+    expect((await app.inject({ method: 'GET', url: '/api/v1/citizen/grievances' })).json().error.code).toBe('NP-CIT-0008');
+    await rl.end();
   });
 
   it('assigns a case, escalates it past its SLA, and closes it by citizen confirmation (and by auto-close on timeout)', async () => {
@@ -900,7 +978,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
       const cCsrf = v.json().csrfToken as string;
       const filed = await app.inject({
         method: 'POST', url: '/api/v1/intake/grievances', headers: { cookie: cCookie, 'x-csrf-token': cCsrf },
-        payload: { nodeId: 'D144', entityId, subject: 'No water supply', description: 'Dry taps for three days.', complainant: { type: 'CITIZEN' } }
+        payload: { nodeId: 'D144', areaUnsure: true, entityId, subject: 'No water supply', description: 'Dry taps for three days.', complainant: { type: 'CITIZEN' } }
       });
       expect(filed.statusCode, filed.body).toBe(201);
       const id = filed.json().id as string;
@@ -934,6 +1012,11 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     expect(totals.met).toBeGreaterThanOrEqual(1);
     expect(totals.breached).toBeGreaterThanOrEqual(1);
     expect(totals.escalated).toBeGreaterThanOrEqual(1);
+    // Averages are numbers (or null), never Postgres numeric strings: the console calls toFixed() on them.
+    for (const r of dash.json().rows as { avgTimeToResolutionHours: unknown; avgTimeToFirstAckHours: unknown }[]) {
+      expect(r.avgTimeToResolutionHours === null || typeof r.avgTimeToResolutionHours === 'number').toBe(true);
+      expect(r.avgTimeToFirstAckHours === null || typeof r.avgTimeToFirstAckHours === 'number').toBe(true);
+    }
 
     // ---- Person-level metrics: evidence-gated, narrower audience. ----
     // (The rollup groups by assignee across ALL of "case".assignments within
@@ -949,6 +1032,9 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     // Evidence now met (2 resolved, 2 distinct citizens): the row appears.
     await rollupPersonMetrics(pools.accountability, 30, 2, 2);
     officers = await call(depthead, 'GET', '/api/v1/accountability/officers?nodeId=D144');
+    for (const r of officers.json().rows as { avgTimeToResolutionHours: unknown }[]) {
+      expect(r.avgTimeToResolutionHours === null || typeof r.avgTimeToResolutionHours === 'number').toBe(true);
+    }
     const clerk1Row = officers.json().rows.find((r: { assigneeUserId: string }) => r.assigneeUserId === clerk1Id);
     expect(clerk1Row.resolvedCount).toBeGreaterThanOrEqual(2);
     expect(clerk1Row.distinctCitizens).toBeGreaterThanOrEqual(2);

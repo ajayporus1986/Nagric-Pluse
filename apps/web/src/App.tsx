@@ -4,7 +4,7 @@
  * capability map, so the UI never shows functions the API would refuse.
  */
 import { useCallback, useEffect, useState } from 'react';
-import { ApiError, api, get, setCsrf, setSessionLostHandler } from './api';
+import { ApiError, api, get, setApiLocale, setCsrf, setSessionLostHandler } from './api';
 import { ErrorBoundary, ErrorBox, useAsync } from './components';
 import { DICTS, LocaleContext, useT, type TKey } from './i18n';
 import { ChangePasswordForm, LoginForm, MfaEnrollForm, MfaVerifyForm, type NextStep } from './pages/SignIn';
@@ -60,6 +60,7 @@ export function App() {
     }
     void api('PUT', '/api/v1/auth/locale', { locale: l }).catch(() => undefined);
   }, []);
+  setApiLocale(locale);
   useEffect(() => {
     document.documentElement.lang = locale;
     document.title = `${DICTS[locale].appName} · ${DICTS[locale].appTagline}`;

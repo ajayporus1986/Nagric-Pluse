@@ -37,12 +37,25 @@ export function setSessionLostHandler(fn: () => void): void {
   onSessionLost = fn;
 }
 
-/** Codes that mean "you are not signed in any more". */
-const SESSION_CODES: ErrorCode[] = ['NP-AUTH-0001', 'NP-SESS-0001', 'NP-SESS-0002', 'NP-AUTH-0004'];
+/**
+ * Language of the console, set by the app whenever it changes. Calls that do not
+ * pass a locale use it, so server messages (errors especially) always match the
+ * language on screen.
+ */
+let currentLocale: Locale = 'hi';
+export function setApiLocale(l: Locale): void {
+  currentLocale = l;
+}
+
+/** Codes that mean "you are not signed in any more" (staff and citizen sessions). */
+const SESSION_CODES: ErrorCode[] = ['NP-AUTH-0001', 'NP-SESS-0001', 'NP-SESS-0002', 'NP-AUTH-0004', 'NP-CIT-0006', 'NP-CIT-0007'];
 
 /** Performs a JSON request; throws ApiError on any failure. */
-export async function api<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown, locale: Locale = 'hi'): Promise<T> {
-  const headers: Record<string, string> = { accept: 'application/json', 'accept-language': locale };
+export async function api<T>(
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown, localeArg?: Locale, extraHeaders?: Record<string, string>
+): Promise<T> {
+  const locale = localeArg ?? currentLocale;
+  const headers: Record<string, string> = { accept: 'application/json', 'accept-language': locale, ...extraHeaders };
   if (body !== undefined) headers['content-type'] = 'application/json';
   if (method !== 'GET' && csrfToken) headers['x-csrf-token'] = csrfToken;
 

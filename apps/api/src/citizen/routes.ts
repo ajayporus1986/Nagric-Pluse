@@ -30,12 +30,12 @@ import { AppError } from '../core/errors.js';
 import { query, withTx } from '../db/pools.js';
 import { writeAudit } from '../audit/outbox.js';
 import type { App, AppDeps } from '../http/app.js';
-import { encryptField, generateNumericOtp, safeEqual, sha256 } from '../security/crypto.js';
+import { citizenLookupKey, encryptField, generateNumericOtp, lookupHash, safeEqual } from '../security/crypto.js';
 import { bucketKey, dbRateLimit, resetRateLimit } from './rate-limit.js';
 import { citizenCookieName, createCitizenSession, csrfFor, csrfValid, loadCitizenSession, revokeCitizenSession, type CitizenAuthContext } from './sessions.js';
 
 /** AAD for the mobile-number ciphertext column, binding ciphertext to its citizen row. */
-const mobileAad = (citizenId: string) => `citizen.citizens.mobile_number:${citizenId}`;
+export const mobileAad = (citizenId: string) => `citizen.citizens.mobile_number:${citizenId}`;
 
 /**
  * Normalises an Indian mobile number to "+91XXXXXXXXXX". Accepts a bare
@@ -58,6 +58,10 @@ const localeBody = z.object({ locale: z.enum(['hi', 'en']) }).strict();
 
 export function registerCitizenRoutes(app: App, deps: AppDeps): void {
   const { cfg, pools, policy, ring, otpSender } = deps;
+  // Keyed hashes: a leaked table cannot be reversed by enumerating every mobile number or OTP.
+  const lookupKey = citizenLookupKey(cfg.CITIZEN_LOOKUP_KEY, ring);
+  const mobileLookup = (mobile: string) => lookupHash(lookupKey, 'mobile', mobile);
+  const otpLookup = (mobileHash: Buffer, otp: string) => lookupHash(lookupKey, 'otp', `${mobileHash.toString('hex')}|${otp}`);
   const cookieName = citizenCookieName(cfg.COOKIE_SECURE);
   const times = { idleMinutes: cfg.CITIZEN_SESSION_IDLE_MINUTES, absoluteHours: cfg.CITIZEN_SESSION_ABSOLUTE_HOURS };
 
@@ -99,7 +103,7 @@ export function registerCitizenRoutes(app: App, deps: AppDeps): void {
       requireAvailable(nodeId);
       const mobile = normalizeIndianMobile(req.body.mobileNumber);
       if (!mobile) throw new AppError('NP-CIT-0002');
-      const mobileHash = sha256(mobile);
+      const mobileHash = mobileLookup(mobile);
 
       await dbRateLimit(pools.citizen, bucketKey('cit-otp-req-ip', req.ip), 30, 600);
       await dbRateLimit(pools.citizen, bucketKey('cit-otp-req-mobile', mobile), 5, 600);
@@ -109,7 +113,7 @@ export function registerCitizenRoutes(app: App, deps: AppDeps): void {
         await c.query(
           `INSERT INTO citizen.otp_challenges (mobile_hash, purpose, otp_hash, node_id, expires_at, ip)
            VALUES ($1, 'LOGIN', $2, $3, now() + make_interval(secs => $4), $5)`,
-          [mobileHash, sha256(otp), nodeId, cfg.OTP_TTL_SECONDS, req.ip]
+          [mobileHash, otpLookup(mobileHash, otp), nodeId, cfg.OTP_TTL_SECONDS, req.ip]
         );
         await writeAudit(c, 'citizen', {
           action: 'citizen.otp.requested',
@@ -135,7 +139,7 @@ export function registerCitizenRoutes(app: App, deps: AppDeps): void {
       requireAvailable(nodeId);
       const mobile = normalizeIndianMobile(req.body.mobileNumber);
       if (!mobile) throw new AppError('NP-CIT-0002');
-      const mobileHash = sha256(mobile);
+      const mobileHash = mobileLookup(mobile);
 
       await dbRateLimit(pools.citizen, bucketKey('cit-otp-verify-ip', req.ip), 60, 600);
       await dbRateLimit(pools.citizen, bucketKey('cit-otp-verify-mobile', mobile), cfg.OTP_MAX_ATTEMPTS * 3, 600);
@@ -167,7 +171,7 @@ export function registerCitizenRoutes(app: App, deps: AppDeps): void {
           await writeAudit(c, 'citizen', { action: 'citizen.otp.verify_failed', ip: req.ip, detail: { reason: 'too_many_attempts' } });
           return { kind: 'TOO_MANY' };
         }
-        if (!safeEqual(sha256(otp), challenge.otp_hash)) {
+        if (!safeEqual(otpLookup(mobileHash, otp), challenge.otp_hash)) {
           await c.query('UPDATE citizen.otp_challenges SET attempts = attempts + 1 WHERE id = $1', [challenge.id]);
           await writeAudit(c, 'citizen', { action: 'citizen.otp.verify_failed', ip: req.ip, detail: { reason: 'wrong_code' } });
           return { kind: 'WRONG' };

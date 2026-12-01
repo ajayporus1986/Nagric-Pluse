@@ -136,6 +136,7 @@ table.list tr:hover { background: var(--surface-2); }
 table.list tr.active { background: var(--accent-soft); }
 .actions { white-space: nowrap; }
 .actions .small-number { width: 4.5em; margin-right: 4px; }
+.confirm-inline { display: inline-flex; gap: 4px; }
 .trace { margin: 4px 0 0; padding-left: 18px; font-size: 0.85rem; }
 .dec { font-family: ui-monospace, monospace; font-size: 0.75rem; font-weight: 700; }
 .dec-BLOCK { color: var(--off); }
@@ -150,3 +151,13 @@ dialog {
 dialog::backdrop { background: rgb(10 20 20 / 0.45); backdrop-filter: blur(1px); }
 dialog h2 { color: var(--accent); }
 .impact { padding-left: 18px; }
+
+/* Phones: grid children may shrink below their content, and wide tables scroll
+   inside themselves instead of pushing the whole page sideways. */
+.shell > * { min-width: 0; }
+@media (max-width: 860px) {
+  main { padding: 12px; }
+  table.list, .card table { display: block; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .topbar { padding: 10px 12px; }
+  dialog { width: calc(100% - 16px); }
+}
