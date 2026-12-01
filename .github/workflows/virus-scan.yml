@@ -1,0 +1,43 @@
+name: virus-scan
+# ClamAV scan of the whole repository and the built web and API bundles, with
+# signatures downloaded fresh on every run. Fails if anything is detected.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '41 2 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  clamav:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -r build
+      - name: Install ClamAV and fetch current signatures
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clamav
+          sudo systemctl stop clamav-freshclam || true
+          sudo freshclam --stdout
+      - name: Scan source, dependencies and build output
+        run: |
+          set -o pipefail
+          clamscan --recursive --infected --stdout --max-filesize=100M --max-scansize=400M \
+            --exclude-dir='/\.git$' . | tee clamav-report.txt
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: clamav-report
+          path: clamav-report.txt

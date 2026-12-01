@@ -61,9 +61,17 @@ export async function api<T>(
   if (body !== undefined && !raw) headers['content-type'] = 'application/json';
   if (method !== 'GET' && csrfToken) headers['x-csrf-token'] = csrfToken;
 
+  // Only this site's own API may be called: a path (or an upload link the server
+  // returned) that points anywhere else is refused before any request is made.
+  const target = new URL(path, window.location.origin);
+  if (target.origin !== window.location.origin || !target.pathname.startsWith('/api/')) {
+    throw new ApiError('NP-CLIENT-0001', ERRORS['NP-CLIENT-0001'][locale], 0);
+  }
+  const safePath = `${target.pathname}${target.search}`;
+
   let res: Response;
   try {
-    res = await fetch(path, { method, headers, credentials: 'same-origin', body: body === undefined ? undefined : raw ? (body as Blob) : JSON.stringify(body) });
+    res = await fetch(safePath, { method, headers, credentials: 'same-origin', body: body === undefined ? undefined : raw ? (body as Blob) : JSON.stringify(body) });
   } catch (e) {
     // Network down, DNS, CORS, etc. Logged locally only (the server is unreachable anyway).
     console.warn('NP-CLIENT-0001', path, e);
