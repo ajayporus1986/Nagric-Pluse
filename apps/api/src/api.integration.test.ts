@@ -167,6 +167,8 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     await seedUser(owner, 'reviewer1', [['INTEGRITY_REVIEWER', 'D144']]);
     await seedUser(owner, 'state1', [['STATE_LEADERSHIP', 'UP']]);
     await seedUser(owner, 'nat1', [['NATIONAL_LEADERSHIP', 'IN']]);
+    await seedUser(owner, 'ohead1', [['OFFICE_HEAD', 'SUB_A']]);
+    await seedUser(owner, 'dpo1', [['DATA_PROTECTION_OFFICER', 'D144']]);
     await owner.end();
 
     const cfg = loadConfig({
@@ -1065,6 +1067,90 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     await enqueueNotifications(pools.notify);
     const rcpt = (await rl.query(`SELECT recipient_id FROM notify.outbox WHERE grievance_id = $1 AND template_code = 'STATUS_ACKNOWLEDGED'`, [main])).rows.map((r) => r.recipient_id);
     expect(rcpt).toHaveLength(2);
+    await rl.end();
+  });
+
+  it('F11 statutory appeals: rules from the Act, eligibility and windows, routing to the post holder, orders and the public register', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`DELETE FROM citizen.rate_limits`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username IN ('dm1', 'clerk1', 'ohead1')`);
+    const dm = await signIn('dm1');
+    const clerk = await signIn('clerk1');
+    const oh = await signIn('ohead1');
+    async function citizenSession(mobile: string) {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp: otpSender.sent.get(`+91${mobile}`)! } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    }
+    const me = await citizenSession('9123454001');
+    const other = await citizenSession('9123454002');
+    const svc = (await call(dm, 'POST', '/api/v1/registry/services', { nodeId: 'D144', code: 'income_certificate', nameEn: 'Income certificate', nameHi: 'आय प्रमाण पत्र', departmentEn: 'Revenue', departmentHi: 'राजस्व', slaDays: 7 })).json().id as string;
+    const office = (await rl.query(`INSERT INTO registry.offices (node_id, name_en, name_hi, department_en, department_hi, created_by) VALUES ('SUB_A','Tehsil office A','तहसील कार्यालय ए','Revenue','राजस्व',$1) RETURNING id`, [ids.get('dm1')])).rows[0].id;
+    const post = (await rl.query(`INSERT INTO registry.posts (office_id, title_en, title_hi, created_by) VALUES ($1,'Sub-Divisional Magistrate','उप जिलाधिकारी',$2) RETURNING id`, [office, ids.get('dm1')])).rows[0].id;
+    await rl.query(`INSERT INTO registry.post_holders (post_id, user_id, created_by) VALUES ($1,$2,$3)`, [post, ids.get('ohead1'), ids.get('dm1')]);
+    await rl.query(`UPDATE registry.services SET first_appeal_officer_post_id = $2 WHERE id = $1`, [svc, post]);
+    const fileG = async () => (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers: me, payload: { nodeId: 'SUB_A', serviceId: svc, subject: 'Income certificate not issued', description: 'Applied 3 weeks ago.', complainant: { type: 'CITIZEN' } } })).json().id as string;
+    const g = await fileG();
+    const appeal = (h: Record<string, string>, body: object) => app.inject({ method: 'POST', url: '/api/v1/appeals', headers: h, payload: body });
+    const grounds = 'The certificate was not issued within the notified time limit.';
+
+    // No rule loaded: no appeal (never a guessed window). Only DM / department head load rules.
+    expect((await appeal(me, { grievanceId: g, grounds })).json().error.code).toBe('NP-APPEAL-0009');
+    const rule = { firstAppealWindowDays: 30, firstAppealDecisionDays: 30, secondAppealWindowDays: 60, secondAppealDecisionDays: 60, sourceReference: 'UP Janhit Guarantee Adhiniyam 2011, s.6; Rules 2011, r.5' };
+    expect((await call(clerk, 'PUT', `/api/v1/appeal/rules/${svc}`, rule)).json().error.code).toBe('NP-POL-0001');
+    expect((await call(dm, 'PUT', `/api/v1/appeal/rules/${svc}`, rule)).statusCode).toBe(200);
+    expect((await app.inject({ method: 'GET', url: `/api/v1/appeal/rules/${svc}` })).json()).toMatchObject({ firstAppealWindowDays: 30 });
+
+    // Not yet eligible (time limit not over); only the filer may appeal.
+    expect((await appeal(me, { grievanceId: g, grounds })).json().error.code).toBe('NP-APPEAL-0003');
+    await rl.query(`UPDATE intake.grievances SET sla_due_at = now() - interval '2 days' WHERE id = $1`, [g]);
+    expect((await appeal(other, { grievanceId: g, grounds })).json().error.code).toBe('NP-APPEAL-0005');
+    const filed = await appeal(me, { grievanceId: g, grounds });
+    expect(filed.statusCode, filed.body).toBe(201);
+    expect(filed.json()).toMatchObject({ level: 1, postVacant: false, routedNodeId: 'SUB_A' });
+    const appealId = filed.json().id as string;
+    expect((await appeal(me, { grievanceId: g, grounds })).json().error.code).toBe('NP-APPEAL-0004');
+    expect((await appeal(me, { grievanceId: g, grounds, level: 2 })).json().error.code).toBe('NP-APPEAL-0008');
+
+    // Outside the window: refused.
+    const late = await fileG();
+    await rl.query(`UPDATE intake.grievances SET sla_due_at = now() - interval '40 days' WHERE id = $1`, [late]);
+    expect((await appeal(me, { grievanceId: late, grounds })).json().error.code).toBe('NP-APPEAL-0003');
+
+    // The routed officer's queue; only that officer decides.
+    const q = (await call(oh, 'GET', '/api/v1/appeals?nodeId=SUB_A')).json().appeals;
+    expect(q).toEqual([expect.objectContaining({ id: appealId, status: 'FILED', overdue: false })]);
+    const order = { decision: 'ALLOWED', textEn: 'Issue the certificate within 3 days. Penalty imposed.', textHi: 'तीन दिन में प्रमाण पत्र जारी करें। अर्थदंड लगाया गया।', orderReference: 'SDM/A/2026/17', orderedOn: '2026-12-01',
+      entries: [{ kind: 'PENALTY', amountPaise: 25000 * 100, officerPostId: post }, { kind: 'COMPENSATION', amountPaise: 500 * 100 }] };
+    expect((await call(dm, 'POST', `/api/v1/appeals/${appealId}/order`, order)).json().error.code).toBe('NP-POL-0001');
+    expect((await call(oh, 'POST', `/api/v1/appeals/${appealId}/hearings`, { scheduledAt: '2026-12-05T05:30:00Z', mode: 'IN_PERSON', placeOrNote: 'Tehsil court room' })).statusCode).toBe(201);
+    expect((await call(oh, 'POST', `/api/v1/appeals/${appealId}/order`, { ...order, entries: [{ kind: 'PENALTY', amountPaise: 100 }] })).json().error.code).toBe('NP-VAL-0001');
+    const decided = await call(oh, 'POST', `/api/v1/appeals/${appealId}/order`, order);
+    expect(decided.statusCode, decided.body).toBe(201);
+    expect(decided.json()).toMatchObject({ status: 'DECIDED', order: { decision: 'ALLOWED' }, register: [{ kind: 'PENALTY', amountPaise: 2500000 }, { kind: 'COMPENSATION', amountPaise: 50000 }] });
+    expect((await call(oh, 'POST', `/api/v1/appeals/${appealId}/order`, order)).json().error.code).toBe('NP-APPEAL-0007');
+    await expect(rl.query(`UPDATE appeal.orders SET decision = 'DISMISSED'`)).resolves.toBeDefined(); // owner can; the module role cannot:
+    await expect(pools.appeal.query(`UPDATE appeal.orders SET decision = 'DISMISSED'`)).rejects.toThrow(/permission denied/);
+    await rl.query(`UPDATE appeal.orders SET decision = 'ALLOWED' WHERE appeal_id = $1`, [appealId]);
+
+    // The filer sees it; the decision is notified; the public register shows posts and amounts, no names.
+    const view = (await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${g}`, headers: { cookie: me.cookie } })).json();
+    expect(view.appeals).toEqual([expect.objectContaining({ level: 1, status: 'DECIDED', order: expect.objectContaining({ decision: 'ALLOWED' }) })]);
+    expect((await app.inject({ method: 'GET', url: `/api/v1/appeals/${appealId}`, headers: { cookie: other.cookie } })).json().error.code).toBe('NP-APPEAL-0001');
+    await enqueueNotifications(pools.notify);
+    expect((await rl.query(`SELECT count(*)::int AS n FROM notify.outbox WHERE dedupe_key = $1`, [`appeal:${appealId}`])).rows[0].n).toBe(1);
+    const reg = (await app.inject({ method: 'GET', url: '/api/v1/public/penalty-register?nodeId=D144' })).json().entries;
+    expect(reg).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'PENALTY', amountPaise: 2500000, post: expect.objectContaining({ titleEn: 'Sub-Divisional Magistrate' }) })]));
+    expect(JSON.stringify(reg)).not.toContain('ohead1');
+
+    // Second appeal after the first is decided: to the service's area.
+    const second = await appeal(me, { grievanceId: g, grounds: 'Order of first appeal not complied with.', level: 2 });
+    expect(second.json()).toMatchObject({ level: 2, routedNodeId: 'D144', postVacant: false });
+    // Leave no overdue complaints behind for the escalation and KPI tests that follow.
+    await rl.query(`UPDATE intake.grievances SET sla_due_at = now() + interval '30 days' WHERE id = ANY($1::uuid[])`, [[g, late]]);
     await rl.end();
   });
 

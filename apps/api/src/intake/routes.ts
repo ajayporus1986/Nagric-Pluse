@@ -286,6 +286,12 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
     const node = policy.node(row.node_id);
     const c = cc.rows[0];
     const ev2 = await evidenceOf(grievanceId);
+    const ap = await query<{ id: string; level: number; status: string; decision_due_at: string; created_at: string; post_vacant: boolean; decision: string | null; order_reference: string | null; ordered_on: string | null }>(
+      pools.intake,
+      `SELECT a.id, a.level, a.status, a.decision_due_at, a.created_at, a.post_vacant, o.decision, o.order_reference, o.ordered_on
+         FROM appeal.appeals a LEFT JOIN appeal.orders o ON o.appeal_id = a.id WHERE a.grievance_id = $1 ORDER BY a.level`,
+      [grievanceId]
+    );
     return {
       id: row.id, referenceCode: row.reference_code, subject: row.subject, status: row.status, complainantType: row.complainant_type,
       area: { id: node.id, nameEn: node.nameEn, nameHi: node.nameHi },
@@ -293,7 +299,11 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
       timeline: ev.rows.map((e) => ({ status: e.to_status, at: e.created_at })),
       closure: c ? { windowExpiresAt: c.window_expires_at, confirmed: c.confirmed, autoClosed: c.auto_closed } : null,
       evidence: ev2,
-      supports: row.supports, shareable: row.shareable, mergedInto: row.merged_ref
+      supports: row.supports, shareable: row.shareable, mergedInto: row.merged_ref,
+      appeals: ap.rows.map((a) => ({
+        id: a.id, level: a.level, status: a.status, decisionDueAt: a.decision_due_at, createdAt: a.created_at, postVacant: a.post_vacant,
+        order: a.decision ? { decision: a.decision, orderReference: a.order_reference, orderedOn: a.ordered_on } : null
+      }))
     };
   }
 
