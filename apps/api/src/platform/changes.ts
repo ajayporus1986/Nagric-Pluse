@@ -32,7 +32,8 @@ export const PAYLOADS = {
   FEATURE_SETTING: z.object({ featureCode, state: toggle }).strict(),
   REALM_SETTING: z.object({ realm: z.enum(['GOVERNMENT', 'PARTY', 'OBSERVER']), state: toggle }).strict(),
   PERMISSION: z.object({ featureCode, role: z.string().min(1).max(40), actions: z.array(z.enum(ACTIONS)).max(7).nullable() }).strict(),
-  ROLE_GRANT: z.object({ userId: z.string().uuid(), role: z.string().min(1).max(40) }).strict(),
+  // F113: an interim appointment carries an end date (at most a year ahead); it then lapses by itself.
+  ROLE_GRANT: z.object({ userId: z.string().uuid(), role: z.string().min(1).max(40), expiresAt: z.string().datetime().optional() }).strict(),
   ROLE_REVOKE: z.object({ assignmentId: z.string().uuid() }).strict(),
   KILL_SWITCH_RATIFY: z.object({ killSwitchId: z.string().uuid() }).strict(),
   QUORUM_CONFIG: z.object({ level: z.enum(SCOPE_LEVELS), required: z.number().int().min(2).max(9) }).strict(),
@@ -48,7 +49,21 @@ export const PAYLOADS = {
   // policingModel=DISTRICT_POLICE_HQ. Never a direct edit, same quorum as
   // every other Lego setting, so one person cannot silently re-tag a
   // district's administrative structure.
-  NODE_CLASSIFICATION_SET: z.object({ axisCode: z.string().regex(/^[a-z][a-zA-Z0-9]{1,40}$/), valueCode: z.string().regex(/^[A-Z][A-Z0-9_]{1,60}$/).nullable() }).strict()
+  NODE_CLASSIFICATION_SET: z.object({ axisCode: z.string().regex(/^[a-z][a-zA-Z0-9]{1,40}$/), valueCode: z.string().regex(/^[A-Z][A-Z0-9_]{1,60}$/).nullable() }).strict(),
+  // F108: an office moves along the participation ladder (L0 civic … L4 full).
+  // Raised at the office's own node; the history is public on the office page.
+  OFFICE_PARTICIPATION_SET: z.object({ officeId: z.string().uuid(), level: z.enum(['L0', 'L1', 'L2', 'L3', 'L4']), note: z.string().trim().max(500).optional() }).strict(),
+  // F96: a locality (mohalla, tola, colony, hamlet, sector) under the ward or village the request is raised at.
+  LOCALITY_ADD: z.object({ kind: z.enum(['MOHALLA', 'TOLA', 'COLONY', 'HAMLET', 'SECTOR', 'OTHER']), nameEn: z.string().trim().min(1).max(200), nameHi: z.string().trim().min(1).max(200) }).strict(),
+  // F81: a unit present in the LGD directory but missing from the tree, added under the node the request is raised at.
+  // F117: a new version of the data trust charter. Raised only at the national node (the national council's quorum).
+  CHARTER_PUBLISH: z.object({ textEn: z.string().trim().min(100).max(30000), textHi: z.string().trim().min(100).max(30000) }).strict(),
+  // F97: a volume limit or proof-of-work difficulty, as policy data. National node only.
+  VOLUME_LIMIT_SET: z.object({ code: z.string().regex(/^[A-Z][A-Z_]{2,40}$/), value: z.number().int().min(0).max(1000) }).strict(),
+  SCOPE_NODE_ADD: z.object({
+    id: z.string().regex(/^[A-Za-z0-9_]{1,64}$/), level: z.enum(['SUBDISTRICT', 'BLOCK', 'URBAN_BODY', 'AUTHORITY', 'WARD', 'VILLAGE']),
+    lgdCode: z.string().regex(/^[0-9]{1,12}$/).nullable(), nameEn: z.string().trim().min(1).max(200), nameHi: z.string().trim().min(1).max(200)
+  }).strict()
 } as const;
 
 export type ChangeKind = keyof typeof PAYLOADS;
@@ -142,6 +157,12 @@ export async function validateChange(db: pg.PoolClient, state: PolicyState, kind
     }
     case 'ROLE_GRANT': {
       const p = payload as z.infer<typeof PAYLOADS.ROLE_GRANT>;
+      if (p.expiresAt) {
+        const t = new Date(p.expiresAt).getTime();
+        if (t <= Date.now() || t > Date.now() + 366 * 86_400_000) {
+          throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'payload.expiresAt', message: 'must be in the future and within a year' }] });
+        }
+      }
       const role = getRole(p.role);
       if (!role || !role.staff) throw new AppError('NP-SCOPE-0002', { role: p.role, reason: 'unknown or not a staff role' });
       if (!role.levels.includes(node.level)) throw new AppError('NP-SCOPE-0002', { role: p.role, level: node.level });
@@ -232,6 +253,47 @@ export async function validateChange(db: pg.PoolClient, state: PolicyState, kind
       const cur = await db.query<{ value_code: string }>('SELECT value_code FROM platform.node_classifications WHERE node_id = $1 AND axis_code = $2', [nodeId, p.axisCode]);
       if ((cur.rows[0]?.value_code ?? null) === p.valueCode) throw new AppError('NP-CR-0005', { current: cur.rows[0]?.value_code ?? null });
       targetKey = `NODE_CLASSIFICATION_SET:${nodeId}:${p.axisCode}`;
+      break;
+    }
+    case 'OFFICE_PARTICIPATION_SET': {
+      const p = payload as z.infer<typeof PAYLOADS.OFFICE_PARTICIPATION_SET>;
+      const o = await db.query<{ node_id: string; participation_level: string }>('SELECT node_id, participation_level FROM registry.offices WHERE id = $1 AND active', [p.officeId]);
+      if (!o.rows[0]) throw new AppError('NP-REG-0001', { officeId: p.officeId });
+      if (o.rows[0].node_id !== nodeId) throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'nodeId', message: `office belongs to ${o.rows[0].node_id}` }] });
+      if (o.rows[0].participation_level === p.level) throw new AppError('NP-CR-0005', { current: p.level });
+      targetKey = `OFFICE_PARTICIPATION_SET:${p.officeId}`;
+      break;
+    }
+    case 'LOCALITY_ADD': {
+      const p = payload as z.infer<typeof PAYLOADS.LOCALITY_ADD>;
+      const kids = [...state.nodes.values()].some((x) => x.parentId === nodeId && x.active);
+      if (kids) throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'nodeId', message: 'localities go under the finest area (a ward or village)' }] });
+      const dup = await db.query('SELECT 1 FROM registry.localities WHERE node_id = $1 AND lower(name_en) = lower($2)', [nodeId, p.nameEn]);
+      if (dup.rowCount) throw new AppError('NP-CR-0005', {});
+      targetKey = `LOCALITY_ADD:${nodeId}:${p.nameEn.toLowerCase()}`;
+      break;
+    }
+    case 'CHARTER_PUBLISH':
+    case 'VOLUME_LIMIT_SET': {
+      if (node.level !== 'NATION') throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'nodeId', message: 'raised at the national node only' }] });
+      if (kind === 'VOLUME_LIMIT_SET') {
+        const p = payload as z.infer<typeof PAYLOADS.VOLUME_LIMIT_SET>;
+        const cur = await db.query<{ value: number; unit: string }>('SELECT value, unit FROM platform.volume_limits WHERE code = $1', [p.code]);
+        if (!cur.rows[0]) throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'payload.code', message: 'unknown limit' }] });
+        if (cur.rows[0].unit === 'BITS' && p.value > 24) throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'payload.value', message: 'at most 24 bits (must stay usable on basic phones)' }] });
+        if (cur.rows[0].value === p.value) throw new AppError('NP-CR-0005', {});
+        targetKey = `VOLUME_LIMIT_SET:${p.code}`;
+      } else targetKey = 'CHARTER_PUBLISH';
+      break;
+    }
+    case 'SCOPE_NODE_ADD': {
+      const p = payload as z.infer<typeof PAYLOADS.SCOPE_NODE_ADD>;
+      if (state.nodes.has(p.id)) throw new AppError('NP-CR-0005', { id: p.id });
+      const ORDER = ['NATION', 'STATE', 'DISTRICT', 'SUBDISTRICT', 'BLOCK', 'URBAN_BODY', 'AUTHORITY', 'WARD', 'VILLAGE'];
+      if (ORDER.indexOf(p.level) <= ORDER.indexOf(node.level)) {
+        throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'payload.level', message: `${p.level} cannot sit under ${node.level}` }] });
+      }
+      targetKey = `SCOPE_NODE_ADD:${p.id}`;
       break;
     }
   }
@@ -372,8 +434,8 @@ export async function applyChange(
     }
     case 'ROLE_GRANT':
       await c.query(
-        `INSERT INTO iam.role_assignments (user_id, role, node_id, granted_by, change_request_id) VALUES ($1, $2, $3, $4, $5)`,
-        [p.userId, p.role, n, cr.proposed_by, cr.id]
+        `INSERT INTO iam.role_assignments (user_id, role, node_id, granted_by, change_request_id, expires_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+        [p.userId, p.role, n, cr.proposed_by, cr.id, p.expiresAt ?? null]
       );
       return {};
     case 'ROLE_REVOKE': {
@@ -443,6 +505,38 @@ export async function applyChange(
           [n, cp.axisCode, cp.valueCode, cr.id, cr.proposed_by]
         );
       }
+      return {};
+    }
+    case 'OFFICE_PARTICIPATION_SET': {
+      const cp = cr.payload as unknown as { officeId: string; level: string; note?: string };
+      const cur = await c.query<{ participation_level: string }>('SELECT participation_level FROM registry.offices WHERE id = $1 FOR UPDATE', [cp.officeId]);
+      if (!cur.rows[0]) throw new AppError('NP-CR-0008', { reason: 'office gone' });
+      await c.query('UPDATE registry.offices SET participation_level = $2, updated_at = now() WHERE id = $1', [cp.officeId, cp.level]);
+      await c.query('INSERT INTO registry.participation_history (office_id, from_level, to_level, change_request_id, note) VALUES ($1,$2,$3,$4,$5)', [cp.officeId, cur.rows[0].participation_level, cp.level, cr.id, cp.note ?? null]);
+      return {};
+    }
+    case 'LOCALITY_ADD': {
+      const cp = cr.payload as unknown as { kind: string; nameEn: string; nameHi: string };
+      await c.query('INSERT INTO registry.localities (node_id, kind, name_en, name_hi, change_request_id) VALUES ($1,$2,$3,$4,$5)', [n, cp.kind, cp.nameEn, cp.nameHi, cr.id]);
+      return {};
+    }
+    case 'CHARTER_PUBLISH': {
+      const cp = cr.payload as unknown as { textEn: string; textHi: string };
+      await c.query('INSERT INTO platform.charter_versions (version, text_en, text_hi, change_request_id) SELECT coalesce(max(version), 0) + 1, $1, $2, $3 FROM platform.charter_versions', [cp.textEn, cp.textHi, cr.id]);
+      return {};
+    }
+    case 'VOLUME_LIMIT_SET': {
+      const cp = cr.payload as unknown as { code: string; value: number };
+      await c.query('UPDATE platform.volume_limits SET value = $2 WHERE code = $1', [cp.code, cp.value]);
+      return {};
+    }
+    case 'SCOPE_NODE_ADD': {
+      const cp = cr.payload as unknown as { id: string; level: string; lgdCode: string | null; nameEn: string; nameHi: string };
+      await c.query(
+        `INSERT INTO platform.scope_nodes (id, parent_id, level, lgd_code, name_en, name_hi, path)
+         SELECT $1, $2, $3, $4, $5, $6, path || text2ltree($1) FROM platform.scope_nodes WHERE id = $2`,
+        [cp.id, n, cp.level, cp.lgdCode, cp.nameEn, cp.nameHi]
+      );
       return {};
     }
   }

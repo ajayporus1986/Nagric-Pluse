@@ -10,7 +10,7 @@ import type { Decision } from '@np/shared';
 import { AppError } from '../core/errors.js';
 
 /** Schemas that own an audit_outbox table. */
-export type OutboxSchema = 'platform' | 'iam' | 'registry' | 'citizen' | 'org' | 'intake' | 'case' | 'accountability';
+export type OutboxSchema = 'platform' | 'iam' | 'registry' | 'citizen' | 'org' | 'intake' | 'case' | 'accountability' | 'media' | 'notify' | 'consent' | 'appeal';
 
 /** One audit event. Never put secrets or raw personal data in `detail`. */
 export interface AuditEvent {
@@ -40,6 +40,10 @@ export async function writeAudit(client: pg.PoolClient, schema: OutboxSchema, ev
     : schema === 'intake' ? 'intake.audit_outbox'
     : schema === 'case' ? '"case".audit_outbox' // "case" is a reserved SQL keyword and must stay quoted
     : schema === 'accountability' ? 'accountability.audit_outbox'
+    : schema === 'media' ? 'media.audit_outbox'
+    : schema === 'notify' ? 'notify.audit_outbox'
+    : schema === 'consent' ? 'consent.audit_outbox'
+    : schema === 'appeal' ? 'appeal.audit_outbox'
     : 'citizen.audit_outbox';
   try {
     await client.query(

@@ -201,6 +201,13 @@ export class PolicyService {
     return featureAvailability(this.current().snapshot, featureCode, this.pathOf(nodeId), new Date());
   }
 
+  /** The top node of the tree (the nation), for pod-wide features gated at the root. */
+  rootId(): string {
+    const root = [...this.current().nodes.values()].find((n) => n.parentId === null);
+    if (!root) throw new AppError('NP-SCOPE-0001', { nodeId: '(root)' });
+    return root.id;
+  }
+
   /** Cached node, or NP-SCOPE-0001 if unknown. */
   node(nodeId: string): CachedNode {
     const n = this.current().nodes.get(nodeId);

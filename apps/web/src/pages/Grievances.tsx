@@ -11,8 +11,9 @@ import { get, patch } from '../api';
 import { ErrorBox, Field, useAction, useAsync } from '../components';
 import { useT, type TKey } from '../i18n';
 import type { Capabilities, GrievanceDetail, GrievanceListItem } from '../types';
+import { GrievanceExtras, type GrievanceP5 } from './Phase5';
 
-const STATUSES = ['NEW', 'ACKNOWLEDGED', 'IN_PROGRESS', 'RESOLVED', 'REJECTED', 'CLOSED'] as const;
+const STATUSES = ['NEW', 'ACKNOWLEDGED', 'IN_PROGRESS', 'RESOLVED', 'REJECTED', 'CLOSED', 'MERGED'] as const;
 
 // Known seeded values of the admin-addable `grievanceSubtype` classification
 // axis; a district can add more through the Classification tab, so this is a
@@ -30,7 +31,8 @@ const TRANSITIONS: Record<string, readonly string[]> = {
   IN_PROGRESS: ['RESOLVED', 'REJECTED'],
   RESOLVED: ['CLOSED', 'IN_PROGRESS'],
   REJECTED: ['CLOSED'],
-  CLOSED: []
+  CLOSED: [],
+  MERGED: []
 };
 
 export function GrievancesPage({ nodeId, caps }: { nodeId: string; caps: Capabilities }) {
@@ -191,6 +193,8 @@ function GrievanceDetailView({ id, canTriage, onBack, onChanged }: { id: string;
               </ul>
             </div>
           )}
+
+          <GrievanceExtras g={g as unknown as GrievanceP5} canTriage={canTriage} onChanged={() => { detail.reload(); onChanged(); }} />
 
           <h3>{t('history')}</h3>
           <table className="list">

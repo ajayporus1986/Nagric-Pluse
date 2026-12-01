@@ -56,12 +56,14 @@ export async function api<T>(
 ): Promise<T> {
   const locale = localeArg ?? currentLocale;
   const headers: Record<string, string> = { accept: 'application/json', 'accept-language': locale, ...extraHeaders };
-  if (body !== undefined) headers['content-type'] = 'application/json';
+  // A Blob (file upload) goes as raw bytes with the content type the caller gave; everything else is JSON.
+  const raw = typeof Blob !== 'undefined' && body instanceof Blob;
+  if (body !== undefined && !raw) headers['content-type'] = 'application/json';
   if (method !== 'GET' && csrfToken) headers['x-csrf-token'] = csrfToken;
 
   let res: Response;
   try {
-    res = await fetch(path, { method, headers, credentials: 'same-origin', body: body === undefined ? undefined : JSON.stringify(body) });
+    res = await fetch(path, { method, headers, credentials: 'same-origin', body: body === undefined ? undefined : raw ? (body as Blob) : JSON.stringify(body) });
   } catch (e) {
     // Network down, DNS, CORS, etc. Logged locally only (the server is unreachable anyway).
     console.warn('NP-CLIENT-0001', path, e);
@@ -92,3 +94,39 @@ export const get = <T>(path: string, locale?: Locale) => api<T>('GET', path, und
 export const post = <T>(path: string, body?: unknown, locale?: Locale) => api<T>('POST', path, body ?? {}, locale);
 export const patch = <T>(path: string, body?: unknown, locale?: Locale) => api<T>('PATCH', path, body ?? {}, locale);
 export const del = <T>(path: string, locale?: Locale) => api<T>('DELETE', path, undefined, locale);
+export const put = <T>(path: string, body?: unknown, locale?: Locale) => api<T>('PUT', path, body ?? {}, locale);
+
+/**
+ * Uploads one file as evidence or closure proof (F07): declare, then send the
+ * bytes. Returns the media id once the server has checked and stored it.
+ */
+export async function uploadMedia(file: File, opts: { purpose?: 'EVIDENCE' | 'CLOSURE_PROOF'; anonymous?: boolean; location?: { lat: number; lng: number } } = {}): Promise<{ id: string; uploadToken?: string }> {
+  const d = await post<{ id: string; uploadUrl: string; uploadToken?: string }>('/api/v1/media/uploads', {
+    mime: file.type, size: file.size, purpose: opts.purpose ?? 'EVIDENCE', anonymous: opts.anonymous ?? false, ...(opts.location ? { location: opts.location } : {})
+  });
+  await api('PUT', d.uploadUrl, file, undefined, { 'content-type': file.type, ...(d.uploadToken ? { 'x-upload-token': d.uploadToken } : {}) });
+  return { id: d.id, ...(d.uploadToken ? { uploadToken: d.uploadToken } : {}) };
+}
+
+/** Opens a stored file through a short-lived signed link (F07). */
+export async function openMedia(id: string, receiptSecret?: string): Promise<void> {
+  const l = await post<{ url: string }>(`/api/v1/media/${id}/link`, receiptSecret ? { receiptSecret } : {});
+  window.open(l.url, '_blank', 'noopener');
+}
+
+/** Proof of work for anonymous filing (F97): finds a nonce whose SHA-256 has enough leading zero bits. */
+export async function solvePow(): Promise<string | null> {
+  const p = await get<{ challenge: string; bits: number }>('/api/v1/public/pow');
+  if (p.bits === 0) return null;
+  const enc = new TextEncoder();
+  const zeros = (b: Uint8Array) => {
+    let n = 0;
+    for (const x of b) { if (x === 0) { n += 8; continue; } n += Math.clz32(x) - 24; break; }
+    return n;
+  };
+  for (let n = 0; n < 50_000_000; n++) {
+    const h = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(`${p.challenge}:${n}`)));
+    if (zeros(h) >= p.bits) return `${p.challenge}:${n}`;
+  }
+  return null;
+}

@@ -57,7 +57,11 @@ const OUTBOXES = [
   { source: 'org', table: 'org.audit_outbox' },
   { source: 'intake', table: 'intake.audit_outbox' },
   { source: 'case', table: '"case".audit_outbox' },
-  { source: 'accountability', table: 'accountability.audit_outbox' }
+  { source: 'accountability', table: 'accountability.audit_outbox' },
+  { source: 'media', table: 'media.audit_outbox' },
+  { source: 'notify', table: 'notify.audit_outbox' },
+  { source: 'consent', table: 'consent.audit_outbox' },
+  { source: 'appeal', table: 'appeal.audit_outbox' }
 ] as const;
 
 /**
@@ -151,6 +155,9 @@ export async function cleanupIam(iamPool: pg.Pool): Promise<{ sessions: number; 
   const r = await exclusive(iamPool, LOCK.cleanup, async (c) => {
     const s = await c.query(`DELETE FROM iam.sessions WHERE absolute_expires_at < now() - interval '30 days'`);
     const rl = await c.query(`DELETE FROM iam.rate_limits WHERE window_start < now() - interval '1 day'`);
+    // F113: interim appointments end on their date.
+    await c.query(`UPDATE iam.role_assignments SET revoked_at = expires_at WHERE revoked_at IS NULL AND expires_at IS NOT NULL AND expires_at <= now()`);
+    await c.query(`DELETE FROM iam.webauthn_challenges WHERE expires_at < now()`);
     return { sessions: s.rowCount ?? 0, rateLimits: rl.rowCount ?? 0 };
   });
   return r ?? { sessions: 0, rateLimits: 0 };
@@ -179,7 +186,7 @@ export async function escalateOverdueCases(casePool: pg.Pool, maxLevel = 3): Pro
   const n = await exclusive(casePool, LOCK.caseEscalate, async (c) => {
     const due = await c.query<{ id: string; escalation_level: number }>(
       `SELECT id, escalation_level FROM intake.grievances
-         WHERE status IN ('NEW','ACKNOWLEDGED','IN_PROGRESS') AND sla_due_at IS NOT NULL AND sla_due_at < now() AND escalation_level < $1
+         WHERE status IN ('NEW','ACKNOWLEDGED','IN_PROGRESS') AND sla_due_at IS NOT NULL AND sla_due_at < now() AND sla_paused_at IS NULL AND escalation_level < $1
          ORDER BY sla_due_at LIMIT 500`,
       [maxLevel]
     );

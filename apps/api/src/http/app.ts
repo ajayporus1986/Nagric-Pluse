@@ -70,6 +70,8 @@ export interface AppDeps {
   ring: KeyRing;
   /** Chosen once at startup from SMS_PROVIDER; injectable so tests can capture OTPs instead of sending them. */
   otpSender: OtpSender;
+  /** Virus scanner for uploads; chosen from MEDIA_SCANNER when not injected (tests inject one). */
+  scanner?: import('../media/scanner.js').Scanner;
 }
 
 /** Fastify instance with the zod type provider, as passed to route modules. */
@@ -266,5 +268,6 @@ export function authOf(req: FastifyRequest): AuthContext {
 
 /** Roles of the caller, for audit records. */
 export function rolesOf(req: FastifyRequest): string[] {
-  return [...new Set(req.auth?.assignments.map((a) => a.role) ?? [])];
+  // F35: a delegated role is recorded as "ROLE@acting-for:<user id>" in every audit entry.
+  return [...new Set(req.auth?.assignments.map((a) => (a.actingFor ? `${a.role}@acting-for:${a.actingFor}` : a.role)) ?? [])];
 }

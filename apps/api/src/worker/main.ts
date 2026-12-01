@@ -14,6 +14,9 @@ import {
   cleanupCitizen, cleanupIam, escalateOverdueCases, expireRecords, fireSlaAlerts, pushMonthlyRollup, relayAudit,
   rollupPersonMetrics, rollupProcessMetrics, signCheckpointIfDue, sweepClosureConfirmations, type SigningKey
 } from './jobs.js';
+import { buildKeyRing } from '../security/crypto.js';
+import { dispatchNotifications, enqueueNotifications } from '../notify/jobs.js';
+import { ConsoleSms, WebhookSms, type SmsSender } from '../notify/sms.js';
 
 const env = z
   .object({
@@ -26,6 +29,17 @@ const env = z
     DATABASE_URL_CITIZEN: z.string().url().optional(),
     DATABASE_URL_CASE: z.string().url().optional(),
     DATABASE_URL_ACCOUNTABILITY: z.string().url().optional(),
+    DATABASE_URL_NOTIFY: z.string().url().optional(),
+    // Notifications (F09): the worker decrypts the citizen's mobile number to send template SMS.
+    FIELD_ENCRYPTION_KEYS: z.string().optional(),
+    FIELD_ENCRYPTION_ACTIVE_KEY: z.string().optional(),
+    SMS_PROVIDER: z.enum(['console', 'webhook']).default('console'),
+    SMS_WEBHOOK_URL: z.string().url().optional(),
+    SMS_WEBHOOK_SECRET: z.string().min(16).optional(),
+    NOTIFY_INTERVAL_MS: z.coerce.number().int().min(5_000).max(3_600_000).default(30_000),
+    NOTIFY_QUIET_START_HOUR: z.coerce.number().int().min(0).max(23).default(21),
+    NOTIFY_QUIET_END_HOUR: z.coerce.number().int().min(0).max(23).default(8),
+    NOTIFY_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(5),
     AUDIT_SIGNING_KEY_FILE: z.string().optional(),
     RELAY_INTERVAL_MS: z.coerce.number().int().min(100).default(1000),
     CHECKPOINT_TICK_MS: z.coerce.number().int().min(1000).default(30_000),
@@ -59,7 +73,8 @@ const pools = {
   iam: new pg.Pool({ connectionString: url(env.DATABASE_URL_IAM, 'DATABASE_URL_IAM'), max: 2, application_name: 'np-worker-iam' }),
   citizen: new pg.Pool({ connectionString: url(env.DATABASE_URL_CITIZEN, 'DATABASE_URL_CITIZEN'), max: 2, application_name: 'np-worker-citizen' }),
   case: new pg.Pool({ connectionString: url(env.DATABASE_URL_CASE, 'DATABASE_URL_CASE'), max: 2, application_name: 'np-worker-case' }),
-  accountability: new pg.Pool({ connectionString: url(env.DATABASE_URL_ACCOUNTABILITY, 'DATABASE_URL_ACCOUNTABILITY'), max: 2, application_name: 'np-worker-accountability' })
+  accountability: new pg.Pool({ connectionString: url(env.DATABASE_URL_ACCOUNTABILITY, 'DATABASE_URL_ACCOUNTABILITY'), max: 2, application_name: 'np-worker-accountability' }),
+  notify: new pg.Pool({ connectionString: url(env.DATABASE_URL_NOTIFY, 'DATABASE_URL_NOTIFY'), max: 2, application_name: 'np-worker-notify' })
 };
 for (const [name, p] of Object.entries(pools)) p.on('error', (err) => log.error({ err, pool: name, errCode: 'NP-DB-0001' }, 'idle client error'));
 
@@ -110,6 +125,20 @@ async function main(): Promise<void> {
     every('fireSlaAlerts', env.ACCOUNTABILITY_ALERT_INTERVAL_MS, 'NP-WORK-0001', () => fireSlaAlerts(pools.accountability)),
     every('pushMonthlyRollup', env.ACCOUNTABILITY_PUSH_INTERVAL_MS, 'NP-WORK-0001', () => pushMonthlyRollup(pools.accountability))
   ];
+  // Notifications need the field keys (to read the mobile number) and an SMS transport.
+  if (env.FIELD_ENCRYPTION_KEYS && env.FIELD_ENCRYPTION_ACTIVE_KEY) {
+    if (env.NODE_ENV === 'production' && env.SMS_PROVIDER === 'console') {
+      log.fatal({ errCode: 'NP-CFG-0001' }, 'SMS_PROVIDER=console cannot be used in production');
+      process.exit(1);
+    }
+    const ring = buildKeyRing(env.FIELD_ENCRYPTION_KEYS.split(','), env.FIELD_ENCRYPTION_ACTIVE_KEY);
+    const sms: SmsSender = env.SMS_PROVIDER === 'webhook' && env.SMS_WEBHOOK_URL && env.SMS_WEBHOOK_SECRET ? new WebhookSms(env.SMS_WEBHOOK_URL, env.SMS_WEBHOOK_SECRET) : new ConsoleSms(log);
+    timers.push(every('enqueueNotifications', env.NOTIFY_INTERVAL_MS, 'NP-WORK-0001', () => enqueueNotifications(pools.notify)));
+    timers.push(every('dispatchNotifications', env.NOTIFY_INTERVAL_MS, 'NP-WORK-0001', () =>
+      dispatchNotifications(pools.notify, ring, sms, { quietStartHour: env.NOTIFY_QUIET_START_HOUR, quietEndHour: env.NOTIFY_QUIET_END_HOUR, maxAttempts: env.NOTIFY_MAX_ATTEMPTS })));
+  } else {
+    log.warn({ errCode: 'NP-WORK-0001' }, 'FIELD_ENCRYPTION_KEYS not set: citizen notifications are NOT being sent');
+  }
   if (key) timers.push(every('signCheckpoint', env.CHECKPOINT_TICK_MS, 'NP-WORK-0003', () => signCheckpointIfDue(pools.relay, key, env.CHECKPOINT_MIN_ROWS, env.CHECKPOINT_MAX_AGE_MS, log)));
 
   const shutdown = async (signal: string) => {

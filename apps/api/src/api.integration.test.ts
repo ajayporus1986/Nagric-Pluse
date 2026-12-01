@@ -5,7 +5,10 @@
  * Requires DATABASE_URL pointing at a superuser on a disposable server
  * (CI service container or local dev). Skipped otherwise.
  */
-import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { createHash, createSign, generateKeyPairSync, randomBytes } from 'node:crypto';
+import { isoCBOR } from '@simplewebauthn/server/helpers';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
@@ -23,11 +26,14 @@ import { registerRoutes } from './routes.js';
 import { buildKeyRing, encryptField, hashPassword, type KeyRing } from './security/crypto.js';
 import { generateTotpSecret, totpAt } from './security/totp.js';
 import {
-  cleanupCitizen, escalateOverdueCases, expireRecords, fireSlaAlerts, pushMonthlyRollup, relayAudit,
+  cleanupCitizen, cleanupIam, escalateOverdueCases, expireRecords, fireSlaAlerts, pushMonthlyRollup, relayAudit,
   rollupPersonMetrics, rollupProcessMetrics, signCheckpointIfDue, sweepClosureConfirmations
 } from './worker/jobs.js';
 import { keyIdOf } from './audit/checkpoint.js';
 import type { OtpSender } from './citizen/otp-sender.js';
+import { dispatchNotifications, enqueueNotifications, inQuietHours } from './notify/jobs.js';
+import { solvePow } from './intake/limits.js';
+import { CapturingSms } from './notify/sms.js';
 
 /** Test-only OTP sender: records the last code per mobile instead of sending an SMS. */
 class CapturingOtpSender implements OtpSender {
@@ -137,7 +143,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     for (const [suffix, group] of [
       ['platform', 'np_platform_rw'], ['iam', 'np_iam_rw'], ['audit', 'np_audit_reader'], ['relay', 'np_audit_relay'],
       ['registry', 'np_registry_rw'], ['citizen', 'np_citizen_rw'], ['org', 'np_org_rw'], ['intake', 'np_intake_rw'], ['case', 'np_case_rw'],
-      ['accountability', 'np_accountability_rw']
+      ['accountability', 'np_accountability_rw'], ['media', 'np_media_rw'], ['notify', 'np_notify_rw'], ['consent', 'np_consent_rw'], ['appeal', 'np_appeal_rw']
     ]) {
       await admin.query(`CREATE ROLE np_t_${suffix}_${tag} LOGIN PASSWORD '${loginPw}' IN ROLE ${group}`);
     }
@@ -153,7 +159,12 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
       ('IN', NULL, 'NATION', NULL, 'India', 'भारत'), ('UP', 'IN', 'STATE', '9', 'Uttar Pradesh', 'उत्तर प्रदेश'),
       ('D144', 'UP', 'DISTRICT', '144', 'Gautam Buddha Nagar', 'गौतम बुद्ध नगर'),
       ('SUB_A', 'D144', 'SUBDISTRICT', NULL, 'Tehsil A', 'तहसील ए'), ('SUB_B', 'D144', 'SUBDISTRICT', NULL, 'Tehsil B', 'तहसील बी')`);
+    // F97 proof of work is exercised in its own test; elsewhere anonymous filing runs without it.
+    await owner.query(`UPDATE platform.volume_limits SET value = 0 WHERE code = 'ANON_POW'`);
     for (const g of ['gov1', 'gov2', 'gov3']) await seedUser(owner, g, [['REALM_GOVERNOR', 'D144']]);
+    await seedUser(owner, 'natgov1', [['REALM_GOVERNOR', 'IN']]);
+    await seedUser(owner, 'natgov2', [['REALM_GOVERNOR', 'IN']]);
+    await seedUser(owner, 'natgov3', [['REALM_GOVERNOR', 'IN']]);
     await seedUser(owner, 'sre1', [['PLATFORM_OPERATOR', 'D144']]);
     await seedUser(owner, 'obs1', [['OBSERVER', 'D144']]);
     await seedUser(owner, 'clerk1', [['OFFICER', 'SUB_A']]);
@@ -163,14 +174,19 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     await seedUser(owner, 'reviewer1', [['INTEGRITY_REVIEWER', 'D144']]);
     await seedUser(owner, 'state1', [['STATE_LEADERSHIP', 'UP']]);
     await seedUser(owner, 'nat1', [['NATIONAL_LEADERSHIP', 'IN']]);
+    await seedUser(owner, 'ohead1', [['OFFICE_HEAD', 'SUB_A']]);
+    await seedUser(owner, 'dpo1', [['DATA_PROTECTION_OFFICER', 'D144']]);
     await owner.end();
 
     const cfg = loadConfig({
       NODE_ENV: 'test', LOG_LEVEL: (process.env.TEST_LOG_LEVEL as string) ?? 'fatal', PUBLIC_ORIGIN: 'http://localhost:5173', COOKIE_SECURE: 'false',
       DATABASE_URL_PLATFORM: roleUrl('platform'), DATABASE_URL_IAM: roleUrl('iam'), DATABASE_URL_AUDIT: roleUrl('audit'), DATABASE_URL_REGISTRY: roleUrl('registry'),
       DATABASE_URL_CITIZEN: roleUrl('citizen'), DATABASE_URL_ORG: roleUrl('org'), DATABASE_URL_INTAKE: roleUrl('intake'), DATABASE_URL_CASE: roleUrl('case'),
-      DATABASE_URL_ACCOUNTABILITY: roleUrl('accountability'),
-      FIELD_ENCRYPTION_KEYS: `v1:${ring.keys.get('v1')!.toString('base64')}`, FIELD_ENCRYPTION_ACTIVE_KEY: 'v1'
+      DATABASE_URL_ACCOUNTABILITY: roleUrl('accountability'), DATABASE_URL_MEDIA: roleUrl('media'), DATABASE_URL_NOTIFY: roleUrl('notify'), DATABASE_URL_CONSENT: roleUrl('consent'), DATABASE_URL_APPEAL: roleUrl('appeal'),
+      FIELD_ENCRYPTION_KEYS: `v1:${ring.keys.get('v1')!.toString('base64')}`, FIELD_ENCRYPTION_ACTIVE_KEY: 'v1',
+      MEDIA_DIR: mkdtempSync(path.join(tmpdir(), 'np-media-')),
+      // The suite sends thousands of requests from one address within a minute; per-feature limits are tested explicitly.
+      RATE_LIMIT_PER_IP_PER_MIN: '100000'
     });
     const log = createLogger('api-test', cfg.LOG_LEVEL);
     pools = createPools(cfg, log);
@@ -190,7 +206,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     if (pools) await closePools(pools);
     await relayPool?.end();
     await admin.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
-    for (const s of ['platform', 'iam', 'audit', 'relay', 'registry', 'citizen', 'org', 'intake', 'case', 'accountability']) await admin.query(`DROP ROLE IF EXISTS np_t_${s}_${tag}`);
+    for (const s of ['platform', 'iam', 'audit', 'relay', 'registry', 'citizen', 'org', 'intake', 'case', 'accountability', 'media', 'notify', 'consent', 'appeal']) await admin.query(`DROP ROLE IF EXISTS np_t_${s}_${tag}`);
     await admin.end();
   });
 
@@ -762,6 +778,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     await rl.connect();
     await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
     await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`DELETE FROM citizen.rate_limits`);
     await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username = 'dm1'`);
     const dm = await signIn('dm1');
     const file = (payload: object, headers: Record<string, string> = {}) => app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers, payload });
@@ -832,6 +849,770 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     expect((await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${mine.json().id}`, headers: { cookie: me.cookie } })).json()).toMatchObject({ subject: 'Road pothole', timeline: [{ status: 'NEW' }] });
     expect((await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${mine.json().id}`, headers: { cookie: other.cookie } })).json().error.code).toBe('NP-INTAKE-0001');
     expect((await app.inject({ method: 'GET', url: '/api/v1/citizen/grievances' })).json().error.code).toBe('NP-CIT-0008');
+    await rl.end();
+  });
+
+  it('F07 evidence: checks, strips metadata, encrypts, attaches, and opens only through short-lived signed links', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`DELETE FROM citizen.rate_limits`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username IN ('dm1', 'clerk1')`);
+    const dm = await signIn('dm1');
+    async function citizenSession(mobile: string) {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp: otpSender.sent.get(`+91${mobile}`)! } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    }
+    const me = await citizenSession('9123451001');
+    const other = await citizenSession('9123451002');
+    const g = (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers: me, payload: { nodeId: 'SUB_A', subject: 'Garbage dump', description: 'Uncollected for a week.', complainant: { type: 'CITIZEN' } } })).json();
+
+    // A small JPEG carrying an EXIF segment with a GPS marker and a comment.
+    const seg = (marker: number, data: Buffer) => { const h = Buffer.alloc(4); h.writeUInt16BE(0xff00 | marker); h.writeUInt16BE(data.length + 2, 2); return Buffer.concat([h, data]); };
+    const jpeg = Buffer.concat([
+      Buffer.from([0xff, 0xd8]), seg(0xe0, Buffer.from('JFIF\0\x01\x01\0\0\x01\0\x01\0\0', 'latin1')),
+      seg(0xe1, Buffer.from('Exif\0\0GPSLatitude 28.47N', 'latin1')), seg(0xfe, Buffer.from('owner Ramesh', 'latin1')),
+      seg(0xdb, Buffer.alloc(67, 1)), Buffer.from([0xff, 0xda, 0x00, 0x08, 1, 1, 0, 0, 0x3f, 0]), Buffer.from([0x12, 0x34, 0x56]), Buffer.from([0xff, 0xd9])
+    ]);
+    const declare = (headers: Record<string, string>, body: object) => app.inject({ method: 'POST', url: '/api/v1/media/uploads', headers, payload: body });
+    const put = (id: string, headers: Record<string, string>, mime: string, bytes: Buffer) =>
+      app.inject({ method: 'PUT', url: `/api/v1/media/uploads/${id}`, headers: { ...headers, 'content-type': mime }, payload: bytes });
+
+    // Type and size rules at declaration.
+    expect((await declare(me, { mime: 'application/zip', size: 10 })).json().error.code).toBe('NP-MEDIA-0002');
+    expect((await declare(me, { mime: 'image/jpeg', size: 200 * 1024 * 1024 })).json().error.code).toBe('NP-MEDIA-0003');
+
+    // Upload: metadata is stripped, content hashed, stored encrypted.
+    const up = (await declare(me, { mime: 'image/jpeg', size: jpeg.length })).json();
+    expect((await put(up.id, other, 'image/jpeg', jpeg)).json().error.code).toBe('NP-MEDIA-0001'); // not the uploader
+    const done = await put(up.id, me, 'image/jpeg', jpeg);
+    expect(done.statusCode, done.body).toBe(200);
+    expect(done.json()).toMatchObject({ status: 'READY', metadataStripped: true });
+    expect(done.json().size).toBeLessThan(jpeg.length);
+    expect((await put(up.id, me, 'image/jpeg', jpeg)).json().error.code).toBe('NP-MEDIA-0007'); // only once
+
+    // Content must match the declared type; the EICAR test signature is refused.
+    const fake = (await declare(me, { mime: 'image/png', size: jpeg.length })).json();
+    expect((await put(fake.id, me, 'image/png', jpeg)).json().error.code).toBe('NP-MEDIA-0004');
+    const eicarBytes = Buffer.concat([jpeg.subarray(0, 20), Buffer.from('X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*', 'latin1'), jpeg.subarray(20)]);
+    const bad = (await declare(me, { mime: 'image/jpeg', size: eicarBytes.length })).json();
+    expect((await put(bad.id, me, 'image/jpeg', eicarBytes)).json().error.code).toBe('NP-MEDIA-0005');
+    expect((await rl.query('SELECT status FROM media.objects WHERE id = $1', [bad.id])).rows[0].status).toBe('INFECTED');
+
+    // Attach to own complaint only; another citizen cannot attach to it.
+    expect((await app.inject({ method: 'POST', url: `/api/v1/intake/grievances/${g.id}/evidence`, headers: me, payload: { mediaId: up.id } })).statusCode).toBe(200);
+    const theirs = (await declare(other, { mime: 'image/jpeg', size: jpeg.length })).json();
+    await put(theirs.id, other, 'image/jpeg', jpeg);
+    expect((await app.inject({ method: 'POST', url: `/api/v1/intake/grievances/${g.id}/evidence`, headers: other, payload: { mediaId: theirs.id } })).json().error.code).toBe('NP-MEDIA-0008');
+
+    // The filer, and staff with view rights in the area, get a signed link; the file opens clean; others see "not found".
+    const view = (await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${g.id}`, headers: { cookie: me.cookie } })).json();
+    expect(view.evidence).toEqual([expect.objectContaining({ id: up.id, mime: 'image/jpeg', byOffice: false })]);
+    const link = (await app.inject({ method: 'POST', url: `/api/v1/media/${up.id}/link`, headers: me, payload: {} })).json();
+    const file = await app.inject({ method: 'GET', url: link.url });
+    expect(file.statusCode).toBe(200);
+    expect(file.headers['content-type']).toBe('image/jpeg');
+    expect(file.rawPayload.includes(Buffer.from('GPSLatitude'))).toBe(false);
+    expect(file.rawPayload.includes(Buffer.from('Ramesh'))).toBe(false);
+    expect(file.rawPayload.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
+    expect((await call(dm, 'POST', `/api/v1/media/${up.id}/link`, {})).statusCode).toBe(200);
+    expect((await app.inject({ method: 'POST', url: `/api/v1/media/${up.id}/link`, headers: other, payload: {} })).json().error.code).toBe('NP-MEDIA-0001');
+    expect((await app.inject({ method: 'GET', url: link.url.replace(/sig=[^&]+/, 'sig=forged') })).json().error.code).toBe('NP-MEDIA-0006');
+    expect((await app.inject({ method: 'GET', url: link.url.replace(/exp=\d+/, 'exp=1000') })).json().error.code).toBe('NP-MEDIA-0006');
+    // Encrypted at rest: the stored bytes are not the image.
+    expect((await rl.query('SELECT key_enc IS NOT NULL AS k, sha256 IS NOT NULL AS h FROM media.objects WHERE id = $1', [up.id])).rows[0]).toEqual({ k: true, h: true });
+
+    // Anonymous: photos only, attached with the receipt plus the one-time upload token.
+    const anon = (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', payload: { nodeId: 'SUB_A', subject: 'Illegal dumping', description: 'Truck dumps waste at night.', complainant: { type: 'ANONYMOUS' } } })).json();
+    expect((await declare({}, { mime: 'application/pdf', size: 100 })).json().error.code).toBe('NP-MEDIA-0009');
+    const au = (await declare({}, { mime: 'image/jpeg', size: jpeg.length })).json();
+    expect(au.uploadToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect((await put(au.id, { 'x-upload-token': au.uploadToken }, 'image/jpeg', jpeg)).statusCode).toBe(200);
+    const attach = (secret?: string) => app.inject({ method: 'POST', url: `/api/v1/intake/grievances/${anon.id}/evidence`, headers: { 'x-upload-token': au.uploadToken }, payload: { mediaId: au.id, ...(secret ? { receiptSecret: secret } : {}) } });
+    expect((await attach('A'.repeat(43))).json().error.code).toBe('NP-MEDIA-0008');
+    expect((await attach(anon.receiptSecret)).statusCode).toBe(200);
+    const track = (await app.inject({ method: 'POST', url: '/api/v1/receipts/lookup', payload: { secret: anon.receiptSecret } })).json();
+    expect(track.evidence).toHaveLength(1);
+    expect((await app.inject({ method: 'POST', url: `/api/v1/media/${au.id}/link`, payload: { receiptSecret: anon.receiptSecret } })).statusCode).toBe(200);
+
+    // Staff detail lists the evidence; closure proof is staff-only.
+    expect((await call(dm, 'GET', `/api/v1/intake/grievances/${g.id}`)).json().evidence).toHaveLength(1);
+    expect((await declare(me, { mime: 'image/jpeg', size: 10, purpose: 'CLOSURE_PROOF' })).json().error.code).toBe('NP-MEDIA-0008');
+    const proof = (await call(dm, 'POST', '/api/v1/media/uploads', { mime: 'image/png', size: 100, purpose: 'CLOSURE_PROOF' })).json();
+    expect(proof.uploadToken).toBeUndefined();
+    await rl.end();
+  });
+
+  it('F09 notifications: template SMS on status changes, opt-out, quiet hours, one per day, retries, operator view', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`DELETE FROM citizen.rate_limits`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username = 'dm1'`);
+    // Earlier tests' events: mark them sent so this test sees only its own.
+    await enqueueNotifications(pools.notify);
+    await rl.query(`UPDATE notify.outbox SET status = 'SUPPRESSED', reason = 'test reset' WHERE status = 'QUEUED'`);
+    const dm = await signIn('dm1');
+    async function citizenSession(mobile: string) {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp: otpSender.sent.get(`+91${mobile}`)! } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    }
+    const me = await citizenSession('9123452001');
+    const quiet = await citizenSession('9123452002');
+    const fileAs = async (h: Record<string, string> | null, subject: string) =>
+      (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers: h ?? {}, payload: { nodeId: 'SUB_A', subject, description: 'Details of the problem here.', complainant: { type: h ? 'CITIZEN' : 'ANONYMOUS' } } })).json().id as string;
+    const g1 = await fileAs(me, 'Tap water muddy');
+    const gq = await fileAs(quiet, 'Park lights');
+    await fileAs(null, 'Anonymous one');
+    // The second citizen turns SMS off.
+    expect((await app.inject({ method: 'PUT', url: '/api/v1/notify/preferences', headers: quiet, payload: { smsEnabled: false, everyUpdate: false } })).statusCode).toBe(200);
+    expect((await app.inject({ method: 'GET', url: '/api/v1/notify/preferences', headers: { cookie: quiet.cookie } })).json()).toEqual({ smsEnabled: false, everyUpdate: false });
+
+    const noon = new Date('2026-12-02T06:30:00Z'); // 12:00 India time
+    const night = new Date('2026-12-02T17:00:00Z'); // 22:30 India time
+    expect(inQuietHours(night, 21, 8)).toBe(true);
+    expect(inQuietHours(noon, 21, 8)).toBe(false);
+    const opts = { quietStartHour: 21, quietEndHour: 8, maxAttempts: 3 };
+    const sms = new CapturingSms();
+
+    expect(await enqueueNotifications(pools.notify)).toBe(2); // two named filings; nothing for the anonymous one
+    expect(await enqueueNotifications(pools.notify)).toBe(0); // idempotent
+    // Quiet hours: deferred to 08:00 India time, nothing sent.
+    expect(await dispatchNotifications(pools.notify, ring, sms, { ...opts, now: night })).toMatchObject({ sent: 0, suppressed: 1, deferred: 1 });
+    const nb = (await rl.query("SELECT not_before FROM notify.outbox WHERE grievance_id = $1", [g1])).rows[0].not_before as Date;
+    expect(nb.toISOString()).toBe('2026-12-03T02:30:00.000Z');
+    await rl.query("UPDATE notify.outbox SET not_before = now() - interval '1 minute' WHERE grievance_id = $1", [g1]);
+    expect(await dispatchNotifications(pools.notify, ring, sms, { ...opts, now: noon })).toMatchObject({ sent: 1 });
+    expect(sms.sent).toEqual([{ mobile: '+919123452001', templateCode: 'GRIEVANCE_FILED', text: expect.stringMatching(/^नागरिक पल्स: आपकी शिकायत NP-\S+ दर्ज/) }]);
+    expect((await rl.query("SELECT status, reason FROM notify.outbox WHERE grievance_id = $1", [gq])).rows[0]).toEqual({ status: 'SUPPRESSED', reason: 'citizen turned SMS off' });
+
+    // Two quick status changes: the older is superseded; the newer waits for the one-per-day cap.
+    await call(dm, 'PATCH', `/api/v1/intake/grievances/${g1}/status`, { toStatus: 'ACKNOWLEDGED' });
+    await call(dm, 'PATCH', `/api/v1/intake/grievances/${g1}/status`, { toStatus: 'IN_PROGRESS' });
+    await enqueueNotifications(pools.notify);
+    expect(await dispatchNotifications(pools.notify, ring, sms, { ...opts, now: noon })).toMatchObject({ sent: 0, suppressed: 1, deferred: 1 });
+    // Asking for every update lifts the cap.
+    await app.inject({ method: 'PUT', url: '/api/v1/notify/preferences', headers: me, payload: { smsEnabled: true, everyUpdate: true } });
+    await rl.query("UPDATE notify.outbox SET not_before = now() - interval '1 minute' WHERE grievance_id = $1 AND status = 'QUEUED'", [g1]);
+    expect(await dispatchNotifications(pools.notify, ring, sms, { ...opts, now: noon })).toMatchObject({ sent: 1 });
+    expect(sms.sent.at(-1)!.templateCode).toBe('STATUS_IN_PROGRESS');
+
+    // Gateway failure: retried with backoff, then FAILED, visible to the operator.
+    sms.fail = true;
+    await call(dm, 'PATCH', `/api/v1/intake/grievances/${g1}/status`, { toStatus: 'RESOLVED' });
+    await enqueueNotifications(pools.notify);
+    for (let i = 0; i < 3; i++) {
+      await rl.query("UPDATE notify.outbox SET not_before = now() - interval '1 minute' WHERE grievance_id = $1 AND status = 'QUEUED'", [g1]);
+      await dispatchNotifications(pools.notify, ring, sms, { ...opts, now: noon });
+    }
+    const failed = (await call(dm, 'GET', '/api/v1/notify/outbox?nodeId=D144&status=FAILED')).json().messages;
+    expect(failed).toEqual(expect.arrayContaining([expect.objectContaining({ template: 'STATUS_RESOLVED', attempts: 3, reason: 'gateway failed after retries' })]));
+    expect(JSON.stringify(failed)).not.toContain('9123452001');
+    await rl.end();
+  });
+
+  it('F08 add my voice and duplicate merge: one support per person, rule-based candidates, merge keeps everyone informed', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`DELETE FROM citizen.rate_limits`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username IN ('dm1', 'obs1')`);
+    const dm = await signIn('dm1');
+    async function citizenSession(mobile: string) {
+      const rq = await app.inject({ method: "POST", url: "/api/v1/citizen/otp/request", payload: { mobileNumber: mobile, nodeId: "SUB_A" } });
+      if (rq.statusCode >= 400) throw new Error(rq.body);
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp: otpSender.sent.get(`+91${mobile}`)! } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    }
+    const a = await citizenSession('9123453001');
+    const b = await citizenSession('9123453002');
+    const c = await citizenSession('9123453003');
+    const file = async (h: Record<string, string>, subject: string, shareable: boolean) =>
+      (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers: h, payload: { nodeId: 'SUB_B', subject, description: 'Water logging for days, call 9810099999.', shareable, complainant: { type: 'CITIZEN' } } })).json().id as string;
+    const main = await file(a, 'Water logging near Sector 4 market', true);
+    const dup = await file(b, 'Severe water logging Sector 4 market road', false);
+    const unrelated = await file(c, 'Streetlight not working', true);
+
+    // Neighbours see only shared problems, with scrubbed titles and a support count.
+    const listed = (await app.inject({ method: 'GET', url: '/api/v1/public/grievances?nodeId=SUB_B' })).json().problems;
+    expect(listed.map((p: { id: string }) => p.id)).toEqual(expect.arrayContaining([main, unrelated]));
+    expect(listed.map((p: { id: string }) => p.id)).not.toContain(dup);
+    expect(JSON.stringify(listed)).not.toContain('9810099999');
+
+    // One support per person; not on your own; not on an unshared complaint.
+    const support = (h: Record<string, string>, id: string) => app.inject({ method: 'POST', url: `/api/v1/intake/grievances/${id}/support`, headers: h });
+    expect((await support(c, main)).json()).toEqual({ supports: 1 });
+    expect((await support(c, main)).json().error.code).toBe('NP-INTAKE-0011');
+    expect((await support(a, main)).json().error.code).toBe('NP-INTAKE-0011');
+    expect((await support(a, dup)).json().error.code).toBe('NP-INTAKE-0001');
+    expect((await support({}, main)).json().error.code).toBe('NP-CIT-0008');
+    expect((await rl.query('SELECT count(*)::int AS n FROM intake.supports WHERE grievance_id = $1', [main])).rows[0].n).toBe(1);
+    expect(Object.keys((await rl.query('SELECT * FROM intake.supports LIMIT 1')).rows[0]).sort()).toEqual(['created_at', 'grievance_id', 'nullifier']); // no citizen id
+
+    // Rule-based duplicates: same area and service, close in time, overlapping title words.
+    const cands = (await call(dm, 'GET', `/api/v1/intake/grievances/${dup}/duplicates`)).json().candidates;
+    expect(cands[0]).toMatchObject({ id: main });
+    expect(cands.map((x: { id: string }) => x.id)).not.toContain(unrelated);
+
+    // Merge: duplicate becomes MERGED, its filer follows the main complaint, supports carry over.
+    expect((await call(dm, 'POST', `/api/v1/intake/grievances/${dup}/merge`, { intoId: dup })).json().error.code).toBe('NP-CASE-0006');
+    const merged = await call(dm, 'POST', `/api/v1/intake/grievances/${dup}/merge`, { intoId: main });
+    expect(merged.statusCode, merged.body).toBe(200);
+    expect((await call(dm, 'POST', `/api/v1/intake/grievances/${dup}/merge`, { intoId: main })).json().error.code).toBe('NP-CASE-0006');
+    const bView = (await app.inject({ method: 'GET', url: '/api/v1/citizen/grievances', headers: { cookie: b.cookie } })).json().grievances;
+    expect(bView.map((g: { id: string; status: string }) => [g.id, g.status])).toEqual(expect.arrayContaining([[dup, 'MERGED'], [main, 'NEW']]));
+    const dupView = (await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${dup}`, headers: { cookie: b.cookie } })).json();
+    expect(dupView.mergedInto).toMatch(/^NP-/);
+    expect((await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${main}`, headers: { cookie: b.cookie } })).json().supports).toBe(2);
+
+    // Both filers get the main complaint's next update.
+    await enqueueNotifications(pools.notify);
+    await call(dm, 'PATCH', `/api/v1/intake/grievances/${main}/status`, { toStatus: 'ACKNOWLEDGED' });
+    await enqueueNotifications(pools.notify);
+    const rcpt = (await rl.query(`SELECT recipient_id FROM notify.outbox WHERE grievance_id = $1 AND template_code = 'STATUS_ACKNOWLEDGED'`, [main])).rows.map((r) => r.recipient_id);
+    expect(rcpt).toHaveLength(2);
+    await rl.end();
+  });
+
+  it('F11 statutory appeals: rules from the Act, eligibility and windows, routing to the post holder, orders and the public register', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`DELETE FROM citizen.rate_limits`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username IN ('dm1', 'clerk1', 'ohead1')`);
+    const dm = await signIn('dm1');
+    const clerk = await signIn('clerk1');
+    const oh = await signIn('ohead1');
+    async function citizenSession(mobile: string) {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp: otpSender.sent.get(`+91${mobile}`)! } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    }
+    const me = await citizenSession('9123454001');
+    const other = await citizenSession('9123454002');
+    const svc = (await call(dm, 'POST', '/api/v1/registry/services', { nodeId: 'D144', code: 'income_certificate', nameEn: 'Income certificate', nameHi: 'आय प्रमाण पत्र', departmentEn: 'Revenue', departmentHi: 'राजस्व', slaDays: 7 })).json().id as string;
+    const office = (await rl.query(`INSERT INTO registry.offices (node_id, name_en, name_hi, department_en, department_hi, created_by) VALUES ('SUB_A','Tehsil office A','तहसील कार्यालय ए','Revenue','राजस्व',$1) RETURNING id`, [ids.get('dm1')])).rows[0].id;
+    const post = (await rl.query(`INSERT INTO registry.posts (office_id, title_en, title_hi, created_by) VALUES ($1,'Sub-Divisional Magistrate','उप जिलाधिकारी',$2) RETURNING id`, [office, ids.get('dm1')])).rows[0].id;
+    await rl.query(`INSERT INTO registry.post_holders (post_id, user_id, created_by) VALUES ($1,$2,$3)`, [post, ids.get('ohead1'), ids.get('dm1')]);
+    await rl.query(`UPDATE registry.services SET first_appeal_officer_post_id = $2 WHERE id = $1`, [svc, post]);
+    const fileG = async () => (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers: me, payload: { nodeId: 'SUB_A', serviceId: svc, subject: 'Income certificate not issued', description: 'Applied 3 weeks ago.', complainant: { type: 'CITIZEN' } } })).json().id as string;
+    const g = await fileG();
+    const appeal = (h: Record<string, string>, body: object) => app.inject({ method: 'POST', url: '/api/v1/appeals', headers: h, payload: body });
+    const grounds = 'The certificate was not issued within the notified time limit.';
+
+    // No rule loaded: no appeal (never a guessed window). Only DM / department head load rules.
+    expect((await appeal(me, { grievanceId: g, grounds })).json().error.code).toBe('NP-APPEAL-0009');
+    const rule = { firstAppealWindowDays: 30, firstAppealDecisionDays: 30, secondAppealWindowDays: 60, secondAppealDecisionDays: 60, sourceReference: 'UP Janhit Guarantee Adhiniyam 2011, s.6; Rules 2011, r.5' };
+    expect((await call(clerk, 'PUT', `/api/v1/appeal/rules/${svc}`, rule)).json().error.code).toBe('NP-POL-0001');
+    expect((await call(dm, 'PUT', `/api/v1/appeal/rules/${svc}`, rule)).statusCode).toBe(200);
+    expect((await app.inject({ method: 'GET', url: `/api/v1/appeal/rules/${svc}` })).json()).toMatchObject({ firstAppealWindowDays: 30 });
+
+    // Not yet eligible (time limit not over); only the filer may appeal.
+    expect((await appeal(me, { grievanceId: g, grounds })).json().error.code).toBe('NP-APPEAL-0003');
+    await rl.query(`UPDATE intake.grievances SET sla_due_at = now() - interval '2 days' WHERE id = $1`, [g]);
+    expect((await appeal(other, { grievanceId: g, grounds })).json().error.code).toBe('NP-APPEAL-0005');
+    const filed = await appeal(me, { grievanceId: g, grounds });
+    expect(filed.statusCode, filed.body).toBe(201);
+    expect(filed.json()).toMatchObject({ level: 1, postVacant: false, routedNodeId: 'SUB_A' });
+    const appealId = filed.json().id as string;
+    expect((await appeal(me, { grievanceId: g, grounds })).json().error.code).toBe('NP-APPEAL-0004');
+    expect((await appeal(me, { grievanceId: g, grounds, level: 2 })).json().error.code).toBe('NP-APPEAL-0008');
+
+    // Outside the window: refused.
+    const late = await fileG();
+    await rl.query(`UPDATE intake.grievances SET sla_due_at = now() - interval '40 days' WHERE id = $1`, [late]);
+    expect((await appeal(me, { grievanceId: late, grounds })).json().error.code).toBe('NP-APPEAL-0003');
+
+    // The routed officer's queue; only that officer decides.
+    const q = (await call(oh, 'GET', '/api/v1/appeals?nodeId=SUB_A')).json().appeals;
+    expect(q).toEqual([expect.objectContaining({ id: appealId, status: 'FILED', overdue: false })]);
+    const order = { decision: 'ALLOWED', textEn: 'Issue the certificate within 3 days. Penalty imposed.', textHi: 'तीन दिन में प्रमाण पत्र जारी करें। अर्थदंड लगाया गया।', orderReference: 'SDM/A/2026/17', orderedOn: '2026-12-01',
+      entries: [{ kind: 'PENALTY', amountPaise: 25000 * 100, officerPostId: post }, { kind: 'COMPENSATION', amountPaise: 500 * 100 }] };
+    expect((await call(dm, 'POST', `/api/v1/appeals/${appealId}/order`, order)).json().error.code).toBe('NP-POL-0001');
+    expect((await call(oh, 'POST', `/api/v1/appeals/${appealId}/hearings`, { scheduledAt: '2026-12-05T05:30:00Z', mode: 'IN_PERSON', placeOrNote: 'Tehsil court room' })).statusCode).toBe(201);
+    expect((await call(oh, 'POST', `/api/v1/appeals/${appealId}/order`, { ...order, entries: [{ kind: 'PENALTY', amountPaise: 100 }] })).json().error.code).toBe('NP-VAL-0001');
+    const decided = await call(oh, 'POST', `/api/v1/appeals/${appealId}/order`, order);
+    expect(decided.statusCode, decided.body).toBe(201);
+    expect(decided.json()).toMatchObject({ status: 'DECIDED', order: { decision: 'ALLOWED' }, register: [{ kind: 'PENALTY', amountPaise: 2500000 }, { kind: 'COMPENSATION', amountPaise: 50000 }] });
+    expect((await call(oh, 'POST', `/api/v1/appeals/${appealId}/order`, order)).json().error.code).toBe('NP-APPEAL-0007');
+    await expect(rl.query(`UPDATE appeal.orders SET decision = 'DISMISSED'`)).resolves.toBeDefined(); // owner can; the module role cannot:
+    await expect(pools.appeal.query(`UPDATE appeal.orders SET decision = 'DISMISSED'`)).rejects.toThrow(/permission denied/);
+    await rl.query(`UPDATE appeal.orders SET decision = 'ALLOWED' WHERE appeal_id = $1`, [appealId]);
+
+    // The filer sees it; the decision is notified; the public register shows posts and amounts, no names.
+    const view = (await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${g}`, headers: { cookie: me.cookie } })).json();
+    expect(view.appeals).toEqual([expect.objectContaining({ level: 1, status: 'DECIDED', order: expect.objectContaining({ decision: 'ALLOWED' }) })]);
+    expect((await app.inject({ method: 'GET', url: `/api/v1/appeals/${appealId}`, headers: { cookie: other.cookie } })).json().error.code).toBe('NP-APPEAL-0001');
+    await enqueueNotifications(pools.notify);
+    expect((await rl.query(`SELECT count(*)::int AS n FROM notify.outbox WHERE dedupe_key = $1`, [`appeal:${appealId}`])).rows[0].n).toBe(1);
+    const reg = (await app.inject({ method: 'GET', url: '/api/v1/public/penalty-register?nodeId=D144' })).json().entries;
+    expect(reg).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'PENALTY', amountPaise: 2500000, post: expect.objectContaining({ titleEn: 'Sub-Divisional Magistrate' }) })]));
+    expect(JSON.stringify(reg)).not.toContain('ohead1');
+
+    // Second appeal after the first is decided: to the service's area.
+    const second = await appeal(me, { grievanceId: g, grounds: 'Order of first appeal not complied with.', level: 2 });
+    expect(second.json()).toMatchObject({ level: 2, routedNodeId: 'D144', postVacant: false });
+    // Leave no overdue complaints behind for the escalation and KPI tests that follow.
+    await rl.query(`UPDATE intake.grievances SET sla_due_at = now() + interval '30 days' WHERE id = ANY($1::uuid[])`, [[g, late]]);
+    await rl.end();
+  });
+
+  it('F12 consent and data rights: notice, consent, access export, nominee, DPO-approved erasure that crypto-shreds, receipt erasure', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`DELETE FROM citizen.rate_limits`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username IN ('dpo1', 'clerk1')`);
+    async function citizenSession(mobile: string) {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp: otpSender.sent.get(`+91${mobile}`)! } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    }
+    const me = await citizenSession('9123455001');
+    const get = (url: string, h: Record<string, string> = me) => app.inject({ method: 'GET', url, headers: { cookie: h.cookie ?? '' } });
+    const send = (method: 'POST' | 'PUT', url: string, payload: object, h: Record<string, string> = me) => app.inject({ method, url, headers: h, payload });
+
+    // Notice and consent, against the version read.
+    const n = (await app.inject({ method: 'GET', url: '/api/v1/privacy/notice' })).json();
+    expect(n.version).toBe(1);
+    expect(n.purposes.map((p: { code: string }) => p.code)).toEqual(['GOVT_FOLLOWUP', 'PARTY_CONTACT', 'PUBLISHER_POLLS']);
+    expect((await send('PUT', '/api/v1/privacy/consents', { noticeVersion: 99, decisions: { GOVT_FOLLOWUP: true } })).json().error.code).toBe('NP-CONSENT-0006');
+    expect((await send('PUT', '/api/v1/privacy/consents', { noticeVersion: 1, decisions: { SELL_DATA: true } })).json().error.code).toBe('NP-CONSENT-0002');
+    expect((await send('PUT', '/api/v1/privacy/consents', { noticeVersion: 1, decisions: { GOVT_FOLLOWUP: true, PARTY_CONTACT: true } })).statusCode).toBe(200);
+    expect((await send('PUT', '/api/v1/privacy/consents', { noticeVersion: 1, decisions: { PARTY_CONTACT: false } })).statusCode).toBe(200); // withdraw
+    const cons = (await get('/api/v1/privacy/consents')).json().consents;
+    expect(cons.find((c: { code: string }) => c.code === 'PARTY_CONTACT').granted).toBe(false);
+    expect(cons.find((c: { code: string }) => c.code === 'PUBLISHER_POLLS').granted).toBeNull();
+
+    // Data held: a complaint with a photo.
+    const g = (await send('POST', '/api/v1/intake/grievances', { nodeId: 'SUB_A', subject: 'Pension not credited for Ram Lal', description: 'My father Ram Lal, pension stopped.', complainant: { type: 'CITIZEN' } })).json().id;
+    const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('0000000d49484452000000010000000108060000001f15c4890000000049454e44ae426082', 'hex')]);
+    const up = (await send('POST', '/api/v1/media/uploads', { mime: 'image/png', size: png.length })).json();
+    expect((await app.inject({ method: 'PUT', url: `/api/v1/media/uploads/${up.id}`, headers: { ...me, 'content-type': 'image/png' }, payload: png })).statusCode).toBe(200);
+    await send('POST', `/api/v1/intake/grievances/${g}/evidence`, { mediaId: up.id });
+
+    // Right of access: one export with everything, logged as a completed request.
+    const ex = (await get('/api/v1/privacy/export')).json();
+    expect(ex.profile.mobile).toBe('+919123455001');
+    expect(ex.complaints).toEqual([expect.objectContaining({ description: 'My father Ram Lal, pension stopped.', history: [expect.objectContaining({ status: 'NEW' })] })]);
+    expect(ex.files).toHaveLength(1);
+    expect(ex.consents.length).toBe(3);
+
+    // Nominee recorded at once (encrypted); erasure waits for the DPO, one open at a time.
+    expect((await send('POST', '/api/v1/privacy/requests', { kind: 'NOMINEE', nominee: { name: 'Sita Devi', mobile: '9812345678' } })).statusCode).toBe(201);
+    expect((await rl.query(`SELECT nominee_enc FROM consent.dsr_requests WHERE kind = 'NOMINEE' ORDER BY created_at DESC LIMIT 1`)).rows[0].nominee_enc).not.toContain('Sita');
+    const er = await send('POST', '/api/v1/privacy/requests', { kind: 'ERASURE', detail: 'Please delete my data.' });
+    expect(er.statusCode).toBe(201);
+    expect((await send('POST', '/api/v1/privacy/requests', { kind: 'ERASURE' })).json().error.code).toBe('NP-CONSENT-0005');
+    const mine = (await get('/api/v1/privacy/requests')).json().requests;
+    expect(mine.map((r: { kind: string; status: string }) => `${r.kind}:${r.status}`)).toEqual(expect.arrayContaining(['ERASURE:OPEN', 'NOMINEE:DONE', 'ACCESS:DONE']));
+
+    // DPO queue and decision; others may not decide.
+    const clerk = await signIn('clerk1');
+    expect((await call(clerk, 'GET', '/api/v1/privacy/dsr?nodeId=D144')).json().error.code).toBe('NP-POL-0001');
+    const dpo = await signIn('dpo1');
+    const queue = (await call(dpo, 'GET', '/api/v1/privacy/dsr?nodeId=D144&status=OPEN')).json().requests;
+    expect(queue).toEqual(expect.arrayContaining([expect.objectContaining({ id: er.json().id, kind: 'ERASURE', overdue: false })]));
+    const done = await call(dpo, 'POST', `/api/v1/privacy/dsr/${er.json().id}/decide?nodeId=D144`, { approve: true, outcome: 'No legal hold; erased.' });
+    expect(done.json()).toMatchObject({ status: 'DONE', complaints: 1, files: 1 });
+    expect((await call(dpo, 'POST', `/api/v1/privacy/dsr/${er.json().id}/decide?nodeId=D144`, { approve: true, outcome: 'again' })).json().error.code).toBe('NP-CONSENT-0004');
+
+    // Crypto-shredded: identity gone, session revoked, text replaced, file key destroyed; the de-identified record stays.
+    const cz = (await rl.query(`SELECT status, display_name FROM citizen.citizens c JOIN citizen.sessions s ON s.citizen_id = c.id WHERE s.revoked_at IS NOT NULL AND s.revoke_reason = 'data erased' LIMIT 1`)).rows[0];
+    expect(cz).toEqual({ status: 'DISABLED', display_name: null });
+    expect((await get('/api/v1/privacy/consents')).json().error.code).toBe('NP-CIT-0008');
+    const gr = (await rl.query('SELECT description, subject, status, node_id FROM intake.grievances WHERE id = $1', [g])).rows[0];
+    expect(gr).toMatchObject({ description: '[erased at the request of the person who filed it]', status: 'NEW', node_id: 'SUB_A' });
+    expect((await rl.query('SELECT status, key_enc FROM media.objects WHERE id = $1', [up.id])).rows[0]).toEqual({ status: 'ERASED', key_enc: null });
+    // The same number can register afresh as a new person.
+    const again = await citizenSession('9123455001');
+    expect((await get('/api/v1/citizen/grievances', again)).json().grievances).toEqual([]);
+
+    // Anonymous: export and erase with the receipt alone.
+    const anon = (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', payload: { nodeId: 'SUB_A', subject: 'Bribe asked at ration shop', description: 'Dealer at shop 12 asks Rs 50 extra.', complainant: { type: 'ANONYMOUS' } } })).json();
+    expect((await app.inject({ method: 'POST', url: '/api/v1/privacy/receipt/export', payload: { secret: anon.receiptSecret } })).json().complaint.description).toContain('shop 12');
+    expect((await app.inject({ method: 'POST', url: '/api/v1/privacy/receipt/erase', payload: { secret: anon.receiptSecret } })).statusCode).toBe(200);
+    expect((await rl.query('SELECT description FROM intake.grievances WHERE id = $1', [anon.id])).rows[0].description).toContain('[erased');
+    await rl.end();
+  });
+
+  it('Phase 5 registry: service guide, office charter, participation ladder, office claims, localities and LGD coverage', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username IN ('dm1', 'ohead1', 'gov1', 'gov2', 'clerk1')`);
+    const dm = await signIn('dm1');
+    const oh = await signIn('ohead1');
+    const g1 = await signIn('gov1');
+    const g2 = await signIn('gov2');
+    const cr = async (nodeId: string, kind: string, payload: object) => {
+      const p = await call(g1, 'POST', '/api/v1/change-requests', { nodeId, kind, payload, reason: 'phase 5 registry test' });
+      if (p.statusCode !== 201) return p;
+      return call(g2, 'POST', `/api/v1/change-requests/${p.json().id}/votes`, { verdict: 'APPROVE' });
+    };
+
+    // F06: the "what do I need" guide, with its citation.
+    const svcRes = await call(dm, 'POST', '/api/v1/registry/services', { nodeId: 'D144', code: 'caste_cert_p5', nameEn: 'Caste certificate (P5)', nameHi: 'जाति प्रमाण पत्र', departmentEn: 'Revenue', departmentHi: 'राजस्व', slaDays: 14 });
+    expect(svcRes.statusCode, svcRes.body).toBe(201);
+    const svc = svcRes.json().id;
+    const tpl = { documentsEn: ['Aadhaar card (copy)', 'Self-declaration'], documentsHi: ['आधार कार्ड (प्रति)', 'स्व-घोषणा पत्र'], feeEn: 'No fee', feeHi: 'कोई शुल्क नहीं', howToApplyEn: 'Apply at a CSC or online on e-District.', howToApplyHi: 'जन सेवा केंद्र या ई-डिस्ट्रिक्ट पर आवेदन करें।', citation: 'UP Revenue Dept G.O. 1234/2014' };
+    const tset = await call(dm, "PUT", `/api/v1/registry/services/${svc}/template`, tpl);
+    expect(tset.statusCode, tset.body).toBe(200);
+    const guide = (await app.inject({ method: 'GET', url: `/api/v1/public/services/${svc}/guide` })).json();
+    expect(guide).toMatchObject({ slaDays: 14, template: { documentsEn: tpl.documentsEn, citation: tpl.citation }, appeal: null });
+
+    // F17: charter with timings and grievance officer by post, never by name.
+    const office = (await rl.query(`INSERT INTO registry.offices (node_id, name_en, name_hi, department_en, department_hi, created_by) VALUES ('SUB_A','Tehsil Revenue Office','तहसील राजस्व कार्यालय','Revenue','राजस्व',$1) RETURNING id`, [ids.get('dm1')])).rows[0].id;
+    const post = (await rl.query(`INSERT INTO registry.posts (office_id, title_en, title_hi, created_by) VALUES ($1,'Tehsildar','तहसीलदार',$2) RETURNING id`, [office, ids.get('dm1')])).rows[0].id;
+    await rl.query(`INSERT INTO registry.post_holders (post_id, user_id, created_by) VALUES ($1,$2,$3)`, [post, ids.get('ohead1'), ids.get('dm1')]);
+    expect((await call(dm, 'PATCH', `/api/v1/registry/offices/${office}/charter`, { timingsEn: 'Mon–Sat 10:00–17:00', timingsHi: 'सोम–शनि 10:00–17:00', grievanceOfficerPostId: post, statePortalUrl: 'https://jansunwai.up.nic.in' })).statusCode).toBe(200);
+    const charter = (await app.inject({ method: 'GET', url: `/api/v1/public/offices/${office}/charter` })).json();
+    expect(charter).toMatchObject({ participationLevel: 'L0', grievanceOfficer: { en: 'Tehsildar' }, posts: [{ titleEn: 'Tehsildar', filled: true }] });
+    expect(charter.services.map((x: { id: string }) => x.id)).toContain(svc);
+    expect(JSON.stringify(charter)).not.toContain('ohead1');
+
+    // F110: an officer of the office claims it; the district verifies; L2 at once. No self-verification; one pending at a time.
+    const clerk = await signIn('clerk1');
+    expect((await call(clerk, 'POST', `/api/v1/registry/offices/${office}/claim`, { evidence: 'OFFICIAL_EMAIL', evidenceRef: 'tehsildar-a@up.gov.in' })).json().error.code).toBe('NP-POL-0001');
+    const claim = await call(oh, 'POST', `/api/v1/registry/offices/${office}/claim`, { evidence: 'OFFICIAL_EMAIL', evidenceRef: 'tehsildar-a@up.gov.in' });
+    expect(claim.statusCode, claim.body).toBe(201);
+    expect((await call(oh, 'POST', `/api/v1/registry/offices/${office}/claim`, { evidence: 'OFFICE_ORDER', evidenceRef: 'order 12' })).json().error.code).toBe('NP-CR-0005');
+    expect((await call(dm, 'GET', '/api/v1/registry/office-claims?nodeId=D144')).json().claims[0]).toMatchObject({ officeId: office, status: 'PENDING' });
+    expect((await call(dm, 'POST', `/api/v1/registry/office-claims/${claim.json().id}/decide`, { verify: true })).json()).toEqual({ status: 'VERIFIED', participationLevel: 'L2' });
+
+    // F108: higher levels only by quorum; history is public.
+    const up = await cr('SUB_A', 'OFFICE_PARTICIPATION_SET', { officeId: office, level: 'L3', note: 'API integration live' });
+    expect(up.json().status).toBe('APPLIED');
+    const hist = (await app.inject({ method: 'GET', url: `/api/v1/public/offices/${office}/charter` })).json().participationHistory;
+    expect(hist.map((h: { to: string }) => h.to)).toEqual(['L2', 'L3']);
+    expect((await app.inject({ method: 'GET', url: '/api/v1/public/offices?nodeId=D144' })).json().offices).toEqual(expect.arrayContaining([expect.objectContaining({ id: office, participationLevel: 'L3' })]));
+
+    // F96: localities only under the finest area, by quorum.
+    expect((await call(g1, 'POST', '/api/v1/change-requests', { nodeId: 'D144', kind: 'LOCALITY_ADD', payload: { kind: 'COLONY', nameEn: 'Shanti Nagar', nameHi: 'शांति नगर' }, reason: 'test' })).json().error.code).toBe('NP-VAL-0001');
+    expect((await cr('SUB_A', 'LOCALITY_ADD', { kind: 'MOHALLA', nameEn: 'Purana Bazaar', nameHi: 'पुराना बाज़ार' })).json().status).toBe('APPLIED');
+    expect((await app.inject({ method: 'GET', url: '/api/v1/public/localities?nodeId=SUB_A' })).json().localities).toEqual([expect.objectContaining({ kind: 'MOHALLA', nameEn: 'Purana Bazaar' })]);
+
+    // F81: LGD units missing from the tree are listed with ready change requests; once the parent is added, the child becomes ready.
+    await rl.query(`INSERT INTO platform.lgd_units (lgd_code, level, parent_code, name_en, name_hi) VALUES ('144','DISTRICT','9','Gautam Buddha Nagar',NULL), ('7001','SUBDISTRICT','144','Tehsil C','तहसील सी'), ('700101','VILLAGE','7001','Village X',NULL)`);
+    const cov = (await call(g1, 'GET', '/api/v1/platform/coverage?nodeId=D144')).json();
+    expect(cov).toMatchObject({ lgdCode: '144', total: 2, present: 0 });
+    const ready = cov.missing.find((m: { lgdCode: string }) => m.lgdCode === '7001').proposal;
+    expect(cov.missing.find((m: { lgdCode: string }) => m.lgdCode === '700101').proposal).toBeNull();
+    expect((await cr(ready.nodeId, ready.kind, ready.payload)).json().status).toBe('APPLIED');
+    await new Promise((r) => setTimeout(r, 300)); // tree reload after the change
+    await policy.reload('test');
+    const cov2 = (await call(g1, 'GET', '/api/v1/platform/coverage?nodeId=D144')).json();
+    expect(cov2.present).toBe(1);
+    expect(cov2.missing[0].proposal).toMatchObject({ nodeId: 'LGD_7001', payload: { level: 'VILLAGE' } });
+    await rl.end();
+  });
+
+  it('Phase 5 intake: SLA pause for documents, geofenced closure proof, sealed identity with access log, citizen-carried bridge, platform complaints', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`DELETE FROM citizen.rate_limits`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username IN ('dm1', 'dpo1', 'sre1')`);
+    const dm = await signIn('dm1');
+    async function citizenSession(mobile: string) {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp: otpSender.sent.get(`+91${mobile}`)! } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    }
+    const me = await citizenSession('9123456001');
+    const svc = (await call(dm, 'POST', '/api/v1/registry/services', { nodeId: 'D144', code: 'drain_desilting_p5', nameEn: 'Drain de-silting', nameHi: 'नाली सफाई', departmentEn: 'Municipal', departmentHi: 'नगर', slaDays: 5 })).json().id;
+    expect((await call(dm, 'PUT', `/api/v1/registry/services/${svc}/geofence`, { radiusM: 200 })).statusCode).toBe(200);
+    const loc = (await rl.query(`INSERT INTO registry.localities (node_id, kind, name_en, name_hi) VALUES ('SUB_A','COLONY','Green Park P5','ग्रीन पार्क') RETURNING id`)).rows[0].id;
+    const fileG = (body: object) => app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers: me, payload: { nodeId: 'SUB_A', serviceId: svc, subject: 'Drain choked', description: 'Overflowing near gate 2.', complainant: { type: 'CITIZEN' }, ...body } });
+    const bad = await fileG({ localityId: '00000000-0000-0000-0000-000000000000' });
+    expect(bad.json().error.code).toBe('NP-INTAKE-0016');
+    const g = (await fileG({ localityId: loc, location: { lat: 28.4744, lng: 77.504 } })).json().id;
+
+    // F32: pause only for a document request; citizen sees it and answers; the due date moves by the paused time.
+    expect((await call(dm, 'POST', `/api/v1/intake/grievances/${g}/pause`, { documents: 'Photo of the drain' })).json().error.code).toBe('NP-INTAKE-0014'); // still NEW
+    await call(dm, 'PATCH', `/api/v1/intake/grievances/${g}/status`, { toStatus: 'ACKNOWLEDGED' });
+    const due0 = (await rl.query('SELECT sla_due_at FROM intake.grievances WHERE id = $1', [g])).rows[0].sla_due_at as Date;
+    expect((await call(dm, 'POST', `/api/v1/intake/grievances/${g}/pause`, { documents: 'Please share the house number and a photo of the blocked drain.' })).statusCode).toBe(200);
+    await rl.query(`UPDATE intake.grievances SET sla_paused_at = sla_paused_at - interval '2 days' WHERE id = $1`, [g]); // two days pass
+    const pv = (await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${g}`, headers: { cookie: me.cookie } })).json();
+    expect(pv.paused).toMatchObject({ documents: expect.stringContaining('house number') });
+    expect((await call(dm, 'POST', `/api/v1/intake/grievances/${g}/pause`, { documents: 'Another request' })).json().error.code).toBe('NP-INTAKE-0014');
+    expect((await app.inject({ method: 'POST', url: `/api/v1/citizen/grievances/${g}/respond`, headers: me, payload: { response: 'House 14; photo attached.' } })).statusCode).toBe(200);
+    const due1 = (await rl.query('SELECT sla_due_at, sla_paused_at FROM intake.grievances WHERE id = $1', [g])).rows[0];
+    expect(due1.sla_paused_at).toBeNull();
+    expect(Math.round((new Date(due1.sla_due_at).getTime() - due0.getTime()) / 3600_000)).toBe(48);
+    await enqueueNotifications(pools.notify);
+    expect((await rl.query(`SELECT count(*)::int AS n FROM notify.outbox WHERE grievance_id = $1 AND template_code = 'DOCUMENTS_REQUESTED'`, [g])).rows[0].n).toBe(1);
+
+    // F34: resolving needs a closure proof; its EXIF GPS is compared with the complaint location.
+    await call(dm, 'PATCH', `/api/v1/intake/grievances/${g}/status`, { toStatus: 'IN_PROGRESS' });
+    expect((await call(dm, 'PATCH', `/api/v1/intake/grievances/${g}/status`, { toStatus: 'RESOLVED' })).json().error.code).toBe('NP-INTAKE-0013');
+    // A JPEG with an EXIF GPS IFD (big-endian TIFF), ~5 km from the complaint.
+    const rat = (n: number, d = 1) => { const b = Buffer.alloc(8); b.writeUInt32BE(n); b.writeUInt32BE(d, 4); return b; };
+    const ifd = (entries: [number, number, number, Buffer | number][], dataStart: number) => {
+      const head = Buffer.alloc(2 + entries.length * 12 + 4); head.writeUInt16BE(entries.length);
+      const data: Buffer[] = []; let off = dataStart + head.length;
+      entries.forEach(([tag, type, count, v], k) => {
+        const o = 2 + k * 12; head.writeUInt16BE(tag, o); head.writeUInt16BE(type, o + 2); head.writeUInt32BE(count, o + 4);
+        if (typeof v === 'number') head.writeUInt32BE(v, o + 8);
+        else if (v.length <= 4) v.copy(head, o + 8);
+        else { head.writeUInt32BE(off, o + 8); data.push(v); off += v.length; }
+      });
+      return Buffer.concat([head, ...data]);
+    };
+    const gpsAt = (lat: number, lng: number) => {
+      const ifd0 = ifd([[0x8825, 4, 1, 26]], 8); // GPS IFD pointer at offset 8 + 18 = 26
+      const deg = (x: number) => Buffer.concat([rat(Math.floor(x)), rat(Math.floor((x % 1) * 60)), rat(Math.round((((x % 1) * 60) % 1) * 60 * 1000), 1000)]);
+      const gpsIfd = ifd([[1, 2, 2, Buffer.from('N\0')], [2, 5, 3, deg(lat)], [3, 2, 2, Buffer.from('E\0')], [4, 5, 3, deg(lng)]], 26);
+      const tiff = Buffer.concat([Buffer.from('MM\0\x2a\0\0\0\x08', 'latin1'), ifd0, gpsIfd]);
+      const app1 = Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), tiff]);
+      const h = Buffer.alloc(4); h.writeUInt16BE(0xffe1); h.writeUInt16BE(app1.length + 2, 2);
+      return Buffer.concat([Buffer.from([0xff, 0xd8]), h, app1, Buffer.from([0xff, 0xda, 0x00, 0x08, 1, 1, 0, 0, 0x3f, 0, 0x12, 0x34, 0xff, 0xd9])]);
+    };
+    const proof = async (bytes: Buffer, location?: object) => {
+      const d = (await call(dm, 'POST', '/api/v1/media/uploads', { mime: 'image/jpeg', size: bytes.length, purpose: 'CLOSURE_PROOF', ...(location ? { location } : {}) })).json();
+      const put = await app.inject({ method: 'PUT', url: `/api/v1/media/uploads/${d.id}`, headers: { cookie: dm.cookie, 'x-csrf-token': dm.csrf, 'content-type': 'image/jpeg' }, payload: bytes });
+      expect(put.statusCode, put.body).toBe(200);
+      expect((await call(dm, 'POST', `/api/v1/intake/grievances/${g}/evidence`, { mediaId: d.id })).statusCode).toBe(200);
+      return d.id as string;
+    };
+    const far = await proof(gpsAt(28.52, 77.504));
+    const near = await proof(gpsAt(28.4745, 77.5041), { lat: 1, lng: 1 }); // EXIF wins over the device report
+    const ev = (await call(dm, 'GET', `/api/v1/intake/grievances/${g}`)).json().evidence;
+    expect(ev.find((e: { id: string }) => e.id === far)).toMatchObject({ offSite: true });
+    expect(ev.find((e: { id: string }) => e.id === near)).toMatchObject({ offSite: false });
+    expect(ev.find((e: { id: string }) => e.id === near).distanceM).toBeLessThan(50);
+    expect((await call(dm, 'PATCH', `/api/v1/intake/grievances/${g}/status`, { toStatus: 'RESOLVED' })).statusCode).toBe(200);
+
+    // F102: the citizen sees every look-up by role and time, and every unsealing of their number with its reason.
+    const unsealed = await call(dm, 'POST', `/api/v1/intake/grievances/${g}/contact`, { reason: 'To fix a site visit time with the filer.' });
+    expect(unsealed.json()).toEqual({ mobile: '+919123456001' });
+    const log = (await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${g}/access-log`, headers: { cookie: me.cookie } })).json().entries;
+    expect(log[0]).toMatchObject({ kind: 'CONTACT_UNSEALED', roles: ['DISTRICT_MAGISTRATE'], reason: expect.stringContaining('site visit') });
+    expect(log.some((e: { kind: string }) => e.kind === 'VIEWED')).toBe(true);
+    expect(JSON.stringify(log)).not.toContain('dm1');
+    // Consent withdrawn: no unsealing.
+    await app.inject({ method: 'PUT', url: '/api/v1/privacy/consents', headers: me, payload: { noticeVersion: 1, decisions: { GOVT_FOLLOWUP: false } } });
+    expect((await call(dm, 'POST', `/api/v1/intake/grievances/${g}/contact`, { reason: 'Second call for the visit.' })).json().error.code).toBe('NP-INTAKE-0015');
+
+    // F109: a ready pack for an office not on the platform; the citizen records where they submitted it.
+    const off = (await rl.query(`INSERT INTO registry.offices (node_id, name_en, name_hi, department_en, department_hi, address_en, state_portal_url, cpgrams_org, created_by)
+      VALUES ('D144','Municipal Office','नगर कार्यालय','Municipal','नगर','Civic Centre, Sector 20','https://jansunwai.up.nic.in','Govt of UP',$1) RETURNING id`, [ids.get('dm1')])).rows[0].id;
+    const pack = (await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${g}/bridge-pack`, headers: { cookie: me.cookie } })).json();
+    expect(pack).toMatchObject({ onPlatform: false, office: { id: off } });
+    expect(pack.text).toContain('Drain choked');
+    expect(pack.text).toContain('5 days');
+    expect(pack.destinations.map((d: { channel: string }) => d.channel)).toEqual(['CPGRAMS', 'STATE_PORTAL', 'POST']);
+    expect((await app.inject({ method: 'POST', url: `/api/v1/citizen/grievances/${g}/external-refs`, headers: me, payload: { channel: 'CPGRAMS', reference: 'GOVUP/E/2026/0012345', submittedOn: '2026-12-01' } })).statusCode).toBe(201);
+    expect((await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${g}/bridge-pack`, headers: { cookie: me.cookie } })).json().references).toEqual([expect.objectContaining({ channel: 'CPGRAMS', remindAfter: expect.stringMatching(/2026-12-31/) })]);
+
+    // F18: complaints about the platform go to the operator/DPO queue, never an office.
+    const pc = await app.inject({ method: 'POST', url: '/api/v1/platform-complaints', headers: me, payload: { category: 'ACCESS', text: 'The Hindi font is too small on my phone.' } });
+    expect(pc.statusCode).toBe(201);
+    expect((await call(dm, 'GET', '/api/v1/platform-complaints?nodeId=D144')).json().error.code).toBe('NP-POL-0001');
+    const sre = await signIn('sre1');
+    expect((await call(sre, 'GET', '/api/v1/platform-complaints?nodeId=D144&status=OPEN')).json().complaints).toEqual(expect.arrayContaining([expect.objectContaining({ id: pc.json().id, signedIn: true })]));
+    expect((await call(sre, 'POST', `/api/v1/platform-complaints/${pc.json().id}/answer?nodeId=D144`, { response: 'Fixed in the next release: text size follows your phone setting.' })).statusCode).toBe(200);
+    expect((await app.inject({ method: 'GET', url: '/api/v1/platform-complaints/mine', headers: { cookie: me.cookie } })).json().complaints[0]).toMatchObject({ status: 'CLOSED', response: expect.stringContaining('Fixed') });
+    await rl.query(`UPDATE intake.grievances SET sla_due_at = now() + interval '30 days' WHERE id = $1`, [g]);
+    await rl.end();
+  });
+
+  it('Phase 5 IAM: delegation with acting-for tags, interim appointments that lapse, passkeys with clone detection, escalation ladder', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL`);
+    const oh = await signIn('ohead1');
+    const roles = async (s: { cookie: string; csrf: string }) => (await call(s, 'GET', '/api/v1/auth/session')).json().assignments.map((a: { role: string }) => a.role).sort();
+
+    // F35: delegate own role only; no loops; the delegate gets it, tagged "acting for"; revocable early.
+    const now = Date.now();
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const notMine = await call(oh, 'POST', '/api/v1/iam/delegations', { toUsername: 'clerk1', role: 'DISTRICT_MAGISTRATE', nodeId: 'D144', startsAt: iso(now - 1000), endsAt: iso(now + 86_400_000), reason: 'on leave' });
+    expect(notMine.json().error.code, notMine.body).toBe('NP-POL-0001');
+    expect((await call(oh, 'POST', '/api/v1/iam/delegations', { toUsername: 'clerk1', role: 'OFFICE_HEAD', nodeId: 'SUB_A', startsAt: iso(now - 1000), endsAt: iso(now + 100 * 86_400_000), reason: 'on leave' })).json().error.code).toBe('NP-VAL-0001');
+    const d = await call(oh, 'POST', '/api/v1/iam/delegations', { toUsername: 'clerk1', role: 'OFFICE_HEAD', nodeId: 'SUB_A', startsAt: iso(now - 1000), endsAt: iso(now + 7 * 86_400_000), reason: 'Earned leave 1–7 Dec' });
+    expect(d.statusCode, d.body).toBe(201);
+    const clerk = await signIn('clerk1');
+    expect(await roles(clerk)).toEqual(['OFFICER', 'OFFICE_HEAD']);
+    // Re-delegating a delegated role, or delegating back (a loop), is refused.
+    const passOn = await call(clerk, 'POST', '/api/v1/iam/delegations', { toUsername: 'clerk2', role: 'OFFICE_HEAD', nodeId: 'SUB_A', startsAt: iso(now), endsAt: iso(now + 86_400_000), reason: 'pass on' });
+    expect(passOn.json().error.code, passOn.body).toBe('NP-POL-0001');
+    const loop = await call(clerk, 'POST', '/api/v1/iam/delegations', { toUsername: 'ohead1', role: 'OFFICER', nodeId: 'SUB_A', startsAt: iso(now), endsAt: iso(now + 86_400_000), reason: 'swap back' });
+    expect(loop.json().error.code, loop.body).toBe('NP-POL-0001');
+    // An action taken with it is tagged in the audit outbox.
+    const actG = (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', payload: { nodeId: 'SUB_A', subject: 'Acting test', description: 'For the acting-for tag.', complainant: { type: 'ANONYMOUS' } } })).json().id;
+    expect((await call(clerk, 'PATCH', `/api/v1/intake/grievances/${actG}/status`, { toStatus: 'ACKNOWLEDGED' })).statusCode).toBe(200);
+    const tag = `%OFFICE_HEAD@acting-for:${ids.get('ohead1')}%`;
+    const tagged = (await rl.query(`SELECT (SELECT count(*) FROM audit.ledger WHERE array_to_string(actor_roles, ',') LIKE $1) + (SELECT count(*) FROM intake.audit_outbox WHERE array_to_string(actor_roles, ',') LIKE $1) AS n`, [tag])).rows[0];
+    expect(Number(tagged.n)).toBeGreaterThan(0);
+    expect((await call(oh, 'POST', `/api/v1/iam/delegations/${d.json().id}/revoke`, {})).statusCode).toBe(200);
+    expect(await roles(clerk)).toEqual(['OFFICER']);
+
+    // F113: an interim appointment carries an end date and lapses by itself.
+    const g1 = await signIn('gov1');
+    const g2 = await signIn('gov2');
+    const grant = async (expiresAt: string) => call(g1, 'POST', '/api/v1/change-requests', { nodeId: 'D144', kind: 'ROLE_GRANT', payload: { userId: ids.get('clerk2'), role: 'INTEGRITY_REVIEWER', expiresAt }, reason: 'interim moderator' });
+    expect((await grant(iso(now - 60_000))).json().error.code).toBe('NP-VAL-0001');
+    const p = await grant(iso(now + 30 * 86_400_000));
+    expect(p.statusCode, p.body).toBe(201);
+    expect((await call(g2, 'POST', `/api/v1/change-requests/${p.json().id}/votes`, { verdict: 'APPROVE' })).json().status).toBe('APPLIED');
+    const c2 = await signIn('clerk2');
+    expect(await roles(c2)).toContain('INTEGRITY_REVIEWER');
+    await rl.query(`UPDATE iam.role_assignments SET expires_at = now() - interval '1 second' WHERE role = 'INTEGRITY_REVIEWER' AND user_id = $1`, [ids.get('clerk2')]);
+    expect(await roles(c2)).not.toContain('INTEGRITY_REVIEWER');
+    await cleanupIam(pools.iam);
+    expect((await rl.query(`SELECT revoked_at IS NOT NULL AS r FROM iam.role_assignments WHERE role = 'INTEGRITY_REVIEWER' AND user_id = $1`, [ids.get('clerk2')])).rows[0].r).toBe(true);
+
+    // F73: a software authenticator (P-256) registers a passkey, then signs in with it; a replayed counter revokes it.
+    const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const jwk = publicKey.export({ format: 'jwk' }) as { x: string; y: string };
+    const coseKey = isoCBOR.encode(new Map<number, number | Uint8Array>([[1, 2], [3, -7], [-1, 1], [-2, Buffer.from(jwk.x, 'base64url')], [-3, Buffer.from(jwk.y, 'base64url')]]));
+    const credId = randomBytes(16);
+    const rpHash = createHash('sha256').update('localhost').digest(); // test config: PUBLIC_ORIGIN http://localhost:5173
+    const b64 = (b: Buffer | Uint8Array) => Buffer.from(b).toString('base64url');
+    const counterBuf = (n: number) => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b; };
+    const clientData = (type: string, challenge: string) => Buffer.from(JSON.stringify({ type, challenge, origin: 'http://localhost:5173', crossOrigin: false }));
+    const regRes = await call(oh, 'POST', '/api/v1/auth/passkeys/register/options', {});
+    expect(regRes.statusCode, regRes.body).toBe(200);
+    const regOpts = regRes.json();
+    const credLen = Buffer.alloc(2); credLen.writeUInt16BE(credId.length);
+    const authDataReg = Buffer.concat([rpHash, Buffer.from([0x45]), counterBuf(0), Buffer.alloc(16), credLen, credId, Buffer.from(coseKey)]);
+    const attObj = isoCBOR.encode(new Map<string, unknown>([['fmt', 'none'], ['attStmt', new Map()], ['authData', authDataReg]]) as never);
+    const reg = await call(oh, 'POST', '/api/v1/auth/passkeys/register/verify', {
+      name: 'Office laptop', response: { id: b64(credId), rawId: b64(credId), type: 'public-key', clientExtensionResults: {}, response: { clientDataJSON: b64(clientData('webauthn.create', regOpts.challenge)), attestationObject: b64(attObj), transports: ['internal'] } }
+    });
+    expect(reg.statusCode, reg.body).toBe(201);
+    const assertWith = async (counter: number) => {
+      const l = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: 'ohead1', password: PW } });
+      const ck = cookieOf(l);
+      const h = { cookie: ck, 'x-csrf-token': l.json().csrfToken };
+      const o = (await app.inject({ method: 'POST', url: '/api/v1/auth/passkeys/auth/options', headers: h })).json();
+      const ad = Buffer.concat([rpHash, Buffer.from([0x05]), counterBuf(counter)]);
+      const cd = clientData('webauthn.get', o.challenge);
+      const sig = createSign('SHA256').update(Buffer.concat([ad, createHash('sha256').update(cd).digest()])).sign(privateKey);
+      return app.inject({ method: 'POST', url: '/api/v1/auth/passkeys/auth/verify', headers: h, payload: { response: { id: b64(credId), rawId: b64(credId), type: 'public-key', clientExtensionResults: {}, response: { clientDataJSON: b64(cd), authenticatorData: b64(ad), signature: b64(sig) } } } });
+    };
+    const ok = await assertWith(1);
+    expect(ok.statusCode, ok.body).toBe(200);
+    expect(ok.json().next).toBe('READY');
+    expect((await assertWith(1)).json().error.code).toBe('NP-MFA-0003'); // counter did not increase: cloned
+    expect((await rl.query('SELECT revoke_reason FROM iam.passkeys WHERE credential_id = $1', [b64(credId)])).rows[0].revoke_reason).toBe('clone_suspected');
+
+    // F33: the ladder decides who sees each escalation level.
+    const dm = await signIn('dm1');
+    expect((await call(dm, 'PUT', '/api/v1/case/escalation-ladder/D144', { steps: [{ level: 1, role: 'PARTY_WORKER', sourceRule: 'x' }] })).json().error.code).toBe('NP-VAL-0001');
+    const lad = await call(dm, 'PUT', '/api/v1/case/escalation-ladder/D144', { steps: [
+      { level: 1, role: 'OFFICE_HEAD', sourceRule: 'UP Janhit Guarantee Rules, r.4' }, { level: 2, role: 'DEPARTMENT_HEAD', sourceRule: 'UP Janhit Guarantee Rules, r.4' }, { level: 3, role: 'DISTRICT_MAGISTRATE', sourceRule: 'UP Janhit Guarantee Rules, r.4' }
+    ] });
+    expect(lad.json().steps).toHaveLength(3);
+    const late = (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', payload: { nodeId: 'SUB_A', subject: 'Ladder test', description: 'Waiting long.', complainant: { type: 'ANONYMOUS' } } })).json().id;
+    await rl.query(`UPDATE intake.grievances SET escalation_level = 1 WHERE id = $1`, [late]);
+    const oh2 = await signIn('ohead1');
+    const dh = await signIn('depthead1');
+    expect((await call(oh2, 'GET', '/api/v1/case/escalations/mine')).json().escalations.map((e: { id: string }) => e.id)).toContain(late);
+    expect((await call(dh, 'GET', '/api/v1/case/escalations/mine')).json().escalations.map((e: { id: string }) => e.id)).not.toContain(late);
+    await rl.query(`UPDATE intake.grievances SET escalation_level = 2 WHERE id = $1`, [late]);
+    expect((await call(dh, 'GET', '/api/v1/case/escalations/mine')).json().escalations.map((e: { id: string }) => e.id)).toContain(late);
+    await rl.query(`UPDATE intake.grievances SET status = 'REJECTED' WHERE id = $1`, [late]);
+    await rl.end();
+  });
+
+  it('F97 limits and proof of work, F116 compliance desk, F117 data trust charter', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits`);
+    await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`DELETE FROM citizen.rate_limits`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL`);
+    async function citizenSession(mobile: string) {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp: otpSender.sent.get(`+91${mobile}`)! } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    }
+
+    // F97 proof of work for anonymous filing (difficulty is policy data).
+    await rl.query(`UPDATE platform.volume_limits SET value = 8 WHERE code = 'ANON_POW'`);
+    const anon = (headers: Record<string, string> = {}) => app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers, payload: { nodeId: 'SUB_A', subject: 'PoW test', description: 'Anonymous filing with proof of work.', complainant: { type: 'ANONYMOUS' } } });
+    expect((await anon()).json().error.code).toBe('NP-INTAKE-0017');
+    const pow = (await app.inject({ method: 'GET', url: '/api/v1/public/pow' })).json();
+    expect(pow.bits).toBe(8);
+    const solved = `${pow.challenge}:${solvePow(pow.challenge, 8)}`;
+    expect((await anon({ 'x-pow': `${pow.challenge}:999999999` })).json().error.code).toBe('NP-INTAKE-0017'); // wrong nonce (almost surely)
+    expect((await anon({ 'x-pow': solved })).statusCode).toBe(201);
+    expect((await anon({ 'x-pow': solved })).json().error.code).toBe('NP-INTAKE-0017'); // single use
+    // A named citizen's own complaint never needs it.
+    const me = await citizenSession('9123457001');
+    expect((await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers: me, payload: { nodeId: 'SUB_A', subject: 'Named', description: 'No proof of work needed.', complainant: { type: 'CITIZEN' } } })).statusCode).toBe(201);
+    await rl.query(`UPDATE platform.volume_limits SET value = 0 WHERE code = 'ANON_POW'`);
+
+    // F97 daily limits: sharing over the limit files the complaint but does not share it; supports stop for the day.
+    await rl.query(`UPDATE platform.volume_limits SET value = 1 WHERE code IN ('SHARE', 'SUPPORT')`);
+    const share = () => app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers: me, payload: { nodeId: 'SUB_A', subject: 'Shared problem', description: 'Neighbours should see.', shareable: true, complainant: { type: 'CITIZEN' } } });
+    const s1 = (await share()).json();
+    const s2 = (await share()).json();
+    expect(s1.shareWithheld).toBeUndefined();
+    expect(s2.shareWithheld).toBe(true);
+    const other = await citizenSession('9123457002');
+    expect((await app.inject({ method: 'POST', url: `/api/v1/intake/grievances/${s1.id}/support`, headers: other })).statusCode).toBe(200);
+    const third = (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers: other, payload: { nodeId: 'SUB_A', subject: 'Another', description: 'Shared too.', shareable: true, complainant: { type: 'CITIZEN' } } })).json();
+    const fourthCitizen = await citizenSession('9123457003');
+    void fourthCitizen;
+    expect((await app.inject({ method: 'POST', url: `/api/v1/intake/grievances/${third.id}/support`, headers: me })).statusCode).toBe(200); // me: first support today
+    await rl.query(`UPDATE intake.grievances SET shareable = true WHERE id = $1`, [s2.id]);
+    expect((await app.inject({ method: 'POST', url: `/api/v1/intake/grievances/${s2.id}/support`, headers: other })).json().error.code).toBe('NP-RATE-0002');
+    await rl.query(`UPDATE platform.volume_limits SET value = 50 WHERE code = 'SUPPORT'`);
+    await rl.query(`UPDATE platform.volume_limits SET value = 10 WHERE code = 'SHARE'`);
+
+    // F97 limits change only by a national quorum (policy data).
+    const n1 = await signIn('natgov1');
+    const n2 = await signIn('natgov2');
+    const n3 = await signIn('natgov3');
+    // The national level needs a larger quorum: every other national governor approves.
+    const approveAll = async (id: string) => {
+      const a = await call(n2, 'POST', `/api/v1/change-requests/${id}/votes`, { verdict: 'APPROVE' });
+      return a.json().status === 'APPLIED' ? a : call(n3, 'POST', `/api/v1/change-requests/${id}/votes`, { verdict: 'APPROVE' });
+    };
+    expect((await call(n1, 'POST', '/api/v1/change-requests', { nodeId: 'D144', kind: 'VOLUME_LIMIT_SET', payload: { code: 'SUPPORT', value: 20 }, reason: 'x' })).json().error.code).toBe('NP-VAL-0001');
+    const vl = await call(n1, 'POST', '/api/v1/change-requests', { nodeId: 'IN', kind: 'VOLUME_LIMIT_SET', payload: { code: 'SUPPORT', value: 20 }, reason: 'reduce bot pressure' });
+    expect(vl.statusCode, vl.body).toBe(201);
+    expect((await approveAll(vl.json().id)).json().status).toBe('APPLIED');
+    expect((await rl.query(`SELECT value FROM platform.volume_limits WHERE code = 'SUPPORT'`)).rows[0].value).toBe(20);
+
+    // F117 charter: public, versioned, changed only by the national quorum.
+    expect((await app.inject({ method: 'GET', url: '/api/v1/public/data-trust-charter' })).json().current).toMatchObject({ version: 1, textEn: expect.stringContaining('No sale') });
+    const text = { textEn: 'Version 2. ' + 'Personal data is never sold and never used for campaign targeting. '.repeat(3), textHi: 'संस्करण 2। ' + 'व्यक्तिगत डेटा कभी बेचा नहीं जाता और अभियान लक्ष्यीकरण में उपयोग नहीं होता। '.repeat(3) };
+    const g1 = await signIn('gov1');
+    expect((await call(g1, 'POST', '/api/v1/change-requests', { nodeId: 'D144', kind: 'CHARTER_PUBLISH', payload: text, reason: 'x' })).json().error.code).toBe('NP-VAL-0001');
+    const ch = await call(n1, 'POST', '/api/v1/change-requests', { nodeId: 'IN', kind: 'CHARTER_PUBLISH', payload: text, reason: 'council resolution 2026/4' });
+    expect((await approveAll(ch.json().id)).json().status).toBe('APPLIED');
+    const charter = (await app.inject({ method: 'GET', url: '/api/v1/public/data-trust-charter' })).json();
+    expect(charter.current.version).toBe(2);
+    expect(charter.history).toEqual([expect.objectContaining({ version: 1 })]);
+
+    // F116 compliance desk: orders with citation and deadline, outcome once, public monthly counts.
+    const dpo = await signIn('dpo1');
+    const dm = await signIn('dm1');
+    const order = { kind: 'TAKEDOWN', issuingAuthority: 'District Magistrate, Example', legalBasis: 'IT Act 2000 s.79(3)(b); IT Rules 2021 r.3(1)(d)', referenceNo: 'DM/2026/88', targetRef: 'public problem title P5', receivedAt: '2026-12-01T05:00:00Z', dueAt: '2026-12-02T17:00:00Z' };
+    expect((await call(dm, 'POST', '/api/v1/compliance/orders?nodeId=D144', order)).json().error.code).toBe('NP-POL-0001');
+    const o = await call(dpo, 'POST', '/api/v1/compliance/orders?nodeId=D144', order);
+    expect(o.statusCode, o.body).toBe(201);
+    expect((await call(dpo, 'GET', '/api/v1/compliance/orders?nodeId=D144&status=RECEIVED')).json().orders[0]).toMatchObject({ id: o.json().id, referenceNo: 'DM/2026/88' });
+    expect((await call(dpo, 'POST', `/api/v1/compliance/orders/${o.json().id}/outcome?nodeId=D144`, { status: 'COMPLIED', actionNote: 'Title hidden from public listing.' })).statusCode).toBe(200);
+    expect((await call(dpo, 'POST', `/api/v1/compliance/orders/${o.json().id}/outcome?nodeId=D144`, { status: 'REJECTED', actionNote: 'again' })).json().error.code).toBe('NP-CONSENT-0009');
+    const rep = (await app.inject({ method: 'GET', url: '/api/v1/public/compliance-report?month=2026-12' })).json();
+    expect(rep.rows).toEqual([{ kind: 'TAKEDOWN', status: 'COMPLIED', count: 1, decidedOnTime: 1 }]);
+    expect(JSON.stringify(rep)).not.toContain('DM/2026/88');
+    await rl.query(`DELETE FROM iam.rate_limits`);
     await rl.end();
   });
 

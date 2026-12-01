@@ -270,6 +270,15 @@ const RAW: unknown[] = [
           DISTRICT_MAGISTRATE: ['view'],
           AUTHORITY_CEO: ['view']
         }
+      },
+      {
+        // F33: which role (or post) each escalation level reaches in an area,
+        // from the state's rules. Set by the district; seniors see their queue.
+        code: 'case.escalation_ladder',
+        name: { en: 'Escalation ladder', hi: 'वृद्धि सीढ़ी' },
+        actions: ['view', 'create'],
+        auditedActions: ['create'],
+        defaultGrants: { ...ALL_STAFF_VIEW, DISTRICT_MAGISTRATE: ['view', 'create'], STATE_LEADERSHIP: ['view', 'create'] }
       }
     ]
   },
@@ -343,6 +352,120 @@ const RAW: unknown[] = [
           DATA_PROTECTION_OFFICER: ['view'],
           PLATFORM_OPERATOR: ['view']
         }
+      }
+    ]
+  },
+  {
+    id: 'media',
+    version: '0.1.0',
+    name: { en: 'Evidence and media', hi: 'साक्ष्य और मीडिया' },
+    realm: 'GOVERNMENT',
+    requires: ['platform', 'intake'],
+    features: [
+      {
+        // Citizen uploads are public routes (like filing); staff see a
+        // complaint's files through intake.grievances view, and attach
+        // closure proof through intake.grievances update.
+        code: 'media.evidence',
+        name: { en: 'Photos and documents', hi: 'फ़ोटो और दस्तावेज़' },
+        actions: ['view'],
+        defaultGrants: ALL_STAFF_VIEW
+      }
+    ]
+  },
+  {
+    id: 'notify',
+    version: '0.1.0',
+    name: { en: 'Notifications', hi: 'सूचनाएँ' },
+    realm: 'GOVERNMENT',
+    requires: ['platform', 'intake'],
+    features: [
+      {
+        // Delivery log and failures, for the operator console. Message
+        // content to citizens is template-only (no free text).
+        code: 'notify.deliveries',
+        name: { en: 'Message deliveries', hi: 'संदेश वितरण' },
+        actions: ['view'],
+        defaultGrants: { PLATFORM_OPERATOR: ['view'], REALM_GOVERNOR: ['view'], OBSERVER: ['view'], DATA_PROTECTION_OFFICER: ['view'], DISTRICT_MAGISTRATE: ['view'] }
+      }
+    ]
+  },
+  {
+    id: 'consent',
+    version: '0.1.0',
+    name: { en: 'Consent and data rights', hi: 'सहमति और डेटा अधिकार' },
+    realm: 'GOVERNANCE',
+    // Statutory (DPDP Act, 2023): no setting can switch a citizen's rights off.
+    invariant: true,
+    // Invariant modules may depend only on invariant ones; it reads citizen data through its own grants.
+    requires: ['platform'],
+    features: [
+      {
+        code: 'consent.notices',
+        name: { en: 'Privacy notices', hi: 'गोपनीयता सूचनाएँ' },
+        actions: ['view', 'create'],
+        invariant: true,
+        auditedActions: ['create'],
+        defaultGrants: { DATA_PROTECTION_OFFICER: ['view', 'create'], REALM_GOVERNOR: ['view'], OBSERVER: ['view'] }
+      },
+      {
+        code: 'consent.requests',
+        name: { en: 'Data rights requests', hi: 'डेटा अधिकार अनुरोध' },
+        actions: ['view', 'update'],
+        invariant: true,
+        auditedActions: ['view', 'update'],
+        defaultGrants: { DATA_PROTECTION_OFFICER: ['view', 'update'], OBSERVER: ['view'] }
+      },
+      {
+        // F18: complaints about the platform itself; never routed to an office.
+        code: 'consent.platform_complaints',
+        name: { en: 'Complaints about the platform', hi: 'प्लेटफ़ॉर्म के बारे में शिकायतें' },
+        actions: ['view', 'update'],
+        invariant: true,
+        auditedActions: ['update'],
+        defaultGrants: { DATA_PROTECTION_OFFICER: ['view', 'update'], PLATFORM_OPERATOR: ['view', 'update'], OBSERVER: ['view'] }
+      },
+      {
+        // F116: the intermediary grievance / compliance desk: legal orders with citation and deadline.
+        code: 'consent.compliance',
+        name: { en: 'Legal orders and compliance', hi: 'कानूनी आदेश और अनुपालन' },
+        actions: ['view', 'update'],
+        invariant: true,
+        auditedActions: ['view', 'update'],
+        defaultGrants: { DATA_PROTECTION_OFFICER: ['view', 'update'], PLATFORM_OPERATOR: ['view'], OBSERVER: ['view'] }
+      }
+    ]
+  },
+  {
+    id: 'appeal',
+    version: '0.1.0',
+    name: { en: 'Statutory appeals', hi: 'वैधानिक अपील' },
+    realm: 'GOVERNMENT',
+    requires: ['platform', 'registry', 'intake'],
+    features: [
+      {
+        // Deciding appeals: the appellate officer queue and orders. Orders
+        // are append-only; amounts are entered exactly as ordered.
+        code: 'appeal.appeals',
+        name: { en: 'Appeals and orders', hi: 'अपील और आदेश' },
+        actions: ['view', 'update'],
+        auditedActions: ['update'],
+        defaultGrants: {
+          ...ALL_STAFF_VIEW,
+          OFFICE_HEAD: ['view', 'update'],
+          DEPARTMENT_HEAD: ['view', 'update'],
+          DISTRICT_MAGISTRATE: ['view', 'update'],
+          AUTHORITY_CEO: ['view', 'update']
+        }
+      },
+      {
+        // Appeal windows and deadlines per notified service, from the state's
+        // service guarantee Act and its rules. Never computed by the platform.
+        code: 'appeal.rules',
+        name: { en: 'Appeal rules', hi: 'अपील नियम' },
+        actions: ['view', 'create'],
+        auditedActions: ['create'],
+        defaultGrants: { ...ALL_STAFF_VIEW, DISTRICT_MAGISTRATE: ['view', 'create'], DEPARTMENT_HEAD: ['view', 'create'] }
       }
     ]
   }

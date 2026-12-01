@@ -12,8 +12,9 @@
  *   np_intake     → np_intake_rw       (API grievance intake module)
  *   np_case       → np_case_rw         (API case engine module + worker escalation/closure sweep)
  *   np_accountability → np_accountability_rw  (API accountability module + worker rollup/alert/push jobs)
+ *   np_media, np_notify, np_consent, np_appeal → np_<module>_rw  (Phase 5 modules)
  *
- * Passwords come from NP_DB_PASSWORD_PLATFORM / _IAM / _AUDIT / _RELAY / _REGISTRY / _CITIZEN / _ORG / _INTAKE / _CASE / _ACCOUNTABILITY.
+ * Passwords come from NP_DB_PASSWORD_PLATFORM / _IAM / _AUDIT / _RELAY / _REGISTRY / _CITIZEN / _ORG / _INTAKE / _CASE / _ACCOUNTABILITY / _MEDIA / _NOTIFY / _CONSENT / _APPEAL.
  * Run with MIGRATION_DATABASE_URL (schema owner) after migrations.
  */
 import pg from 'pg';
@@ -28,7 +29,11 @@ const ROLES = [
   { login: 'np_org', group: 'np_org_rw', env: 'NP_DB_PASSWORD_ORG' },
   { login: 'np_intake', group: 'np_intake_rw', env: 'NP_DB_PASSWORD_INTAKE' },
   { login: 'np_case', group: 'np_case_rw', env: 'NP_DB_PASSWORD_CASE' },
-  { login: 'np_accountability', group: 'np_accountability_rw', env: 'NP_DB_PASSWORD_ACCOUNTABILITY' }
+  { login: 'np_accountability', group: 'np_accountability_rw', env: 'NP_DB_PASSWORD_ACCOUNTABILITY' },
+  { login: 'np_media', group: 'np_media_rw', env: 'NP_DB_PASSWORD_MEDIA' },
+  { login: 'np_notify', group: 'np_notify_rw', env: 'NP_DB_PASSWORD_NOTIFY' },
+  { login: 'np_consent', group: 'np_consent_rw', env: 'NP_DB_PASSWORD_CONSENT' },
+  { login: 'np_appeal', group: 'np_appeal_rw', env: 'NP_DB_PASSWORD_APPEAL' }
 ] as const;
 
 async function main(): Promise<void> {

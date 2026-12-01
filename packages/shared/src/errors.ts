@@ -77,6 +77,7 @@ export const ERRORS = {
 
   // ---- Rate limiting (RATE) -----------------------------------------------
   'NP-RATE-0001': { http: 429, level: 'warn', en: 'Too many attempts. Please wait and try again.', hi: 'बहुत अधिक प्रयास। कृपया प्रतीक्षा करें।' },
+  'NP-RATE-0002': { http: 429, level: 'info', en: 'You have reached today\'s limit for this. You can do it again tomorrow.', hi: 'आप आज की सीमा तक पहुँच गए हैं। कल फिर से कर सकते हैं।' },
 
   // ---- Policy / Lego controls (POL) ---------------------------------------
   'NP-POL-0001': { http: 403, level: 'warn', en: 'You do not have permission for this action here.', hi: 'आपको यहाँ इस कार्य की अनुमति नहीं है।' },
@@ -138,12 +139,22 @@ export const ERRORS = {
   'NP-INTAKE-0009': { http: 400, level: 'info', en: 'The Idempotency-Key header must be 16 to 128 letters, digits, dashes or underscores.', hi: 'Idempotency-Key हेडर में 16 से 128 अक्षर, अंक, डैश या अंडरस्कोर होने चाहिए।' },
   'NP-INTAKE-0010': { http: 400, level: 'info', en: 'That service is not offered in the chosen area.', hi: 'चुने गए क्षेत्र में यह सेवा उपलब्ध नहीं है।' },
 
+  'NP-INTAKE-0011': { http: 409, level: 'info', en: 'You are already a reporter on this complaint.', hi: 'आप इस शिकायत में पहले से शामिल हैं।' },
+  'NP-INTAKE-0012': { http: 409, level: 'info', en: 'This complaint is closed or merged and cannot be joined. File a new one if the problem is back.', hi: 'यह शिकायत बंद या विलय हो चुकी है, इसमें शामिल नहीं हो सकते। समस्या फिर हो तो नई शिकायत दर्ज करें।' },
+  'NP-INTAKE-0013': { http: 409, level: 'info', en: 'Attach a closure proof (photo, order or certificate) taken at the site before marking this resolved.', hi: 'हल चिह्नित करने से पहले स्थल पर लिया गया समापन प्रमाण (फ़ोटो, आदेश या प्रमाण पत्र) जोड़ें।' },
+  'NP-INTAKE-0014': { http: 409, level: 'info', en: 'The deadline cannot be paused or resumed in the complaint\'s current state.', hi: 'शिकायत की वर्तमान स्थिति में समय-सीमा रोकी या फिर से शुरू नहीं की जा सकती।' },
+  'NP-INTAKE-0015': { http: 403, level: 'info', en: 'The citizen has withdrawn consent to be contacted by offices.', hi: 'नागरिक ने कार्यालयों द्वारा संपर्क की सहमति वापस ले ली है।' },
+  'NP-INTAKE-0016': { http: 400, level: 'info', en: 'That locality is not in the chosen area.', hi: 'यह मोहल्ला/कॉलोनी चुने गए क्षेत्र में नहीं है।' },
+  'NP-INTAKE-0017': { http: 400, level: 'info', en: 'The security check did not complete. Please submit again.', hi: 'सुरक्षा जाँच पूरी नहीं हुई। कृपया फिर से जमा करें।' },
+
   // ---- Case engine (CASE) ----------------------------------------------------
   'NP-CASE-0001': { http: 404, level: 'info', en: 'Case not found.', hi: 'मामला नहीं मिला।' },
   'NP-CASE-0002': { http: 400, level: 'info', en: 'That person cannot be assigned: no such active staff account.', hi: 'उस व्यक्ति को सौंपा नहीं जा सकता: ऐसा कोई सक्रिय कर्मचारी खाता नहीं है।' },
   'NP-CASE-0003': { http: 409, level: 'info', en: 'This grievance is not awaiting closure confirmation.', hi: 'यह शिकायत समापन पुष्टि की प्रतीक्षा में नहीं है।' },
   'NP-CASE-0004': { http: 403, level: 'info', en: 'Only the citizen who filed this grievance may confirm or dispute its closure.', hi: 'इस शिकायत को दर्ज करने वाला नागरिक ही इसके समापन की पुष्टि या विवाद कर सकता है।' },
   'NP-CASE-0005': { http: 410, level: 'info', en: 'The window to confirm or dispute this closure has already passed.', hi: 'इस समापन की पुष्टि या विवाद करने की समय-सीमा समाप्त हो चुकी है।' },
+  'NP-CASE-0006': { http: 409, level: 'info', en: 'These complaints cannot be merged: one is already merged, closed, or they are the same complaint.', hi: 'इन शिकायतों का विलय नहीं हो सकता: एक पहले से विलय या बंद है, या दोनों एक ही हैं।' },
+  'NP-CASE-0007': { http: 400, level: 'info', en: 'Only complaints from the same area can be merged.', hi: 'केवल एक ही क्षेत्र की शिकायतों का विलय हो सकता है।' },
 
   // ---- Official accountability & leadership reporting (ACC) -----------------
   'NP-ACC-0001': { http: 404, level: 'info', en: 'Notice not found.', hi: 'नोटिस नहीं मिला।' },
@@ -173,6 +184,45 @@ export const ERRORS = {
   'NP-WORK-0001': { http: 500, level: 'error', en: 'Background job failed.', hi: 'पृष्ठभूमि कार्य विफल रहा।' },
   'NP-WORK-0002': { http: 500, level: 'error', en: 'Audit relay failed.', hi: 'ऑडिट रिले विफल रहा।' },
   'NP-WORK-0003': { http: 500, level: 'error', en: 'Audit checkpoint signing failed.', hi: 'ऑडिट चेकपॉइंट हस्ताक्षर विफल रहा।' },
+
+  // ---- Media / evidence (MEDIA) --------------------------------------------
+  'NP-MEDIA-0001': { http: 404, level: 'info', en: 'File not found.', hi: 'फ़ाइल नहीं मिली।' },
+  'NP-MEDIA-0002': { http: 400, level: 'info', en: 'This file type is not allowed. Use a photo (JPEG, PNG), a PDF, an MP4 video or an M4A/Opus audio clip.', hi: 'यह फ़ाइल प्रकार स्वीकार्य नहीं है। फ़ोटो (JPEG, PNG), PDF, MP4 वीडियो या M4A/Opus ऑडियो का उपयोग करें।' },
+  'NP-MEDIA-0003': { http: 413, level: 'info', en: 'The file is too large.', hi: 'फ़ाइल बहुत बड़ी है।' },
+  'NP-MEDIA-0004': { http: 422, level: 'warn', en: 'The file content does not match its type.', hi: 'फ़ाइल की सामग्री उसके प्रकार से मेल नहीं खाती।' },
+  'NP-MEDIA-0005': { http: 422, level: 'warn', en: 'This file failed the safety check and was not accepted.', hi: 'यह फ़ाइल सुरक्षा जाँच में विफल रही और स्वीकार नहीं की गई।' },
+  'NP-MEDIA-0006': { http: 403, level: 'info', en: 'This link has expired. Open the file again from the complaint.', hi: 'यह लिंक समाप्त हो गया है। शिकायत से फ़ाइल दोबारा खोलें।' },
+  'NP-MEDIA-0007': { http: 409, level: 'info', en: 'This file is not in a state that allows that action.', hi: 'इस फ़ाइल की वर्तमान स्थिति में यह कार्य संभव नहीं है।' },
+  'NP-MEDIA-0008': { http: 403, level: 'info', en: 'You cannot attach files to this complaint.', hi: 'आप इस शिकायत में फ़ाइल नहीं जोड़ सकते।' },
+  'NP-MEDIA-0009': { http: 400, level: 'info', en: 'Without your name you can attach photos only (JPEG or PNG), so that no hidden details identify you.', hi: 'बिना नाम के आप केवल फ़ोटो (JPEG या PNG) जोड़ सकते हैं, ताकि कोई छिपी जानकारी आपकी पहचान न बताए।' },
+  'NP-MEDIA-0010': { http: 503, level: 'error', en: 'Files cannot be checked right now. Please try again shortly.', hi: 'अभी फ़ाइलों की जाँच नहीं हो पा रही है। कृपया थोड़ी देर बाद प्रयास करें।' },
+  'NP-MEDIA-0011': { http: 409, level: 'info', en: 'This complaint already has the maximum number of files.', hi: 'इस शिकायत में पहले से अधिकतम फ़ाइलें हैं।' },
+
+  // ---- Notifications (NOTIFY) ---------------------------------------------
+  'NP-NOTIFY-0001': { http: 400, level: 'info', en: 'Those notification settings are not valid.', hi: 'ये सूचना सेटिंग मान्य नहीं हैं।' },
+  'NP-NOTIFY-0002': { http: 500, level: 'warn', en: 'No message template exists for this event; it was not sent.', hi: 'इस घटना के लिए संदेश टेम्पलेट नहीं है; संदेश नहीं भेजा गया।' },
+
+  // ---- Consent and data rights (CONSENT) ----------------------------------
+  'NP-CONSENT-0001': { http: 404, level: 'info', en: 'No privacy notice is published yet.', hi: 'अभी कोई गोपनीयता सूचना प्रकाशित नहीं है।' },
+  'NP-CONSENT-0002': { http: 400, level: 'info', en: 'Unknown consent purpose.', hi: 'अज्ञात सहमति उद्देश्य।' },
+  'NP-CONSENT-0003': { http: 404, level: 'info', en: 'Request not found.', hi: 'अनुरोध नहीं मिला।' },
+  'NP-CONSENT-0004': { http: 409, level: 'info', en: 'This request has already been decided.', hi: 'इस अनुरोध पर पहले ही निर्णय हो चुका है।' },
+  'NP-CONSENT-0005': { http: 409, level: 'info', en: 'You already have an open request of this kind.', hi: 'इस प्रकार का आपका एक अनुरोध पहले से खुला है।' },
+  'NP-CONSENT-0007': { http: 404, level: 'info', en: 'Complaint about the platform not found.', hi: 'प्लेटफ़ॉर्म संबंधी शिकायत नहीं मिली।' },
+  'NP-CONSENT-0008': { http: 404, level: 'info', en: 'Legal order not found.', hi: 'कानूनी आदेश नहीं मिला।' },
+  'NP-CONSENT-0009': { http: 409, level: 'info', en: 'This legal order already has a recorded outcome.', hi: 'इस कानूनी आदेश का परिणाम पहले ही दर्ज है।' },
+  'NP-CONSENT-0006': { http: 400, level: 'info', en: 'That notice version is not the current one. Reload the page and read the latest notice.', hi: 'यह सूचना संस्करण वर्तमान नहीं है। पृष्ठ दोबारा खोलें और नवीनतम सूचना पढ़ें।' },
+
+  // ---- Statutory appeals (APPEAL) -----------------------------------------
+  'NP-APPEAL-0001': { http: 404, level: 'info', en: 'Appeal not found.', hi: 'अपील नहीं मिली।' },
+  'NP-APPEAL-0002': { http: 400, level: 'info', en: 'Only complaints about a notified service can be appealed under the service guarantee Act.', hi: 'सेवा गारंटी अधिनियम के तहत केवल अधिसूचित सेवा से जुड़ी शिकायत पर अपील हो सकती है।' },
+  'NP-APPEAL-0003': { http: 400, level: 'info', en: 'An appeal can be filed only after the legal time limit has passed or the application was rejected, and within the appeal window.', hi: 'अपील केवल कानूनी समय-सीमा बीतने या आवेदन अस्वीकार होने के बाद, और अपील अवधि के भीतर ही की जा सकती है।' },
+  'NP-APPEAL-0004': { http: 409, level: 'info', en: 'An appeal at this level already exists for this complaint.', hi: 'इस शिकायत पर इस स्तर की अपील पहले से है।' },
+  'NP-APPEAL-0005': { http: 403, level: 'info', en: 'Only the person who filed the complaint can appeal it.', hi: 'केवल शिकायतकर्ता ही अपील कर सकता है।' },
+  'NP-APPEAL-0006': { http: 409, level: 'warn', en: 'The appellate post is vacant; the appeal has been sent to the district for assignment.', hi: 'अपीलीय पद रिक्त है; अपील नियुक्ति के लिए ज़िले को भेजी गई है।' },
+  'NP-APPEAL-0007': { http: 409, level: 'info', en: 'An order has already been recorded for this appeal. Orders cannot be changed.', hi: 'इस अपील पर आदेश पहले ही दर्ज हो चुका है। आदेश बदले नहीं जा सकते।' },
+  'NP-APPEAL-0008': { http: 400, level: 'info', en: 'A second appeal needs a decided or overdue first appeal.', hi: 'दूसरी अपील के लिए पहली अपील का निर्णय या उसकी समय-सीमा बीतना आवश्यक है।' },
+  'NP-APPEAL-0009': { http: 400, level: 'info', en: 'No appeal rules are loaded for this service. The district must load them before appeals can be filed.', hi: 'इस सेवा के लिए अपील नियम लोड नहीं हैं। अपील से पहले ज़िले को नियम लोड करने होंगे।' },
 
   // ---- Client-side (CLIENT) — reported by the web app ---------------------
   'NP-CLIENT-0001': { http: 0, level: 'warn', en: 'The server could not be reached. Check your connection.', hi: 'सर्वर से संपर्क नहीं हो सका। कनेक्शन जाँचें।' },

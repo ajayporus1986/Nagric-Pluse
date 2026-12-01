@@ -3,6 +3,7 @@
  *   (no session) → password → CHANGE_PASSWORD → MFA_ENROLL → MFA_VERIFY → READY
  * The server decides the next step; this component only renders it.
  */
+import { startAuthentication } from '@simplewebauthn/browser';
 import { useState, type FormEvent } from 'react';
 import { api, post, setCsrf } from '../api';
 import { ErrorBox, Field, useAction } from '../components';
@@ -136,6 +137,14 @@ export function MfaVerifyForm({ onNext, onSignOut }: { onNext: (n: NextStep) => 
     setCsrf(r.csrfToken);
     onNext(r.next);
   });
+  // F73: a registered passkey can replace the authenticator code.
+  const passkey = useAction(async () => {
+    const opts = await post<Parameters<typeof startAuthentication>[0]['optionsJSON']>('/api/v1/auth/passkeys/auth/options', {}, locale);
+    const response = await startAuthentication({ optionsJSON: opts });
+    const r = await post<{ csrfToken: string; next: NextStep }>('/api/v1/auth/passkeys/auth/verify', { response }, locale);
+    setCsrf(r.csrfToken);
+    onNext(r.next);
+  });
   return (
     <form onSubmit={(e) => void action.run(e)} className="card narrow">
       <h1>{t('mfaVerifyTitle')}</h1>
@@ -143,9 +152,12 @@ export function MfaVerifyForm({ onNext, onSignOut }: { onNext: (n: NextStep) => 
       <Field label={t('code')}>
         <input name="code" inputMode="numeric" autoComplete="one-time-code" pattern="\d{6}" maxLength={6} required autoFocus value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))} />
       </Field>
-      <ErrorBox error={action.error} />
+      <ErrorBox error={action.error ?? passkey.error} />
       <button type="submit" disabled={action.busy}>
         {t('verify')}
+      </button>
+      <button type="button" className="secondary" disabled={passkey.busy} onClick={() => void passkey.run()}>
+        {locale === 'hi' ? 'पासकी से सत्यापित करें' : 'Use a passkey instead'}
       </button>
       <button type="button" className="link" onClick={() => void api('POST', '/api/v1/auth/logout', {}).catch(() => undefined).finally(onSignOut)}>
         {t('signOut')}

@@ -36,6 +36,10 @@ const schema = z
     DATABASE_URL_INTAKE: z.string().url().optional(),
     DATABASE_URL_CASE: z.string().url().optional(),
     DATABASE_URL_ACCOUNTABILITY: z.string().url().optional(),
+    DATABASE_URL_MEDIA: z.string().url().optional(),
+    DATABASE_URL_NOTIFY: z.string().url().optional(),
+    DATABASE_URL_CONSENT: z.string().url().optional(),
+    DATABASE_URL_APPEAL: z.string().url().optional(),
     DB_POOL_MAX: z.coerce.number().int().min(1).max(200).default(20),
     DB_STATEMENT_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).default(10_000),
 
@@ -76,6 +80,22 @@ const schema = z
     SMS_WEBHOOK_URL: z.string().url().optional(),
     SMS_WEBHOOK_SECRET: z.string().min(16).optional(),
 
+    // Media (evidence upload, F07). Files are stored encrypted under MEDIA_DIR on
+    // the pod's own disk. MEDIA_SCANNER=clamd (ClamAV daemon) is required in
+    // production; "none" skips virus scanning and is for development only.
+    MEDIA_DIR: z.string().min(1).default('./var/media'),
+    MEDIA_SCANNER: z.enum(['none', 'clamd']).default('none'),
+    CLAMD_HOST: z.string().default('127.0.0.1'),
+    CLAMD_PORT: z.coerce.number().int().min(1).max(65535).default(3310),
+    MEDIA_MAX_IMAGE_MB: z.coerce.number().int().min(1).max(50).default(10),
+    MEDIA_MAX_DOCUMENT_MB: z.coerce.number().int().min(1).max(50).default(10),
+    MEDIA_MAX_VIDEO_MB: z.coerce.number().int().min(1).max(200).default(50),
+    MEDIA_MAX_AUDIO_MB: z.coerce.number().int().min(1).max(50).default(10),
+    MEDIA_MAX_PER_GRIEVANCE: z.coerce.number().int().min(1).max(50).default(10),
+    // Data-rights requests (F12): days the DPO has to decide; shown to the citizen as the due date.
+    DSR_DUE_DAYS: z.coerce.number().int().min(1).max(90).default(30),
+    MEDIA_LINK_TTL_SECONDS: z.coerce.number().int().min(30).max(3600).default(300),
+
     // Case engine: SLA-breach escalation sweep and the citizen closure-
     // confirmation window (how long a citizen has to confirm or dispute a
     // RESOLVED grievance before it auto-closes).
@@ -106,10 +126,11 @@ const schema = z
       // A derived lookup key would change on every field-key rotation, orphaning every citizen's lookup hash.
       if (!c.CITIZEN_LOOKUP_KEY) ctx.addIssue({ code: 'custom', path: ['CITIZEN_LOOKUP_KEY'], message: 'required in production (32 bytes, base64)' });
       // The console OTP sender only logs the code: never acceptable once real citizens use it.
+      if (c.MEDIA_SCANNER !== 'clamd') ctx.addIssue({ code: 'custom', path: ['MEDIA_SCANNER'], message: 'clamd is required in production: files must be virus-scanned' });
       if (c.SMS_PROVIDER === 'console') ctx.addIssue({ code: 'custom', path: ['SMS_PROVIDER'], message: 'console stub cannot be used in production; set webhook' });
     } else if (
       !c.DATABASE_URL &&
-      !(c.DATABASE_URL_PLATFORM && c.DATABASE_URL_IAM && c.DATABASE_URL_AUDIT && c.DATABASE_URL_REGISTRY && c.DATABASE_URL_CITIZEN && c.DATABASE_URL_ORG && c.DATABASE_URL_INTAKE && c.DATABASE_URL_CASE && c.DATABASE_URL_ACCOUNTABILITY)
+      !(c.DATABASE_URL_PLATFORM && c.DATABASE_URL_IAM && c.DATABASE_URL_AUDIT && c.DATABASE_URL_REGISTRY && c.DATABASE_URL_CITIZEN && c.DATABASE_URL_ORG && c.DATABASE_URL_INTAKE && c.DATABASE_URL_CASE && c.DATABASE_URL_ACCOUNTABILITY && c.DATABASE_URL_MEDIA && c.DATABASE_URL_NOTIFY && c.DATABASE_URL_CONSENT && c.DATABASE_URL_APPEAL)
     ) {
       ctx.addIssue({ code: 'custom', path: ['DATABASE_URL'], message: 'set DATABASE_URL or all per-module URLs' });
     }
@@ -126,7 +147,7 @@ const schema = z
 /** Validated configuration object. */
 export type Config = z.output<typeof schema> & {
   /** Resolved connection string per module (falls back to DATABASE_URL in dev/test). */
-  db: { platform: string; iam: string; audit: string; registry: string; citizen: string; org: string; intake: string; case: string; accountability: string };
+  db: { platform: string; iam: string; audit: string; registry: string; citizen: string; org: string; intake: string; case: string; accountability: string; media: string; notify: string; consent: string; appeal: string };
 };
 
 /**
@@ -153,7 +174,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       org: c.DATABASE_URL_ORG ?? fallback,
       intake: c.DATABASE_URL_INTAKE ?? fallback,
       case: c.DATABASE_URL_CASE ?? fallback,
-      accountability: c.DATABASE_URL_ACCOUNTABILITY ?? fallback
+      accountability: c.DATABASE_URL_ACCOUNTABILITY ?? fallback,
+      media: c.DATABASE_URL_MEDIA ?? fallback,
+      notify: c.DATABASE_URL_NOTIFY ?? fallback,
+      consent: c.DATABASE_URL_CONSENT ?? fallback,
+      appeal: c.DATABASE_URL_APPEAL ?? fallback
     }
   };
 }
@@ -177,7 +202,7 @@ export function describeConfig(c: Config): Record<string, unknown> {
     trustProxy: c.TRUST_PROXY,
     db: {
       platform: host(c.db.platform), iam: host(c.db.iam), audit: host(c.db.audit), registry: host(c.db.registry),
-      citizen: host(c.db.citizen), org: host(c.db.org), intake: host(c.db.intake), case: host(c.db.case), accountability: host(c.db.accountability)
+      citizen: host(c.db.citizen), org: host(c.db.org), intake: host(c.db.intake), case: host(c.db.case), accountability: host(c.db.accountability), media: host(c.db.media), notify: host(c.db.notify), consent: host(c.db.consent), appeal: host(c.db.appeal)
     },
     smsProvider: c.SMS_PROVIDER,
     sharedDbUrl: !c.DATABASE_URL_PLATFORM,
