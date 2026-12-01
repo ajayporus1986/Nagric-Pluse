@@ -13,6 +13,7 @@
  * This file holds the pure-ish logic (payload schemas, validation, impact
  * preview, apply); HTTP handling lives in routes.ts.
  */
+import { AI_FEATURE_CODES } from '../ai/features.js';
 import { z } from 'zod';
 import type pg from 'pg';
 import { buildSnapshot, featureAvailability, grantedActions, type SnapshotRows } from '@np/policy';
@@ -60,6 +61,18 @@ export const PAYLOADS = {
   CHARTER_PUBLISH: z.object({ textEn: z.string().trim().min(100).max(30000), textHi: z.string().trim().min(100).max(30000) }).strict(),
   // F97: a volume limit or proof-of-work difficulty, as policy data. National node only.
   VOLUME_LIMIT_SET: z.object({ code: z.string().regex(/^[A-Z][A-Z_]{2,40}$/), value: z.number().int().min(0).max(1000) }).strict(),
+  // AI gateway: register or change a model endpoint. National node only. Keys are never in the payload:
+  // keyEnv names the server environment variable (AI_KEY_*) that holds the key.
+  AI_PROVIDER_SET: z.object({
+    code: z.string().regex(/^[a-z][a-z0-9_]{1,40}$/), name: z.string().trim().min(2).max(200), modelClass: z.enum(['LLM', 'SLM', 'ASR']),
+    protocol: z.enum(['OPENAI_COMPATIBLE', 'LOCAL_RULES']), endpoint: z.string().url().max(500).regex(/^https?:\/\//).nullable(),
+    model: z.string().trim().min(1).max(200), hostedInIndia: z.boolean(), keyEnv: z.string().regex(/^AI_KEY_[A-Z0-9_]{1,40}$/).nullable(), enabled: z.boolean()
+  }).strict(),
+  // AI gateway: which provider serves an AI feature at the node the request is raised at (and below, unless overridden). providerCode null = off.
+  AI_BINDING_SET: z.object({
+    feature: z.string().regex(/^[a-z]+\.[a-z_]+$/), providerCode: z.string().regex(/^[a-z][a-z0-9_]{1,40}$/).nullable(),
+    fallbackCode: z.string().regex(/^[a-z][a-z0-9_]{1,40}$/).nullable().optional(), maxOutputTokens: z.number().int().min(16).max(4000).optional()
+  }).strict(),
   SCOPE_NODE_ADD: z.object({
     id: z.string().regex(/^[A-Za-z0-9_]{1,64}$/), level: z.enum(['SUBDISTRICT', 'BLOCK', 'URBAN_BODY', 'AUTHORITY', 'WARD', 'VILLAGE']),
     lgdCode: z.string().regex(/^[0-9]{1,12}$/).nullable(), nameEn: z.string().trim().min(1).max(200), nameHi: z.string().trim().min(1).max(200)
@@ -284,6 +297,25 @@ export async function validateChange(db: pg.PoolClient, state: PolicyState, kind
         if (cur.rows[0].value === p.value) throw new AppError('NP-CR-0005', {});
         targetKey = `VOLUME_LIMIT_SET:${p.code}`;
       } else targetKey = 'CHARTER_PUBLISH';
+      break;
+    }
+    case 'AI_PROVIDER_SET': {
+      if (node.level !== 'NATION') throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'nodeId', message: 'raised at the national node only' }] });
+      const p = payload as z.infer<typeof PAYLOADS.AI_PROVIDER_SET>;
+      if (p.protocol !== 'LOCAL_RULES' && !p.endpoint) throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'payload.endpoint', message: 'an external model needs an endpoint' }] });
+      if (p.endpoint && p.endpoint.startsWith('http://')) throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'payload.endpoint', message: 'must use https' }] });
+      targetKey = `AI_PROVIDER_SET:${p.code}`;
+      break;
+    }
+    case 'AI_BINDING_SET': {
+      const p = payload as z.infer<typeof PAYLOADS.AI_BINDING_SET>;
+      if (!AI_FEATURE_CODES.includes(p.feature)) throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'payload.feature', message: `one of ${AI_FEATURE_CODES.join(', ')}` }] });
+      for (const code of [p.providerCode, p.fallbackCode ?? null]) {
+        if (code === null) continue;
+        const pr = await db.query('SELECT 1 FROM ai.providers WHERE code = $1 AND enabled', [code]);
+        if (!pr.rowCount) throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'payload.providerCode', message: `unknown or disabled provider ${code}` }] });
+      }
+      targetKey = `AI_BINDING_SET:${nodeId}:${p.feature}`;
       break;
     }
     case 'SCOPE_NODE_ADD': {
@@ -528,6 +560,29 @@ export async function applyChange(
     case 'VOLUME_LIMIT_SET': {
       const cp = cr.payload as unknown as { code: string; value: number };
       await c.query('UPDATE platform.volume_limits SET value = $2 WHERE code = $1', [cp.code, cp.value]);
+      return {};
+    }
+    case 'AI_PROVIDER_SET': {
+      const cp = cr.payload as unknown as z.infer<typeof PAYLOADS.AI_PROVIDER_SET>;
+      await c.query(
+        `INSERT INTO ai.providers (code, name, model_class, protocol, endpoint, model, hosted_in_india, key_env, enabled, change_request_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+         ON CONFLICT (code) DO UPDATE SET name = $2, model_class = $3, protocol = $4, endpoint = $5, model = $6, hosted_in_india = $7, key_env = $8,
+                enabled = $9, change_request_id = $10, updated_at = now()`,
+        [cp.code, cp.name, cp.modelClass, cp.protocol, cp.endpoint, cp.model, cp.hostedInIndia, cp.keyEnv, cp.enabled, cr.id]
+      );
+      return {};
+    }
+    case 'AI_BINDING_SET': {
+      const cp = cr.payload as unknown as z.infer<typeof PAYLOADS.AI_BINDING_SET>;
+      const max = cp.maxOutputTokens ?? 400;
+      await c.query(
+        `INSERT INTO ai.bindings (node_id, feature, provider_code, fallback_code, max_output_tokens, change_request_id) VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (node_id, feature) DO UPDATE SET provider_code = $3, fallback_code = $4, max_output_tokens = $5, change_request_id = $6, updated_at = now()`,
+        [n, cp.feature, cp.providerCode, cp.fallbackCode ?? null, max, cr.id]
+      );
+      await c.query('INSERT INTO ai.bindings_history (node_id, feature, provider_code, fallback_code, max_output_tokens, change_request_id) VALUES ($1,$2,$3,$4,$5,$6)',
+        [n, cp.feature, cp.providerCode, cp.fallbackCode ?? null, max, cr.id]);
       return {};
     }
     case 'SCOPE_NODE_ADD': {

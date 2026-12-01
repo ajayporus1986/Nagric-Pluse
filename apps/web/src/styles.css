@@ -161,3 +161,7 @@ dialog h2 { color: var(--accent); }
   .topbar { padding: 10px 12px; }
   dialog { width: calc(100% - 16px); }
 }
+
+/* AI assistance: answers are visibly marked as suggestions. */
+.ai-answer { margin-top: 0.75rem; padding: 0.75rem; border-left: 3px solid var(--accent, #1b4d8c); background: color-mix(in srgb, var(--accent, #1b4d8c) 6%, transparent); border-radius: 4px; }
+p.ok { color: var(--ok); }

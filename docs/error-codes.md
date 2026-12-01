@@ -279,6 +279,15 @@ Every failure carries one of these codes in the API response (`error.code`), in 
 | `NP-APPEAL-0008` | 400 | info | A second appeal needs a decided or overdue first appeal. | दूसरी अपील के लिए पहली अपील का निर्णय या उसकी समय-सीमा बीतना आवश्यक है। |
 | `NP-APPEAL-0009` | 400 | info | No appeal rules are loaded for this service. The district must load them before appeals can be filed. | इस सेवा के लिए अपील नियम लोड नहीं हैं। अपील से पहले ज़िले को नियम लोड करने होंगे। |
 
+## AI
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-AI-0001` | 409 | info | This AI feature is switched off for this area. | यह एआई सुविधा इस क्षेत्र में बंद है। |
+| `NP-AI-0002` | 502 | warn | The AI model did not answer. Please carry on without it. | एआई मॉडल ने उत्तर नहीं दिया। कृपया इसके बिना आगे बढ़ें। |
+| `NP-AI-0003` | 500 | error | The AI model is not set up correctly on the server (address not allowed or key missing). | सर्वर पर एआई मॉडल सही ढंग से सेट नहीं है (पता अनुमत नहीं या कुंजी नहीं)। |
+| `NP-AI-0004` | 400 | info | This AI feature needs different input. | इस एआई सुविधा को अलग इनपुट चाहिए। |
+
 ## Web console (client side)
 
 | Code | HTTP | Log level | English | Hindi |

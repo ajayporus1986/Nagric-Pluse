@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `db` | `postgres:16` | — |
 | `migrate` (one-shot) | `api` image, `migrate.js` then `db-roles.js` | db as schema owner |
-| `api` | `api` image, `dist/server.js` | db as `np_platform`, `np_iam`, `np_audit`, `np_registry`, `np_citizen`, `np_org`, `np_intake`, `np_case`, `np_accountability`, `np_media`, `np_notify`, `np_consent`, `np_appeal`; files in the `media-data` volume; virus scanning through `clamav` |
+| `api` | `api` image, `dist/server.js` | db as `np_platform`, `np_iam`, `np_audit`, `np_registry`, `np_citizen`, `np_org`, `np_intake`, `np_case`, `np_accountability`, `np_media`, `np_notify`, `np_consent`, `np_appeal`, `np_ai`; files in the `media-data` volume; virus scanning through `clamav` |
 | `worker` | `api` image, `dist/worker/main.js` | db as `np_relay`, `np_platform`, `np_iam`, `np_citizen`, `np_org`, `np_intake`, `np_case`, `np_accountability`, `np_notify`; needs `FIELD_ENCRYPTION_KEYS` and the SMS transport to send citizen notifications |
 | `web` | nginx serving the console, proxying `/api` | api |
 
@@ -54,6 +54,7 @@ Migrations create NOLOGIN group roles with least-privilege grants. `db-roles.js`
 | `np_notify` | `np_notify_rw` | citizen SMS (`notify.templates`, `notify.outbox`, `notify.preferences`, `notify.deliveries`): read-only into `intake.grievance_events`, a few `intake.grievances` columns, `citizen.citizens` (`id`, `mobile_number_enc`, `preferred_locale`, `status`), co-reporters, document requests and appeal decisions |
 | `np_consent` | `np_consent_rw` | consent and data rights, platform complaints, the compliance desk (`consent.*`); the only role that may erase: it updates `citizen.citizens` identity columns, revokes citizen sessions and replaces complaint text, and reads what an access export needs (the media module destroys file keys) |
 | `np_appeal` | `np_appeal_rw` | statutory appeals (`appeal.*`): orders and the penalty register are insert-only for this role, so a recorded order cannot be edited; reads services, posts and post holders to route appeals |
+| `np_ai` | `np_ai_rw` | AI gateway (`ai.*`): reads providers and bindings (changed only by quorum change requests, applied by the platform role), writes call logs that hold **no prompt or output text**; reads scrubbed complaint summaries only (`intake.grievances.summary_scrubbed`), never names, numbers or descriptions. API keys live only in `AI_KEY_*` environment variables, never in the database |
 
 No service role can UPDATE or DELETE the audit ledger; triggers refuse it even for the owner.
 

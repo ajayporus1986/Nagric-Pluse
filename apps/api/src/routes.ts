@@ -26,8 +26,12 @@ import { registerLgdRoutes } from './platform/lgd.js';
 import { registerIamPhase5Routes } from './iam/phase5.js';
 import { registerLadderRoutes } from './case/ladder.js';
 import { registerLimitRoutes } from './intake/limits.js';
+import { registerAiRoutes } from './ai/routes.js';
+import { registerOpenApi } from './http/openapi.js';
 
 export function registerRoutes(app: App, deps: AppDeps): void {
+  // First, so it sees every route registered after it.
+  registerOpenApi(app, { version: '0.6.0' });
   registerSystemRoutes(app, deps);
   registerAuthRoutes(app, deps);
   registerUserRoutes(app, deps);
@@ -51,4 +55,5 @@ export function registerRoutes(app: App, deps: AppDeps): void {
   registerIamPhase5Routes(app, deps);
   registerLadderRoutes(app, deps);
   registerLimitRoutes(app, deps);
+  registerAiRoutes(app, deps);
 }

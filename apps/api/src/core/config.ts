@@ -40,6 +40,10 @@ const schema = z
     DATABASE_URL_NOTIFY: z.string().url().optional(),
     DATABASE_URL_CONSENT: z.string().url().optional(),
     DATABASE_URL_APPEAL: z.string().url().optional(),
+    DATABASE_URL_AI: z.string().url().optional(),
+    // Hosts the AI gateway may call (comma-separated). Empty = only the built-in rules provider.
+    AI_ALLOWED_HOSTS: z.string().default(''),
+    AI_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).default(20000),
     DB_POOL_MAX: z.coerce.number().int().min(1).max(200).default(20),
     DB_STATEMENT_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).default(10_000),
 
@@ -130,7 +134,7 @@ const schema = z
       if (c.SMS_PROVIDER === 'console') ctx.addIssue({ code: 'custom', path: ['SMS_PROVIDER'], message: 'console stub cannot be used in production; set webhook' });
     } else if (
       !c.DATABASE_URL &&
-      !(c.DATABASE_URL_PLATFORM && c.DATABASE_URL_IAM && c.DATABASE_URL_AUDIT && c.DATABASE_URL_REGISTRY && c.DATABASE_URL_CITIZEN && c.DATABASE_URL_ORG && c.DATABASE_URL_INTAKE && c.DATABASE_URL_CASE && c.DATABASE_URL_ACCOUNTABILITY && c.DATABASE_URL_MEDIA && c.DATABASE_URL_NOTIFY && c.DATABASE_URL_CONSENT && c.DATABASE_URL_APPEAL)
+      !(c.DATABASE_URL_PLATFORM && c.DATABASE_URL_IAM && c.DATABASE_URL_AUDIT && c.DATABASE_URL_REGISTRY && c.DATABASE_URL_CITIZEN && c.DATABASE_URL_ORG && c.DATABASE_URL_INTAKE && c.DATABASE_URL_CASE && c.DATABASE_URL_ACCOUNTABILITY && c.DATABASE_URL_MEDIA && c.DATABASE_URL_NOTIFY && c.DATABASE_URL_CONSENT && c.DATABASE_URL_APPEAL && c.DATABASE_URL_AI)
     ) {
       ctx.addIssue({ code: 'custom', path: ['DATABASE_URL'], message: 'set DATABASE_URL or all per-module URLs' });
     }
@@ -147,7 +151,7 @@ const schema = z
 /** Validated configuration object. */
 export type Config = z.output<typeof schema> & {
   /** Resolved connection string per module (falls back to DATABASE_URL in dev/test). */
-  db: { platform: string; iam: string; audit: string; registry: string; citizen: string; org: string; intake: string; case: string; accountability: string; media: string; notify: string; consent: string; appeal: string };
+  db: { platform: string; iam: string; audit: string; registry: string; citizen: string; org: string; intake: string; case: string; accountability: string; media: string; notify: string; consent: string; appeal: string; ai: string };
 };
 
 /**
@@ -178,7 +182,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       media: c.DATABASE_URL_MEDIA ?? fallback,
       notify: c.DATABASE_URL_NOTIFY ?? fallback,
       consent: c.DATABASE_URL_CONSENT ?? fallback,
-      appeal: c.DATABASE_URL_APPEAL ?? fallback
+      appeal: c.DATABASE_URL_APPEAL ?? fallback,
+      ai: c.DATABASE_URL_AI ?? fallback
     }
   };
 }
@@ -202,7 +207,7 @@ export function describeConfig(c: Config): Record<string, unknown> {
     trustProxy: c.TRUST_PROXY,
     db: {
       platform: host(c.db.platform), iam: host(c.db.iam), audit: host(c.db.audit), registry: host(c.db.registry),
-      citizen: host(c.db.citizen), org: host(c.db.org), intake: host(c.db.intake), case: host(c.db.case), accountability: host(c.db.accountability), media: host(c.db.media), notify: host(c.db.notify), consent: host(c.db.consent), appeal: host(c.db.appeal)
+      citizen: host(c.db.citizen), org: host(c.db.org), intake: host(c.db.intake), case: host(c.db.case), accountability: host(c.db.accountability), media: host(c.db.media), notify: host(c.db.notify), consent: host(c.db.consent), appeal: host(c.db.appeal), ai: host(c.db.ai)
     },
     smsProvider: c.SMS_PROVIDER,
     sharedDbUrl: !c.DATABASE_URL_PLATFORM,

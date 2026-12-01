@@ -468,6 +468,37 @@ const RAW: unknown[] = [
         defaultGrants: { ...ALL_STAFF_VIEW, DISTRICT_MAGISTRATE: ['view', 'create'], DEPARTMENT_HEAD: ['view', 'create'] }
       }
     ]
+  },
+  {
+    // AI gateway: a language model (LLM) or small model (SLM) chosen per AI
+    // feature and per area by quorum change requests. Not invariant: it can be
+    // switched off per area, or stopped everywhere with a kill switch.
+    id: 'ai',
+    version: '0.1.0',
+    name: { en: 'AI assistance', hi: 'एआई सहायता' },
+    realm: 'GOVERNANCE',
+    requires: ['platform'],
+    features: [
+      {
+        // Calling an AI feature (summaries, translation, category hints, dashboard narration, voice transcription).
+        code: 'ai.use',
+        name: { en: 'Use AI assistance', hi: 'एआई सहायता का उपयोग' },
+        actions: ['view', 'create'],
+        auditedActions: ['create'],
+        defaultGrants: {
+          ...ALL_STAFF_VIEW,
+          ASSISTED_AGENT: ['view', 'create'], OFFICER: ['view', 'create'], OFFICE_HEAD: ['view', 'create'], DEPARTMENT_HEAD: ['view', 'create'],
+          DISTRICT_MAGISTRATE: ['view', 'create'], AUTHORITY_CEO: ['view', 'create'], STATE_LEADERSHIP: ['view', 'create'], NATIONAL_LEADERSHIP: ['view', 'create']
+        }
+      },
+      {
+        // Seeing which model serves which feature where, and usage counts (no content is ever logged).
+        code: 'ai.admin',
+        name: { en: 'AI models and bindings', hi: 'एआई मॉडल और बाइंडिंग' },
+        actions: ['view'],
+        defaultGrants: { REALM_GOVERNOR: ['view'], DATA_PROTECTION_OFFICER: ['view'], PLATFORM_OPERATOR: ['view'], OBSERVER: ['view'], DISTRICT_MAGISTRATE: ['view'], STATE_LEADERSHIP: ['view'], NATIONAL_LEADERSHIP: ['view'] }
+      }
+    ]
   }
 ];
 

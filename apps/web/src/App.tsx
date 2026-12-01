@@ -20,6 +20,7 @@ import { UsersPage } from './pages/Users';
 import { KillPage } from './pages/Kill';
 import { AuditPage } from './pages/Audit';
 import { SessionsPage } from './pages/Sessions';
+import { AiPage } from './pages/AiPage';
 import { AccountExtras, AppealsPage, CoveragePage, LadderPage, NotifyPage, OfficesPage, PrivacyDeskPage } from './pages/Phase5';
 import type { Capabilities, SessionInfo, TreeNode } from './types';
 import { getRole, type Locale } from '@np/shared';
@@ -39,6 +40,7 @@ const TABS: { id: string; label: TKey; needs?: [string, string] }[] = [
   { id: 'notify', label: 'nav_notify', needs: ['notify.deliveries', 'view'] },
   { id: 'privacy', label: 'nav_privacy', needs: ['consent.platform_complaints', 'view'] },
   { id: 'coverage', label: 'nav_coverage', needs: ['platform.change_requests', 'view'] },
+  { id: 'ai', label: 'nav_ai', needs: ['ai.use', 'view'] },
   { id: 'changes', label: 'nav_changes', needs: ['platform.change_requests', 'view'] },
   { id: 'users', label: 'nav_users', needs: ['iam.users', 'view'] },
   { id: 'kill', label: 'nav_kill', needs: ['platform.kill_switch', 'view'] },
@@ -267,6 +269,7 @@ function Shell({ session }: { session: SessionInfo }) {
             {current === 'audit' && <AuditPage nodeId={nodeId} caps={c} />}
             {current === 'appeals' && <AppealsPage nodeId={nodeId} caps={c} />}
             {current === 'ladder' && <LadderPage nodeId={nodeId} caps={c} />}
+            {current === 'ai' && <AiPage nodeId={nodeId} caps={c} />}
             {current === 'offices' && <OfficesPage nodeId={nodeId} caps={c} />}
             {current === 'notify' && <NotifyPage nodeId={nodeId} />}
             {current === 'privacy' && <PrivacyDeskPage nodeId={nodeId} caps={c} />}
