@@ -8,10 +8,11 @@
  */
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import type { Locale } from '@np/shared';
-import { api, ApiError, get, post, setApiLocale, setCsrf, setSessionLostHandler } from '../api';
+import { api, ApiError, get, post, setApiLocale, setCsrf, setSessionLostHandler, solvePow, uploadMedia } from '../api';
 import { ErrorBox, useAction, useAsync } from '../components';
 import { LocaleContext } from '../i18n';
 import { CLocaleContext, useCT, type CKey } from './i18n';
+import { CharterPage, EvidenceList, FeedbackPage, MineExtras, NearbyPage, OfficeCharterPage, PrivacyPage, ServiceGuidePage } from './Pages5';
 
 // ---------------------------------------------------------------------------
 // Types and small helpers
@@ -25,6 +26,10 @@ type PublicView = {
   createdAt: string; slaDueAt: string | null; resolvedAt: string | null;
   timeline: { status: string; at: string }[];
   closure: { windowExpiresAt: string; confirmed: boolean | null; autoClosed: boolean } | null;
+  evidence?: { id: string; purpose: string; mime: string; size: number; addedAt: string; byOffice: boolean }[];
+  paused?: { documents: string; since: string } | null;
+  supports?: number; mergedInto?: string | null; hasService?: boolean;
+  appeals?: { id: string; level: number; status: string; decisionDueAt: string; postVacant: boolean; order: { decision: string; orderReference: string; orderedOn: string } | null }[];
 };
 type MineRow = { id: string; referenceCode: string; subject: string; status: string; createdAt: string; slaDueAt: string | null; area: Area; awaitingConfirmation: boolean };
 type Session = { citizen: { id: string; displayName: string | null; locale: Locale }; csrfToken: string };
@@ -148,6 +153,12 @@ function Router(props: { session: Session | null | undefined; onSignedIn: () => 
   if (hash === 'signin') return <SignInPage {...props} next="mine" />;
   if (hash === 'mine') return props.session ? <MinePage /> : <SignInPage {...props} next="mine" />;
   if (hash.startsWith('mine-')) return props.session ? <MineDetail id={hash.slice(5)} /> : <SignInPage {...props} next={hash} />;
+  if (hash === 'nearby') return <NearbyPage area={props.area} setArea={props.setArea} signedIn={Boolean(props.session)} />;
+  if (hash === 'privacy') return <PrivacyPage signedIn={Boolean(props.session)} />;
+  if (hash === 'feedback') return <FeedbackPage signedIn={Boolean(props.session)} />;
+  if (hash === 'charter') return <CharterPage />;
+  if (hash.startsWith('office-')) return <OfficeCharterPage id={hash.slice(7)} />;
+  if (hash.startsWith('guide-')) return <ServiceGuidePage id={hash.slice(6)} />;
   return <Home signedIn={Boolean(props.session)} />;
 }
 
@@ -169,7 +180,11 @@ function Home({ signedIn }: { signedIn: boolean }) {
   const tiles: { href: string; title: CKey; help: CKey; tone: string }[] = [
     { href: '#file', title: 'file', help: 'fileHelp', tone: 'c-tile-primary' },
     { href: '#track', title: 'track', help: 'trackHelp', tone: '' },
-    { href: '#mine', title: 'mine', help: 'mineHelp', tone: '' }
+    { href: '#mine', title: 'mine', help: 'mineHelp', tone: '' },
+    { href: '#nearby', title: 'nearby', help: 'nearbyHelp', tone: '' },
+    { href: '#privacy', title: 'privacy', help: 'privacyHelp', tone: '' },
+    { href: '#feedback', title: 'feedback', help: 'feedbackHelp', tone: '' },
+    { href: '#charter', title: 'charter', help: 'charterHelp', tone: '' }
   ];
   return (
     <>
@@ -312,7 +327,8 @@ function SignInPage({ onSignedIn, area, setArea, next }: { onSignedIn: () => Pro
 // ---------------------------------------------------------------------------
 // File (F01, F03)
 // ---------------------------------------------------------------------------
-type Filed = { id: string; referenceCode: string; receiptSecret?: string; personalDataFound: string[] };
+type Filed = { id: string; referenceCode: string; receiptSecret?: string; personalDataFound: string[]; shareWithheld?: boolean };
+type Locality = { id: string; kind: string; nameEn: string; nameHi: string };
 
 function FilePage({ session, area, setArea }: { session: Session | null | undefined; area: Area | null; setArea: (a: Area | null) => void }) {
   const { t, locale } = useCT();
@@ -320,26 +336,48 @@ function FilePage({ session, area, setArea }: { session: Session | null | undefi
   const [areaUnsure, setAreaUnsure] = useState(Boolean(area?.coarse));
   useEffect(() => setAreaUnsure(Boolean(area?.coarse)), [area?.id, area?.coarse]);
   const [serviceId, setServiceId] = useState('');
+  const [localityId, setLocalityId] = useState('');
   const [subject, setSubject] = useState('');
   const [description, setDescription] = useState('');
+  const [shareable, setShareable] = useState(false);
+  const [location, setLocation] = useState<{ lat: number; lng: number } | null>(null);
+  const [locMsg, setLocMsg] = useState<string | null>(null);
+  const [files, setFiles] = useState<File[]>([]);
+  const [stage, setStage] = useState<string | null>(null);
   const [key, setKey] = useState(newKey);
   const [filed, setFiled] = useState<Filed | null>(null);
   const services = useAsync(() => (area ? get<{ services: Service[] }>(`/api/v1/public/services?nodeId=${area.id}`) : Promise.resolve({ services: [] })), [area?.id]);
+  const localities = useAsync(() => (area ? get<{ localities: Locality[] }>(`/api/v1/public/localities?nodeId=${area.id}`) : Promise.resolve({ localities: [] })), [area?.id]);
   const submit = useAction(async (e: FormEvent) => {
     e.preventDefault();
-    const body = {
-      nodeId: area!.id, areaUnsure, subject, description, locale,
-      ...(serviceId ? { serviceId } : {}),
-      complainant: { type: anonymous ? 'ANONYMOUS' : 'CITIZEN' }
-    };
-    const r = await api<Filed>('POST', '/api/v1/intake/grievances', body, locale, { 'idempotency-key': key });
-    setFiled(r);
+    try {
+      const body = {
+        nodeId: area!.id, areaUnsure, subject, description, locale, shareable,
+        ...(serviceId ? { serviceId } : {}), ...(localityId ? { localityId } : {}), ...(location ? { location } : {}),
+        complainant: { type: anonymous ? 'ANONYMOUS' : 'CITIZEN' }
+      };
+      // F97: a small proof of work for anonymous filing (none for a named complaint).
+      let pow: string | null = null;
+      if (anonymous) { setStage(t('checking')); pow = await solvePow(); }
+      const r = await api<Filed>('POST', '/api/v1/intake/grievances', body, locale, { 'idempotency-key': key, ...(pow ? { 'x-pow': pow } : {}) });
+      if (files.length) {
+        setStage(t('filesUploading'));
+        for (const f of files) {
+          const m = await uploadMedia(f, { anonymous });
+          await api('POST', `/api/v1/intake/grievances/${r.id}/evidence`, { mediaId: m.id, ...(r.receiptSecret ? { receiptSecret: r.receiptSecret } : {}) }, locale, m.uploadToken ? { 'x-upload-token': m.uploadToken } : {});
+        }
+      }
+      setFiled(r);
+    } finally {
+      setStage(null);
+    }
   });
 
-  if (filed) return <FiledCard filed={filed} onAnother={() => { setFiled(null); setSubject(''); setDescription(''); setServiceId(''); setKey(newKey()); }} />;
+  if (filed) return <FiledCard filed={filed} onAnother={() => { setFiled(null); setSubject(''); setDescription(''); setServiceId(''); setFiles([]); setKey(newKey()); }} />;
   if (!area) return (<><Back /><AreaPicker onPick={setArea} /></>);
   const sel = services.data?.services.find((s) => s.id === serviceId);
   const areaCoarse = submit.error instanceof ApiError && submit.error.code === 'NP-INTAKE-0006';
+  const accept = anonymous ? 'image/jpeg,image/png' : 'image/jpeg,image/png,application/pdf,video/mp4,audio/mp4,audio/ogg';
   return (
     <>
       <Back />
@@ -354,6 +392,15 @@ function FilePage({ session, area, setArea }: { session: Session | null | undefi
             <span>{t('areaUnsure')}</span>
           </label>
         )}
+        {(localities.data?.localities.length ?? 0) > 0 && (
+          <label className="c-field">
+            <span>{t('locality')}</span>
+            <select className="c-input" name="localityId" value={localityId} onChange={(e) => setLocalityId(e.target.value)}>
+              <option value="">{t('localityNone')}</option>
+              {localities.data!.localities.map((l) => <option key={l.id} value={l.id}>{nameOf(l, locale)}</option>)}
+            </select>
+          </label>
+        )}
 
         <fieldset className="c-who">
           <label className={`c-choice ${!anonymous ? 'on' : ''}`}>
@@ -364,7 +411,7 @@ function FilePage({ session, area, setArea }: { session: Session | null | undefi
             </span>
           </label>
           <label className={`c-choice ${anonymous ? 'on' : ''}`}>
-            <input type="radio" name="who" checked={anonymous} onChange={() => setAnonymous(true)} data-testid="anonymous" />
+            <input type="radio" name="who" checked={anonymous} onChange={() => { setAnonymous(true); setFiles((fs) => fs.filter((f) => f.type === 'image/jpeg' || f.type === 'image/png')); }} data-testid="anonymous" />
             <span>
               <strong>{t('anonymous')}</strong>
               <small>{t('anonymousHelp')}</small>
@@ -382,7 +429,7 @@ function FilePage({ session, area, setArea }: { session: Session | null | undefi
               </option>
             ))}
           </select>
-          {sel && <small className="c-sla">{t('serviceSla', { n: sel.slaDays })}</small>}
+          {sel && <small className="c-sla">{t('serviceSla', { n: sel.slaDays })} · <a href={`#guide-${sel.id}`}>{t('guide')}</a></small>}
         </label>
         <label className="c-field">
           <span>{t('subject')}</span>
@@ -394,7 +441,28 @@ function FilePage({ session, area, setArea }: { session: Session | null | undefi
           <textarea className="c-input" name="description" required maxLength={5000} rows={6} value={description} onChange={(e) => setDescription(e.target.value)} />
           <small className="muted">{t('descriptionHelp')} {description.length}/5000</small>
         </label>
+        <label className="c-field">
+          <span>{t('attach')}</span>
+          <input className="c-input" type="file" name="files" multiple accept={accept} onChange={(e) => setFiles([...(e.target.files ?? [])].slice(0, 10))} />
+          <small className="muted">{anonymous ? t('attachAnonHelp') : t('attachHelp')}</small>
+          {files.length > 0 && <small>{t('attached')}: {files.map((f) => f.name).join(', ')}</small>}
+        </label>
+        <div className="c-field">
+          <button type="button" className="secondary" onClick={() => {
+            setLocMsg(null);
+            navigator.geolocation?.getCurrentPosition(
+              (p) => { setLocation({ lat: Math.round(p.coords.latitude * 1e6) / 1e6, lng: Math.round(p.coords.longitude * 1e6) / 1e6 }); setLocMsg(t('locationAdded')); },
+              () => setLocMsg(t('locationFail')), { enableHighAccuracy: true, timeout: 10_000 }
+            );
+          }}>{t('useLocation')}</button>
+          {locMsg && <small className={location ? 'ok' : 'muted'}>{locMsg}</small>}
+        </div>
+        <label className="c-check c-check-plain">
+          <input type="checkbox" name="shareable" checked={shareable} onChange={(e) => setShareable(e.target.checked)} />
+          <span>{t('shareable')}<br /><small className="muted">{t('shareableHelp')}</small></span>
+        </label>
         <ErrorBox error={submit.error} />
+        {stage && <p className="muted small" role="status">{stage}</p>}
         <button type="submit" className="c-full" disabled={submit.busy}>{submit.busy ? t('submitting') : t('submit')}</button>
       </form>
     </>
@@ -433,6 +501,7 @@ function FiledCard({ filed, onAnother }: { filed: Filed; onAnother: () => void }
           <CopyButton text={filed.receiptSecret} />
         </div>
       )}
+      {filed.shareWithheld && <p className="warn small">{t('shareWithheld')}</p>}
       {filed.personalDataFound.length > 0 && <p className="warn small">{t('pdWarning', { kinds: filed.personalDataFound.join(', ') })}</p>}
       <button type="button" className="secondary c-full" onClick={onAnother}>{t('fileAnother')}</button>
     </div>
@@ -475,7 +544,7 @@ function TrackPage() {
         <button type="submit" className="c-full" disabled={go.busy}>{t('trackGo')}</button>
       </form>
       {ref && <StatusCard v={{ ...ref, timeline: [], closure: null }} />}
-      {full && <StatusCard v={full} />}
+      {full && <StatusCard v={full}><EvidenceList items={full.evidence ?? []} receiptSecret={value.trim()} /></StatusCard>}
     </>
   );
 }
@@ -577,6 +646,7 @@ function MineDetail({ id }: { id: string }) {
       {data.loading && !v && <Loading />}
       {v && (
         <StatusCard v={v}>
+          <EvidenceList items={v.evidence ?? []} />
           {done && <p className="ok small" role="status">{t('closureThanks')}</p>}
           {awaiting && (
             <div className="c-closure" data-testid="closure">
@@ -593,8 +663,12 @@ function MineDetail({ id }: { id: string }) {
               </div>
             </div>
           )}
+          <MineExtras v={v} onChanged={data.reload} />
         </StatusCard>
       )}
     </>
   );
 }
+
+export type { Area, PublicView };
+export { AreaPicker, Back, Loading, StatusPill, nameOf, fmtDate };

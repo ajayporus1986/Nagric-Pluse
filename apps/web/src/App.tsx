@@ -20,6 +20,7 @@ import { UsersPage } from './pages/Users';
 import { KillPage } from './pages/Kill';
 import { AuditPage } from './pages/Audit';
 import { SessionsPage } from './pages/Sessions';
+import { AccountExtras, AppealsPage, CoveragePage, LadderPage, NotifyPage, OfficesPage, PrivacyDeskPage } from './pages/Phase5';
 import type { Capabilities, SessionInfo, TreeNode } from './types';
 import { getRole, type Locale } from '@np/shared';
 
@@ -32,6 +33,12 @@ const TABS: { id: string; label: TKey; needs?: [string, string] }[] = [
   { id: 'intake', label: 'nav_intake', needs: ['intake.grievances', 'view'] },
   { id: 'case', label: 'nav_case', needs: ['case.inbox', 'view'] },
   { id: 'accountability', label: 'nav_accountability', needs: ['accountability.dashboard', 'view'] },
+  { id: 'appeals', label: 'nav_appeals', needs: ['appeal.appeals', 'view'] },
+  { id: 'ladder', label: 'nav_ladder', needs: ['case.escalation_ladder', 'view'] },
+  { id: 'offices', label: 'nav_offices', needs: ['registry.offices', 'view'] },
+  { id: 'notify', label: 'nav_notify', needs: ['notify.deliveries', 'view'] },
+  { id: 'privacy', label: 'nav_privacy', needs: ['consent.platform_complaints', 'view'] },
+  { id: 'coverage', label: 'nav_coverage', needs: ['platform.change_requests', 'view'] },
   { id: 'changes', label: 'nav_changes', needs: ['platform.change_requests', 'view'] },
   { id: 'users', label: 'nav_users', needs: ['iam.users', 'view'] },
   { id: 'kill', label: 'nav_kill', needs: ['platform.kill_switch', 'view'] },
@@ -258,7 +265,18 @@ function Shell({ session }: { session: SessionInfo }) {
             {current === 'users' && <UsersPage nodeId={nodeId} nodeLevel={tree.data?.node.level ?? ''} caps={c} myUserId={session.user.id} />}
             {current === 'kill' && <KillPage nodeId={nodeId} caps={c} />}
             {current === 'audit' && <AuditPage nodeId={nodeId} caps={c} />}
-            {current === 'sessions' && <SessionsPage />}
+            {current === 'appeals' && <AppealsPage nodeId={nodeId} caps={c} />}
+            {current === 'ladder' && <LadderPage nodeId={nodeId} caps={c} />}
+            {current === 'offices' && <OfficesPage nodeId={nodeId} caps={c} />}
+            {current === 'notify' && <NotifyPage nodeId={nodeId} />}
+            {current === 'privacy' && <PrivacyDeskPage nodeId={nodeId} caps={c} />}
+            {current === 'coverage' && <CoveragePage nodeId={nodeId} caps={c} />}
+            {current === 'sessions' && (
+              <>
+                <SessionsPage />
+                <AccountExtras myRoles={session.assignments} />
+              </>
+            )}
           </ErrorBoundary>
         )}
       </section>
