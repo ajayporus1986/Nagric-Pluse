@@ -140,6 +140,10 @@ export const ERRORS = {
 
   'NP-INTAKE-0011': { http: 409, level: 'info', en: 'You are already a reporter on this complaint.', hi: 'आप इस शिकायत में पहले से शामिल हैं।' },
   'NP-INTAKE-0012': { http: 409, level: 'info', en: 'This complaint is closed or merged and cannot be joined. File a new one if the problem is back.', hi: 'यह शिकायत बंद या विलय हो चुकी है, इसमें शामिल नहीं हो सकते। समस्या फिर हो तो नई शिकायत दर्ज करें।' },
+  'NP-INTAKE-0013': { http: 409, level: 'info', en: 'Attach a closure proof (photo, order or certificate) taken at the site before marking this resolved.', hi: 'हल चिह्नित करने से पहले स्थल पर लिया गया समापन प्रमाण (फ़ोटो, आदेश या प्रमाण पत्र) जोड़ें।' },
+  'NP-INTAKE-0014': { http: 409, level: 'info', en: 'The deadline cannot be paused or resumed in the complaint\'s current state.', hi: 'शिकायत की वर्तमान स्थिति में समय-सीमा रोकी या फिर से शुरू नहीं की जा सकती।' },
+  'NP-INTAKE-0015': { http: 403, level: 'info', en: 'The citizen has withdrawn consent to be contacted by offices.', hi: 'नागरिक ने कार्यालयों द्वारा संपर्क की सहमति वापस ले ली है।' },
+  'NP-INTAKE-0016': { http: 400, level: 'info', en: 'That locality is not in the chosen area.', hi: 'यह मोहल्ला/कॉलोनी चुने गए क्षेत्र में नहीं है।' },
 
   // ---- Case engine (CASE) ----------------------------------------------------
   'NP-CASE-0001': { http: 404, level: 'info', en: 'Case not found.', hi: 'मामला नहीं मिला।' },
@@ -202,6 +206,7 @@ export const ERRORS = {
   'NP-CONSENT-0003': { http: 404, level: 'info', en: 'Request not found.', hi: 'अनुरोध नहीं मिला।' },
   'NP-CONSENT-0004': { http: 409, level: 'info', en: 'This request has already been decided.', hi: 'इस अनुरोध पर पहले ही निर्णय हो चुका है।' },
   'NP-CONSENT-0005': { http: 409, level: 'info', en: 'You already have an open request of this kind.', hi: 'इस प्रकार का आपका एक अनुरोध पहले से खुला है।' },
+  'NP-CONSENT-0007': { http: 404, level: 'info', en: 'Complaint about the platform not found.', hi: 'प्लेटफ़ॉर्म संबंधी शिकायत नहीं मिली।' },
   'NP-CONSENT-0006': { http: 400, level: 'info', en: 'That notice version is not the current one. Reload the page and read the latest notice.', hi: 'यह सूचना संस्करण वर्तमान नहीं है। पृष्ठ दोबारा खोलें और नवीनतम सूचना पढ़ें।' },
 
   // ---- Statutory appeals (APPEAL) -----------------------------------------

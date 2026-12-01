@@ -183,7 +183,7 @@ export async function escalateOverdueCases(casePool: pg.Pool, maxLevel = 3): Pro
   const n = await exclusive(casePool, LOCK.caseEscalate, async (c) => {
     const due = await c.query<{ id: string; escalation_level: number }>(
       `SELECT id, escalation_level FROM intake.grievances
-         WHERE status IN ('NEW','ACKNOWLEDGED','IN_PROGRESS') AND sla_due_at IS NOT NULL AND sla_due_at < now() AND escalation_level < $1
+         WHERE status IN ('NEW','ACKNOWLEDGED','IN_PROGRESS') AND sla_due_at IS NOT NULL AND sla_due_at < now() AND sla_paused_at IS NULL AND escalation_level < $1
          ORDER BY sla_due_at LIMIT 500`,
       [maxLevel]
     );

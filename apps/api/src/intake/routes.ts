@@ -65,6 +65,9 @@ const grievanceCreateBody = z
     areaUnsure: z.boolean().default(false),
     // F08: neighbours may see the (scrubbed) title and add their voice. Off unless the filer turns it on.
     shareable: z.boolean().default(false),
+    // F34: where the problem is (optional; the citizen app offers the phone's location). F96: locality within the area.
+    location: z.object({ lat: z.number().min(6).max(38), lng: z.number().min(68).max(98) }).strict().optional(),
+    localityId: z.string().uuid().optional(),
     complainant: complainantSchema
   })
   .strict();
@@ -131,6 +134,10 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
       const anonymous = b.complainant.type === 'ANONYMOUS';
       const citizenId = anonymous ? null : (citizen?.citizenId ?? null);
 
+      if (b.localityId) {
+        const loc = await query(pools.intake, 'SELECT 1 FROM registry.localities WHERE id = $1 AND node_id = $2 AND active', [b.localityId, b.nodeId]);
+        if (!loc.rowCount) throw new AppError('NP-INTAKE-0016', {});
+      }
       // Area rule: the finest area available, unless the filer says they are not sure.
       if (!b.areaUnsure && policy.hasActiveChildren(b.nodeId)) throw new AppError('NP-INTAKE-0006', { nodeId: b.nodeId });
 
@@ -194,8 +201,8 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
         const r = await c.query<{ id: string }>(
           `INSERT INTO intake.grievances
              (reference_code, node_id, service_id, entity_id, citizen_id, complainant_type, business_profile, friction_report,
-              subject, description, locale, subtype, sla_days, sla_due_at, created_by_ip, receipt_hash, summary_scrubbed, area_unsure, shareable)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, CASE WHEN $13::int IS NULL THEN NULL ELSE now() + make_interval(days => $13) END, $14, $15, $16, $17, $18)
+              subject, description, locale, subtype, sla_days, sla_due_at, created_by_ip, receipt_hash, summary_scrubbed, area_unsure, shareable, location_lat, location_lng, locality_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, CASE WHEN $13::int IS NULL THEN NULL ELSE now() + make_interval(days => $13) END, $14, $15, $16, $17, $18, $19, $20, $21)
            RETURNING id`,
           [
             refCode, b.nodeId, b.serviceId ?? null, b.entityId ?? null, citizenId, b.complainant.type,
@@ -203,7 +210,8 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
             b.complainant.frictionReport ? JSON.stringify(b.complainant.frictionReport) : null,
             b.subject, b.description, b.locale, b.subtype, slaDays,
             anonymous ? null : req.ip, // F03: no IP kept for an anonymous filing
-            receiptSecret ? sha256(receiptSecret) : null, scrub.scrubbed, b.areaUnsure, b.shareable
+            receiptSecret ? sha256(receiptSecret) : null, scrub.scrubbed, b.areaUnsure, b.shareable,
+            b.location?.lat ?? null, b.location?.lng ?? null, b.localityId ?? null
           ]
         );
         const newId = r.rows[0]!.id;
@@ -257,12 +265,12 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
 
   /** Files attached to a complaint that have passed checks (F07). Opened through POST /media/:id/link. */
   async function evidenceOf(grievanceId: string) {
-    const m = await query<{ id: string; purpose: string; mime: string; size: number; ready_at: string; owner_kind: string }>(
+    const m = await query<{ id: string; purpose: string; mime: string; size: number; ready_at: string; owner_kind: string; off_site: boolean | null; distance_m: number | null }>(
       pools.intake,
-      `SELECT id, purpose, mime, size, ready_at, owner_kind FROM media.objects WHERE grievance_id = $1 AND status = 'READY' ORDER BY ready_at`,
+      `SELECT id, purpose, mime, size, ready_at, owner_kind, off_site, distance_m FROM media.objects WHERE grievance_id = $1 AND status = 'READY' ORDER BY ready_at`,
       [grievanceId]
     );
-    return m.rows.map((x) => ({ id: x.id, purpose: x.purpose, mime: x.mime, size: x.size, addedAt: x.ready_at, byOffice: x.owner_kind === 'STAFF' }));
+    return m.rows.map((x) => ({ id: x.id, purpose: x.purpose, mime: x.mime, size: x.size, addedAt: x.ready_at, byOffice: x.owner_kind === 'STAFF', offSite: x.off_site, distanceM: x.distance_m }));
   }
 
   /** Status timeline and closure-confirmation state shown to the filer (citizen or receipt holder). */
@@ -292,7 +300,9 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
          FROM appeal.appeals a LEFT JOIN appeal.orders o ON o.appeal_id = a.id WHERE a.grievance_id = $1 ORDER BY a.level`,
       [grievanceId]
     );
+    const pz = await query<{ documents: string; paused_at: string }>(pools.intake, 'SELECT documents, paused_at FROM intake.sla_pauses WHERE grievance_id = $1 AND resumed_at IS NULL', [grievanceId]);
     return {
+      paused: pz.rows[0] ? { documents: pz.rows[0].documents, since: pz.rows[0].paused_at } : null,
       id: row.id, referenceCode: row.reference_code, subject: row.subject, status: row.status, complainantType: row.complainant_type,
       area: { id: node.id, nameEn: node.nameEn, nameHi: node.nameHi },
       createdAt: row.created_at, slaDueAt: row.sla_due_at, resolvedAt: row.resolved_at, hasService: Boolean(row.service_id),
@@ -410,11 +420,18 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
       const g = await query(
         pools.intake,
         `SELECT id, reference_code, node_id, service_id, entity_id, complainant_type, business_profile, friction_report,
-                subject, description, summary_scrubbed, area_unsure, locale, status, subtype, sla_days, sla_due_at, created_at, updated_at, resolved_at
+                subject, description, summary_scrubbed, area_unsure, locale, status, subtype, sla_days, sla_due_at, created_at, updated_at, resolved_at,
+                location_lat, location_lng, sla_paused_at,
+                (SELECT name_en FROM registry.localities l WHERE l.id = locality_id) AS locality
            FROM intake.grievances WHERE id = $1`,
         [req.params.id]
       );
       if (!g.rows[0]) throw new AppError('NP-INTAKE-0001', { id: req.params.id });
+      // F102: every look-up is logged and shown to the person who filed it.
+      await query(pools.intake, `INSERT INTO intake.access_log (grievance_id, user_id, roles, kind) VALUES ($1, $2, $3, 'VIEWED')`, [req.params.id, authOf(req).userId, rolesOf(req)]);
+      const pause = await query<{ documents: string; paused_at: string; citizen_response: string | null; resumed_at: string | null }>(
+        pools.intake, 'SELECT documents, paused_at, citizen_response, resumed_at FROM intake.sla_pauses WHERE grievance_id = $1 ORDER BY paused_at', [req.params.id]
+      );
       const row = g.rows[0] as Record<string, unknown>;
       const events = await query(
         pools.intake,
@@ -435,6 +452,9 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
         slaDays: row.sla_days, slaDueAt: row.sla_due_at, createdAt: row.created_at, updatedAt: row.updated_at, resolvedAt: row.resolved_at,
         departments: departments.rows.map((d) => ({ entityId: d.entity_id, isPrimary: d.is_primary, nameEn: d.name_en, nameHi: d.name_hi })),
         evidence: await evidenceOf(req.params.id),
+        location: row.location_lat !== null ? { lat: Number(row.location_lat), lng: Number(row.location_lng) } : null,
+        locality: row.locality ?? null, slaPausedAt: row.sla_paused_at,
+        pauses: pause.rows.map((x) => ({ documents: x.documents, pausedAt: x.paused_at, citizenResponse: x.citizen_response, resumedAt: x.resumed_at })),
         events: events.rows.map((e) => ({
           id: e.id, fromStatus: e.from_status, toStatus: e.to_status, note: e.note, actorUserId: e.actor_user_id, createdAt: e.created_at
         }))
@@ -454,6 +474,21 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
         if (!g.rows[0]) throw new AppError('NP-INTAKE-0001', { id: req.params.id });
         const from = g.rows[0].status;
         if (!TRANSITIONS[from]?.includes(b.toStatus)) throw new AppError('NP-INTAKE-0003', { from, to: b.toStatus });
+        if (b.toStatus === 'RESOLVED') {
+          // F34: services with a geofence need closure proof before "resolved".
+          const need = await c.query<{ r: number | null; proofs: number }>(
+            `SELECT s.geofence_radius_m AS r,
+                    (SELECT count(*)::int FROM media.objects m WHERE m.grievance_id = g.id AND m.purpose = 'CLOSURE_PROOF' AND m.status = 'READY') AS proofs
+               FROM intake.grievances g LEFT JOIN registry.services s ON s.id = g.service_id WHERE g.id = $1`,
+            [req.params.id]
+          );
+          if (need.rows[0]?.r && !need.rows[0].proofs) throw new AppError('NP-INTAKE-0013', {});
+        }
+        if (['RESOLVED', 'REJECTED'].includes(b.toStatus)) {
+          // A decision ends any document wait.
+          await c.query('UPDATE intake.sla_pauses SET resumed_at = now(), resumed_by = $2 WHERE grievance_id = $1 AND resumed_at IS NULL', [req.params.id, auth.userId]);
+          await c.query('UPDATE intake.grievances SET sla_paused_at = NULL WHERE id = $1', [req.params.id]);
+        }
         await c.query(
           `UPDATE intake.grievances SET status = $2, updated_at = now(), resolved_at = CASE WHEN $2 = 'RESOLVED' THEN now() ELSE resolved_at END WHERE id = $1`,
           [req.params.id, b.toStatus]

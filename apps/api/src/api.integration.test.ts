@@ -1305,6 +1305,118 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     await rl.end();
   });
 
+  it('Phase 5 intake: SLA pause for documents, geofenced closure proof, sealed identity with access log, citizen-carried bridge, platform complaints', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`DELETE FROM citizen.rate_limits`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username IN ('dm1', 'dpo1', 'sre1')`);
+    const dm = await signIn('dm1');
+    async function citizenSession(mobile: string) {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp: otpSender.sent.get(`+91${mobile}`)! } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    }
+    const me = await citizenSession('9123456001');
+    const svc = (await call(dm, 'POST', '/api/v1/registry/services', { nodeId: 'D144', code: 'drain_desilting_p5', nameEn: 'Drain de-silting', nameHi: 'नाली सफाई', departmentEn: 'Municipal', departmentHi: 'नगर', slaDays: 5 })).json().id;
+    expect((await call(dm, 'PUT', `/api/v1/registry/services/${svc}/geofence`, { radiusM: 200 })).statusCode).toBe(200);
+    const loc = (await rl.query(`INSERT INTO registry.localities (node_id, kind, name_en, name_hi) VALUES ('SUB_A','COLONY','Green Park P5','ग्रीन पार्क') RETURNING id`)).rows[0].id;
+    const fileG = (body: object) => app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers: me, payload: { nodeId: 'SUB_A', serviceId: svc, subject: 'Drain choked', description: 'Overflowing near gate 2.', complainant: { type: 'CITIZEN' }, ...body } });
+    const bad = await fileG({ localityId: '00000000-0000-0000-0000-000000000000' });
+    expect(bad.json().error.code).toBe('NP-INTAKE-0016');
+    const g = (await fileG({ localityId: loc, location: { lat: 28.4744, lng: 77.504 } })).json().id;
+
+    // F32: pause only for a document request; citizen sees it and answers; the due date moves by the paused time.
+    expect((await call(dm, 'POST', `/api/v1/intake/grievances/${g}/pause`, { documents: 'Photo of the drain' })).json().error.code).toBe('NP-INTAKE-0014'); // still NEW
+    await call(dm, 'PATCH', `/api/v1/intake/grievances/${g}/status`, { toStatus: 'ACKNOWLEDGED' });
+    const due0 = (await rl.query('SELECT sla_due_at FROM intake.grievances WHERE id = $1', [g])).rows[0].sla_due_at as Date;
+    expect((await call(dm, 'POST', `/api/v1/intake/grievances/${g}/pause`, { documents: 'Please share the house number and a photo of the blocked drain.' })).statusCode).toBe(200);
+    await rl.query(`UPDATE intake.grievances SET sla_paused_at = sla_paused_at - interval '2 days' WHERE id = $1`, [g]); // two days pass
+    const pv = (await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${g}`, headers: { cookie: me.cookie } })).json();
+    expect(pv.paused).toMatchObject({ documents: expect.stringContaining('house number') });
+    expect((await call(dm, 'POST', `/api/v1/intake/grievances/${g}/pause`, { documents: 'Another request' })).json().error.code).toBe('NP-INTAKE-0014');
+    expect((await app.inject({ method: 'POST', url: `/api/v1/citizen/grievances/${g}/respond`, headers: me, payload: { response: 'House 14; photo attached.' } })).statusCode).toBe(200);
+    const due1 = (await rl.query('SELECT sla_due_at, sla_paused_at FROM intake.grievances WHERE id = $1', [g])).rows[0];
+    expect(due1.sla_paused_at).toBeNull();
+    expect(Math.round((new Date(due1.sla_due_at).getTime() - due0.getTime()) / 3600_000)).toBe(48);
+    await enqueueNotifications(pools.notify);
+    expect((await rl.query(`SELECT count(*)::int AS n FROM notify.outbox WHERE grievance_id = $1 AND template_code = 'DOCUMENTS_REQUESTED'`, [g])).rows[0].n).toBe(1);
+
+    // F34: resolving needs a closure proof; its EXIF GPS is compared with the complaint location.
+    await call(dm, 'PATCH', `/api/v1/intake/grievances/${g}/status`, { toStatus: 'IN_PROGRESS' });
+    expect((await call(dm, 'PATCH', `/api/v1/intake/grievances/${g}/status`, { toStatus: 'RESOLVED' })).json().error.code).toBe('NP-INTAKE-0013');
+    // A JPEG with an EXIF GPS IFD (big-endian TIFF), ~5 km from the complaint.
+    const rat = (n: number, d = 1) => { const b = Buffer.alloc(8); b.writeUInt32BE(n); b.writeUInt32BE(d, 4); return b; };
+    const ifd = (entries: [number, number, number, Buffer | number][], dataStart: number) => {
+      const head = Buffer.alloc(2 + entries.length * 12 + 4); head.writeUInt16BE(entries.length);
+      const data: Buffer[] = []; let off = dataStart + head.length;
+      entries.forEach(([tag, type, count, v], k) => {
+        const o = 2 + k * 12; head.writeUInt16BE(tag, o); head.writeUInt16BE(type, o + 2); head.writeUInt32BE(count, o + 4);
+        if (typeof v === 'number') head.writeUInt32BE(v, o + 8);
+        else if (v.length <= 4) v.copy(head, o + 8);
+        else { head.writeUInt32BE(off, o + 8); data.push(v); off += v.length; }
+      });
+      return Buffer.concat([head, ...data]);
+    };
+    const gpsAt = (lat: number, lng: number) => {
+      const ifd0 = ifd([[0x8825, 4, 1, 26]], 8); // GPS IFD pointer at offset 8 + 18 = 26
+      const deg = (x: number) => Buffer.concat([rat(Math.floor(x)), rat(Math.floor((x % 1) * 60)), rat(Math.round((((x % 1) * 60) % 1) * 60 * 1000), 1000)]);
+      const gpsIfd = ifd([[1, 2, 2, Buffer.from('N\0')], [2, 5, 3, deg(lat)], [3, 2, 2, Buffer.from('E\0')], [4, 5, 3, deg(lng)]], 26);
+      const tiff = Buffer.concat([Buffer.from('MM\0\x2a\0\0\0\x08', 'latin1'), ifd0, gpsIfd]);
+      const app1 = Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), tiff]);
+      const h = Buffer.alloc(4); h.writeUInt16BE(0xffe1); h.writeUInt16BE(app1.length + 2, 2);
+      return Buffer.concat([Buffer.from([0xff, 0xd8]), h, app1, Buffer.from([0xff, 0xda, 0x00, 0x08, 1, 1, 0, 0, 0x3f, 0, 0x12, 0x34, 0xff, 0xd9])]);
+    };
+    const proof = async (bytes: Buffer, location?: object) => {
+      const d = (await call(dm, 'POST', '/api/v1/media/uploads', { mime: 'image/jpeg', size: bytes.length, purpose: 'CLOSURE_PROOF', ...(location ? { location } : {}) })).json();
+      const put = await app.inject({ method: 'PUT', url: `/api/v1/media/uploads/${d.id}`, headers: { cookie: dm.cookie, 'x-csrf-token': dm.csrf, 'content-type': 'image/jpeg' }, payload: bytes });
+      expect(put.statusCode, put.body).toBe(200);
+      expect((await call(dm, 'POST', `/api/v1/intake/grievances/${g}/evidence`, { mediaId: d.id })).statusCode).toBe(200);
+      return d.id as string;
+    };
+    const far = await proof(gpsAt(28.52, 77.504));
+    const near = await proof(gpsAt(28.4745, 77.5041), { lat: 1, lng: 1 }); // EXIF wins over the device report
+    const ev = (await call(dm, 'GET', `/api/v1/intake/grievances/${g}`)).json().evidence;
+    expect(ev.find((e: { id: string }) => e.id === far)).toMatchObject({ offSite: true });
+    expect(ev.find((e: { id: string }) => e.id === near)).toMatchObject({ offSite: false });
+    expect(ev.find((e: { id: string }) => e.id === near).distanceM).toBeLessThan(50);
+    expect((await call(dm, 'PATCH', `/api/v1/intake/grievances/${g}/status`, { toStatus: 'RESOLVED' })).statusCode).toBe(200);
+
+    // F102: the citizen sees every look-up by role and time, and every unsealing of their number with its reason.
+    const unsealed = await call(dm, 'POST', `/api/v1/intake/grievances/${g}/contact`, { reason: 'To fix a site visit time with the filer.' });
+    expect(unsealed.json()).toEqual({ mobile: '+919123456001' });
+    const log = (await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${g}/access-log`, headers: { cookie: me.cookie } })).json().entries;
+    expect(log[0]).toMatchObject({ kind: 'CONTACT_UNSEALED', roles: ['DISTRICT_MAGISTRATE'], reason: expect.stringContaining('site visit') });
+    expect(log.some((e: { kind: string }) => e.kind === 'VIEWED')).toBe(true);
+    expect(JSON.stringify(log)).not.toContain('dm1');
+    // Consent withdrawn: no unsealing.
+    await app.inject({ method: 'PUT', url: '/api/v1/privacy/consents', headers: me, payload: { noticeVersion: 1, decisions: { GOVT_FOLLOWUP: false } } });
+    expect((await call(dm, 'POST', `/api/v1/intake/grievances/${g}/contact`, { reason: 'Second call for the visit.' })).json().error.code).toBe('NP-INTAKE-0015');
+
+    // F109: a ready pack for an office not on the platform; the citizen records where they submitted it.
+    const off = (await rl.query(`INSERT INTO registry.offices (node_id, name_en, name_hi, department_en, department_hi, address_en, state_portal_url, cpgrams_org, created_by)
+      VALUES ('D144','Municipal Office','नगर कार्यालय','Municipal','नगर','Civic Centre, Sector 20','https://jansunwai.up.nic.in','Govt of UP',$1) RETURNING id`, [ids.get('dm1')])).rows[0].id;
+    const pack = (await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${g}/bridge-pack`, headers: { cookie: me.cookie } })).json();
+    expect(pack).toMatchObject({ onPlatform: false, office: { id: off } });
+    expect(pack.text).toContain('Drain choked');
+    expect(pack.text).toContain('5 days');
+    expect(pack.destinations.map((d: { channel: string }) => d.channel)).toEqual(['CPGRAMS', 'STATE_PORTAL', 'POST']);
+    expect((await app.inject({ method: 'POST', url: `/api/v1/citizen/grievances/${g}/external-refs`, headers: me, payload: { channel: 'CPGRAMS', reference: 'GOVUP/E/2026/0012345', submittedOn: '2026-12-01' } })).statusCode).toBe(201);
+    expect((await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${g}/bridge-pack`, headers: { cookie: me.cookie } })).json().references).toEqual([expect.objectContaining({ channel: 'CPGRAMS', remindAfter: expect.stringMatching(/2026-12-31/) })]);
+
+    // F18: complaints about the platform go to the operator/DPO queue, never an office.
+    const pc = await app.inject({ method: 'POST', url: '/api/v1/platform-complaints', headers: me, payload: { category: 'ACCESS', text: 'The Hindi font is too small on my phone.' } });
+    expect(pc.statusCode).toBe(201);
+    expect((await call(dm, 'GET', '/api/v1/platform-complaints?nodeId=D144')).json().error.code).toBe('NP-POL-0001');
+    const sre = await signIn('sre1');
+    expect((await call(sre, 'GET', '/api/v1/platform-complaints?nodeId=D144&status=OPEN')).json().complaints).toEqual(expect.arrayContaining([expect.objectContaining({ id: pc.json().id, signedIn: true })]));
+    expect((await call(sre, 'POST', `/api/v1/platform-complaints/${pc.json().id}/answer?nodeId=D144`, { response: 'Fixed in the next release: text size follows your phone setting.' })).statusCode).toBe(200);
+    expect((await app.inject({ method: 'GET', url: '/api/v1/platform-complaints/mine', headers: { cookie: me.cookie } })).json().complaints[0]).toMatchObject({ status: 'CLOSED', response: expect.stringContaining('Fixed') });
+    await rl.query(`UPDATE intake.grievances SET sla_due_at = now() + interval '30 days' WHERE id = $1`, [g]);
+    await rl.end();
+  });
+
   it('assigns a case, escalates it past its SLA, and closes it by citizen confirmation (and by auto-close on timeout)', async () => {
     const rl = new pg.Client({ connectionString: ownerUrl });
     await rl.connect();

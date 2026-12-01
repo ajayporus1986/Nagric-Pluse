@@ -26,7 +26,7 @@ import type { App, AppDeps } from '../http/app.js';
 import { resolveActor, staffMay } from '../http/actor.js';
 import { bucketKey } from '../iam/rate-limit.js';
 import { safeEqual, sha256 } from '../security/crypto.js';
-import { MEDIA_MIMES, contentMatches, hasEicar, stripMetadata, type MediaMime } from './content.js';
+import { MEDIA_MIMES, contentMatches, distanceMetres, hasEicar, jpegGps, stripMetadata, type MediaMime } from './content.js';
 import { ClamdScanner, NoScanner, type Scanner } from './scanner.js';
 import { MediaStore } from './store.js';
 
@@ -79,7 +79,9 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
         body: z.object({
           mime: z.string().max(100), size: z.number().int().min(1),
           purpose: z.enum(['EVIDENCE', 'CLOSURE_PROOF']).default('EVIDENCE'),
-          anonymous: z.boolean().default(false)
+          anonymous: z.boolean().default(false),
+          // F34: where a closure proof was taken, as reported by the officer's device (EXIF GPS, if present, takes precedence).
+          location: z.object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180) }).strict().optional()
         }).strict()
       }
     },
@@ -106,8 +108,11 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
       const id = randomUUID();
       await query(
         pools.media,
-        `INSERT INTO media.objects (id, owner_kind, owner_id, upload_token_hash, purpose, mime, declared_size) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-        [id, ownerKind, ownerId, token ? sha256(token) : null, b.purpose, mime, b.size]
+        `INSERT INTO media.objects (id, owner_kind, owner_id, upload_token_hash, purpose, mime, declared_size, capture_lat, capture_lng, capture_source)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [id, ownerKind, ownerId, token ? sha256(token) : null, b.purpose, mime, b.size,
+          b.purpose === 'CLOSURE_PROOF' ? (b.location?.lat ?? null) : null, b.purpose === 'CLOSURE_PROOF' ? (b.location?.lng ?? null) : null,
+          b.purpose === 'CLOSURE_PROOF' && b.location ? 'DEVICE' : null]
       );
       void reply.status(201);
       return { id, uploadUrl: `/api/v1/media/uploads/${id}`, maxBytes: capOf(mime), ...(token ? { uploadToken: token } : {}) };
@@ -146,6 +151,8 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
         throw new AppError('NP-MEDIA-0010', {});
       }
       if (scan.result === 'INFECTED') await reject('INFECTED', 'INFECTED', scan.scanner, scan.signature ?? null, 'NP-MEDIA-0005');
+      // F34: a staff closure photo's own GPS is read before the metadata is stripped.
+      const gps = o.purpose === 'CLOSURE_PROOF' && o.mime === 'image/jpeg' ? jpegGps(body) : null;
       const clean = stripMetadata(o.mime, body);
       if (!clean) await reject('REJECTED', 'TYPE_MISMATCH', 'builtin', null, 'NP-MEDIA-0004');
       const { bytes, stripped } = clean!;
@@ -157,6 +164,7 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
           `UPDATE media.objects SET status = 'READY', size = $2, sha256 = $3, key_enc = $4, metadata_stripped = $5, uploaded_at = now(), ready_at = now() WHERE id = $1`,
           [o.id, bytes.length, digest, keyEnc, stripped]
         );
+        if (gps) await c.query(`UPDATE media.objects SET capture_lat = $2, capture_lng = $3, capture_source = 'EXIF' WHERE id = $1`, [o.id, gps.lat, gps.lng]);
         await writeAudit(c, 'media', {
           action: 'media.ready', actorId: o.owner_id, targetType: 'media', targetId: o.id, ip: o.owner_kind === 'ANONYMOUS' ? null : req.ip,
           detail: { mime: o.mime, size: bytes.length, scanner: scan.scanner, scan: scan.result, metadataStripped: stripped }
@@ -194,6 +202,18 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
         const n = await c.query<{ n: number }>("SELECT count(*)::int AS n FROM media.objects WHERE grievance_id = $1 AND status = 'READY'", [gr.id]);
         if (n.rows[0]!.n >= cfg.MEDIA_MAX_PER_GRIEVANCE) throw new AppError('NP-MEDIA-0011', {});
         await c.query('UPDATE media.objects SET grievance_id = $2, node_id = $3, linked_at = now() WHERE id = $1 AND grievance_id IS NULL', [o.id, gr.id, gr.node_id]);
+        if (o.purpose === 'CLOSURE_PROOF') {
+          // F34: distance from the complaint; flagged off-site beyond the service radius, or when either location is missing.
+          const geo = await c.query<{ glat: string | null; glng: string | null; clat: string | null; clng: string | null; radius: number | null }>(
+            `SELECT g.location_lat AS glat, g.location_lng AS glng, m.capture_lat AS clat, m.capture_lng AS clng, s.geofence_radius_m AS radius
+               FROM media.objects m JOIN intake.grievances g ON g.id = m.grievance_id LEFT JOIN registry.services s ON s.id = g.service_id WHERE m.id = $1`,
+            [o.id]
+          );
+          const x = geo.rows[0]!;
+          const d = x.glat !== null && x.clat !== null ? distanceMetres({ lat: Number(x.glat), lng: Number(x.glng) }, { lat: Number(x.clat), lng: Number(x.clng) }) : null;
+          const offSite = x.radius ? d === null || d > x.radius : null;
+          await c.query('UPDATE media.objects SET distance_m = $2, off_site = $3 WHERE id = $1', [o.id, d, offSite]);
+        }
         await writeAudit(c, 'media', {
           action: 'media.attached', actorId: o.owner_id, featureCode: 'intake.grievances', scopePath: policy.pathOf(gr.node_id).join('.'),
           targetType: 'grievance', targetId: gr.id, ip: o.owner_kind === 'ANONYMOUS' ? null : req.ip, detail: { mediaId: o.id, purpose: o.purpose }

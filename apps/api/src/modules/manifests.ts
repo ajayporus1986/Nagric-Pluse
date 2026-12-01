@@ -406,6 +406,15 @@ const RAW: unknown[] = [
         invariant: true,
         auditedActions: ['view', 'update'],
         defaultGrants: { DATA_PROTECTION_OFFICER: ['view', 'update'], OBSERVER: ['view'] }
+      },
+      {
+        // F18: complaints about the platform itself; never routed to an office.
+        code: 'consent.platform_complaints',
+        name: { en: 'Complaints about the platform', hi: 'प्लेटफ़ॉर्म के बारे में शिकायतें' },
+        actions: ['view', 'update'],
+        invariant: true,
+        auditedActions: ['update'],
+        defaultGrants: { DATA_PROTECTION_OFFICER: ['view', 'update'], PLATFORM_OPERATOR: ['view', 'update'], OBSERVER: ['view'] }
       }
     ]
   },

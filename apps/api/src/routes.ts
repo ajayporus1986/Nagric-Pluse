@@ -14,6 +14,7 @@ import { registerOrgRoutes } from './org/routes.js';
 import { registerIntakeRoutes } from './intake/routes.js';
 import { registerPublicIntakeRoutes } from './intake/public.js';
 import { registerVoiceRoutes } from './intake/voice.js';
+import { registerIntakePhase5cRoutes } from './intake/phase5c.js';
 import { registerCaseRoutes } from './case/routes.js';
 import { registerAccountabilityRoutes } from './accountability/routes.js';
 import { registerMediaRoutes } from './media/routes.js';
@@ -35,6 +36,7 @@ export function registerRoutes(app: App, deps: AppDeps): void {
   registerIntakeRoutes(app, deps);
   registerPublicIntakeRoutes(app, deps);
   registerVoiceRoutes(app, deps);
+  registerIntakePhase5cRoutes(app, deps);
   registerCaseRoutes(app, deps);
   registerAccountabilityRoutes(app, deps);
   registerMediaRoutes(app, deps);

@@ -111,6 +111,27 @@ export function registerRegistryPhase5Routes(app: App, deps: AppDeps): void {
     };
   });
 
+  // ===== F34 geofence radius per service =====================================
+  app.put(
+    '/api/v1/registry/services/:id/geofence',
+    {
+      config: { access: { kind: 'feature', feature: 'registry.services', action: 'update', node: nodeOf('services') } },
+      schema: { params: uuidParam, body: z.object({ radiusM: z.number().int().min(10).max(50000).nullable() }).strict() }
+    },
+    async (req) => {
+      const auth = req.auth!;
+      const node = await nodeOf('services')(req);
+      await withTx(pools.registry, async (c) => {
+        await c.query('UPDATE registry.services SET geofence_radius_m = $2, updated_at = now() WHERE id = $1', [req.params.id, req.body.radiusM]);
+        await writeAudit(c, 'registry', {
+          action: 'registry.service.geofence_set', actorId: auth.userId, featureCode: 'registry.services', scopePath: policy.pathOf(node).join('.'),
+          targetType: 'service', targetId: req.params.id, ip: req.ip, detail: req.body
+        });
+      });
+      return req.body;
+    }
+  );
+
   // ===== F17 / F109 office details ============================================
   app.patch(
     '/api/v1/registry/offices/:id/charter',

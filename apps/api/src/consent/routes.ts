@@ -15,6 +15,11 @@
  *   GET  /privacy/dsr?nodeId=&status=    queue with due dates
  *   POST /privacy/dsr/:id/decide         approve (erasure is then carried out) or reject, with reasons
  *   POST /privacy/notices                publish a new notice version
+ * Complaints about the platform (F18), never routed to an office:
+ *   POST /platform-complaints            anyone (signed in or not)
+ *   GET  /platform-complaints/mine       a signed-in citizen's own, with answers
+ *   GET  /platform-complaints?nodeId=    operator / DPO queue
+ *   POST /platform-complaints/:id/answer answer and close
  *
  * Erasure crypto-shreds: the mobile number is replaced, sessions revoked,
  * complaint text replaced, media keys destroyed. What remains (area, service,
@@ -305,6 +310,66 @@ export function registerConsentRoutes(app: App, deps: AppDeps): void {
       });
       void reply.status(201);
       return { version: v };
+    }
+  );
+
+  // ----- F18 complaints about the platform ----------------------------------
+  app.post(
+    '/api/v1/platform-complaints',
+    { config: { access: { kind: 'public' } }, schema: { body: z.object({ category: z.enum(['BUG', 'ACCESS', 'MISUSE', 'PRIVACY', 'OTHER']), text: z.string().trim().min(10).max(4000) }).strict() } },
+    async (req, reply) => {
+      const a = await resolveActor(req, deps);
+      await moduleRateLimit(pools.consent, 'consent', bucketKey('platform-complaint-ip', req.ip), 10, 3600);
+      const citizenId = a.kind === 'CITIZEN' ? a.citizen.citizenId : null;
+      const id = await withTx(pools.consent, async (c) => {
+        const r = await c.query<{ id: string }>('INSERT INTO consent.platform_complaints (citizen_id, category, text) VALUES ($1,$2,$3) RETURNING id', [citizenId, req.body.category, req.body.text]);
+        await writeAudit(c, 'consent', { action: 'platform_complaint.filed', actorId: citizenId, targetType: 'platform_complaint', targetId: r.rows[0]!.id, ip: citizenId ? req.ip : null, detail: { category: req.body.category } });
+        return r.rows[0]!.id;
+      });
+      void reply.status(201);
+      return { id };
+    }
+  );
+  app.get('/api/v1/platform-complaints/mine', { config: { access: { kind: 'public' } } }, async (req) => {
+    const me = await citizenOf(req);
+    const r = await query<{ id: string; category: string; text: string; status: string; response: string | null; created_at: string; answered_at: string | null }>(
+      pools.consent, 'SELECT id, category, text, status, response, created_at, answered_at FROM consent.platform_complaints WHERE citizen_id = $1 ORDER BY created_at DESC', [me]
+    );
+    return { complaints: r.rows.map((x) => ({ id: x.id, category: x.category, text: x.text, status: x.status, response: x.response, createdAt: x.created_at, answeredAt: x.answered_at })) };
+  });
+  app.get(
+    '/api/v1/platform-complaints',
+    {
+      config: { access: { kind: 'feature', feature: 'consent.platform_complaints', action: 'view', node: (req) => (req.query as { nodeId: string }).nodeId } },
+      schema: { querystring: z.object({ nodeId: z.string().regex(/^[A-Za-z0-9_]{1,64}$/), status: z.enum(['OPEN', 'ANSWERED', 'CLOSED']).optional() }).strict() }
+    },
+    async (req) => {
+      const r = await query<{ id: string; category: string; text: string; status: string; response: string | null; created_at: string; signed_in: boolean }>(
+        pools.consent,
+        `SELECT id, category, text, status, response, created_at, citizen_id IS NOT NULL AS signed_in FROM consent.platform_complaints
+          WHERE ($1::text IS NULL OR status = $1) ORDER BY (status = 'OPEN') DESC, created_at LIMIT 500`,
+        [req.query.status ?? null]
+      );
+      return { complaints: r.rows.map((x) => ({ id: x.id, category: x.category, text: x.text, status: x.status, response: x.response, createdAt: x.created_at, signedIn: x.signed_in })) };
+    }
+  );
+  app.post(
+    '/api/v1/platform-complaints/:id/answer',
+    {
+      config: { access: { kind: 'feature', feature: 'consent.platform_complaints', action: 'update', node: (req) => (req.query as { nodeId?: string }).nodeId ?? policy.rootId() } },
+      schema: { params: uuidParam, querystring: z.object({ nodeId: z.string().regex(/^[A-Za-z0-9_]{1,64}$/).optional() }).strict(), body: z.object({ response: z.string().trim().min(3).max(4000), close: z.boolean().default(true) }).strict() }
+    },
+    async (req) => {
+      const auth = req.auth!;
+      await withTx(pools.consent, async (c) => {
+        const u = await c.query(
+          "UPDATE consent.platform_complaints SET response = $2, status = $3, answered_by = $4, answered_at = now() WHERE id = $1 AND status <> 'CLOSED'",
+          [req.params.id, req.body.response, req.body.close ? 'CLOSED' : 'ANSWERED', auth.userId]
+        );
+        if (!u.rowCount) throw new AppError('NP-CONSENT-0007', {});
+        await writeAudit(c, 'consent', { action: 'platform_complaint.answered', actorId: auth.userId, featureCode: 'consent.platform_complaints', targetType: 'platform_complaint', targetId: req.params.id, ip: req.ip });
+      });
+      return { ok: true };
     }
   );
 }

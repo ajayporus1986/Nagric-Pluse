@@ -56,6 +56,15 @@ export async function enqueueNotifications(pool: pg.Pool, lookbackHours = 48): P
      ON CONFLICT (dedupe_key) DO NOTHING`,
     [lookbackHours]
   );
+  // F32: the office asked for documents (the deadline is paused until the citizen replies).
+  const dr = await pool.query(
+    `INSERT INTO notify.outbox (recipient_id, grievance_id, template_code, vars, dedupe_key)
+     SELECT g.citizen_id, g.id, 'DOCUMENTS_REQUESTED', jsonb_build_object('ref', g.reference_code), 'pause:' || p.id
+       FROM intake.sla_pauses p JOIN intake.grievances g ON g.id = p.grievance_id
+      WHERE p.paused_at > now() - make_interval(hours => $1) AND g.citizen_id IS NOT NULL
+     ON CONFLICT (dedupe_key) DO NOTHING`,
+    [lookbackHours]
+  );
   const ap = await pool.query(
     `INSERT INTO notify.outbox (recipient_id, grievance_id, template_code, vars, dedupe_key)
      SELECT a.citizen_id, g.id, 'APPEAL_DECIDED', jsonb_build_object('ref', g.reference_code), 'appeal:' || a.id
@@ -64,7 +73,7 @@ export async function enqueueNotifications(pool: pg.Pool, lookbackHours = 48): P
      ON CONFLICT (dedupe_key) DO NOTHING`,
     [lookbackHours]
   );
-  return (ev.rowCount ?? 0) + (co.rowCount ?? 0) + (ap.rowCount ?? 0);
+  return (ev.rowCount ?? 0) + (co.rowCount ?? 0) + (dr.rowCount ?? 0) + (ap.rowCount ?? 0);
 }
 
 export interface DispatchOptions {

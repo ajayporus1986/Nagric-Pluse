@@ -92,3 +92,62 @@ const EICAR = 'X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$
 export function hasEicar(b: Buffer): boolean {
   return b.includes(EICAR, 0, 'latin1');
 }
+
+/**
+ * Reads the GPS position from a JPEG's EXIF (APP1) segment, if any, before the
+ * segment is stripped. Used only for staff closure proof (F34): the location a
+ * proof photo was taken at is compared with the complaint's location. A
+ * citizen's photo location is never read or kept.
+ */
+export function jpegGps(b: Buffer): { lat: number; lng: number } | null {
+  if (b[0] !== 0xff || b[1] !== 0xd8) return null;
+  let i = 2;
+  while (i + 4 <= b.length && b[i] === 0xff) {
+    const marker = b[i + 1]!;
+    if (marker === 0xda || marker === 0xd9) return null;
+    const len = b.readUInt16BE(i + 2);
+    if (marker === 0xe1 && b.subarray(i + 4, i + 10).toString('latin1') === 'Exif\0\0') {
+      try {
+        return parseTiffGps(b.subarray(i + 10, i + 2 + len));
+      } catch {
+        return null;
+      }
+    }
+    i += 2 + len;
+  }
+  return null;
+}
+
+function parseTiffGps(t: Buffer): { lat: number; lng: number } | null {
+  const le = t.subarray(0, 2).toString('latin1') === 'II';
+  const u16 = (o: number) => (le ? t.readUInt16LE(o) : t.readUInt16BE(o));
+  const u32 = (o: number) => (le ? t.readUInt32LE(o) : t.readUInt32BE(o));
+  const ifd0 = u32(4);
+  const entries = (off: number) => Array.from({ length: u16(off) }, (_, k) => off + 2 + k * 12);
+  const gpsPtr = entries(ifd0).find((e) => u16(e) === 0x8825);
+  if (gpsPtr === undefined) return null;
+  const gps = u32(gpsPtr + 8);
+  const tags = new Map(entries(gps).map((e) => [u16(e), e]));
+  const ref = (tag: number) => { const e = tags.get(tag); return e === undefined ? null : String.fromCharCode(t[e + 8]!); };
+  const dms = (tag: number) => {
+    const e = tags.get(tag);
+    if (e === undefined) return null;
+    const off = u32(e + 8);
+    const r = (k: number) => u32(off + k * 8) / (u32(off + k * 8 + 4) || 1);
+    return r(0) + r(1) / 60 + r(2) / 3600;
+  };
+  const lat = dms(2);
+  const lng = dms(4);
+  if (lat === null || lng === null) return null;
+  return { lat: ref(1) === 'S' ? -lat : lat, lng: ref(3) === 'W' ? -lng : lng };
+}
+
+/** Great-circle distance in metres. */
+export function distanceMetres(a: { lat: number; lng: number }, b: { lat: number; lng: number }): number {
+  const R = 6_371_000;
+  const rad = (d: number) => (d * Math.PI) / 180;
+  const dLat = rad(b.lat - a.lat);
+  const dLng = rad(b.lng - a.lng);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
+  return Math.round(2 * R * Math.asin(Math.sqrt(h)));
+}
