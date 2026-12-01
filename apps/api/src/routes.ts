@@ -20,6 +20,8 @@ import { registerMediaRoutes } from './media/routes.js';
 import { registerNotifyRoutes } from './notify/routes.js';
 import { registerAppealRoutes } from './appeal/routes.js';
 import { registerConsentRoutes } from './consent/routes.js';
+import { registerRegistryPhase5Routes } from './registry/phase5.js';
+import { registerLgdRoutes } from './platform/lgd.js';
 
 export function registerRoutes(app: App, deps: AppDeps): void {
   registerSystemRoutes(app, deps);
@@ -39,4 +41,6 @@ export function registerRoutes(app: App, deps: AppDeps): void {
   registerNotifyRoutes(app, deps);
   registerAppealRoutes(app, deps);
   registerConsentRoutes(app, deps);
+  registerRegistryPhase5Routes(app, deps);
+  registerLgdRoutes(app, deps);
 }

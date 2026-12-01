@@ -1234,6 +1234,77 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     await rl.end();
   });
 
+  it('Phase 5 registry: service guide, office charter, participation ladder, office claims, localities and LGD coverage', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username IN ('dm1', 'ohead1', 'gov1', 'gov2', 'clerk1')`);
+    const dm = await signIn('dm1');
+    const oh = await signIn('ohead1');
+    const g1 = await signIn('gov1');
+    const g2 = await signIn('gov2');
+    const cr = async (nodeId: string, kind: string, payload: object) => {
+      const p = await call(g1, 'POST', '/api/v1/change-requests', { nodeId, kind, payload, reason: 'phase 5 registry test' });
+      if (p.statusCode !== 201) return p;
+      return call(g2, 'POST', `/api/v1/change-requests/${p.json().id}/votes`, { verdict: 'APPROVE' });
+    };
+
+    // F06: the "what do I need" guide, with its citation.
+    const svcRes = await call(dm, 'POST', '/api/v1/registry/services', { nodeId: 'D144', code: 'caste_cert_p5', nameEn: 'Caste certificate (P5)', nameHi: 'जाति प्रमाण पत्र', departmentEn: 'Revenue', departmentHi: 'राजस्व', slaDays: 14 });
+    expect(svcRes.statusCode, svcRes.body).toBe(201);
+    const svc = svcRes.json().id;
+    const tpl = { documentsEn: ['Aadhaar card (copy)', 'Self-declaration'], documentsHi: ['आधार कार्ड (प्रति)', 'स्व-घोषणा पत्र'], feeEn: 'No fee', feeHi: 'कोई शुल्क नहीं', howToApplyEn: 'Apply at a CSC or online on e-District.', howToApplyHi: 'जन सेवा केंद्र या ई-डिस्ट्रिक्ट पर आवेदन करें।', citation: 'UP Revenue Dept G.O. 1234/2014' };
+    const tset = await call(dm, "PUT", `/api/v1/registry/services/${svc}/template`, tpl);
+    expect(tset.statusCode, tset.body).toBe(200);
+    const guide = (await app.inject({ method: 'GET', url: `/api/v1/public/services/${svc}/guide` })).json();
+    expect(guide).toMatchObject({ slaDays: 14, template: { documentsEn: tpl.documentsEn, citation: tpl.citation }, appeal: null });
+
+    // F17: charter with timings and grievance officer by post, never by name.
+    const office = (await rl.query(`INSERT INTO registry.offices (node_id, name_en, name_hi, department_en, department_hi, created_by) VALUES ('SUB_A','Tehsil Revenue Office','तहसील राजस्व कार्यालय','Revenue','राजस्व',$1) RETURNING id`, [ids.get('dm1')])).rows[0].id;
+    const post = (await rl.query(`INSERT INTO registry.posts (office_id, title_en, title_hi, created_by) VALUES ($1,'Tehsildar','तहसीलदार',$2) RETURNING id`, [office, ids.get('dm1')])).rows[0].id;
+    await rl.query(`INSERT INTO registry.post_holders (post_id, user_id, created_by) VALUES ($1,$2,$3)`, [post, ids.get('ohead1'), ids.get('dm1')]);
+    expect((await call(dm, 'PATCH', `/api/v1/registry/offices/${office}/charter`, { timingsEn: 'Mon–Sat 10:00–17:00', timingsHi: 'सोम–शनि 10:00–17:00', grievanceOfficerPostId: post, statePortalUrl: 'https://jansunwai.up.nic.in' })).statusCode).toBe(200);
+    const charter = (await app.inject({ method: 'GET', url: `/api/v1/public/offices/${office}/charter` })).json();
+    expect(charter).toMatchObject({ participationLevel: 'L0', grievanceOfficer: { en: 'Tehsildar' }, posts: [{ titleEn: 'Tehsildar', filled: true }] });
+    expect(charter.services.map((x: { id: string }) => x.id)).toContain(svc);
+    expect(JSON.stringify(charter)).not.toContain('ohead1');
+
+    // F110: an officer of the office claims it; the district verifies; L2 at once. No self-verification; one pending at a time.
+    const clerk = await signIn('clerk1');
+    expect((await call(clerk, 'POST', `/api/v1/registry/offices/${office}/claim`, { evidence: 'OFFICIAL_EMAIL', evidenceRef: 'tehsildar-a@up.gov.in' })).json().error.code).toBe('NP-POL-0001');
+    const claim = await call(oh, 'POST', `/api/v1/registry/offices/${office}/claim`, { evidence: 'OFFICIAL_EMAIL', evidenceRef: 'tehsildar-a@up.gov.in' });
+    expect(claim.statusCode, claim.body).toBe(201);
+    expect((await call(oh, 'POST', `/api/v1/registry/offices/${office}/claim`, { evidence: 'OFFICE_ORDER', evidenceRef: 'order 12' })).json().error.code).toBe('NP-CR-0005');
+    expect((await call(dm, 'GET', '/api/v1/registry/office-claims?nodeId=D144')).json().claims[0]).toMatchObject({ officeId: office, status: 'PENDING' });
+    expect((await call(dm, 'POST', `/api/v1/registry/office-claims/${claim.json().id}/decide`, { verify: true })).json()).toEqual({ status: 'VERIFIED', participationLevel: 'L2' });
+
+    // F108: higher levels only by quorum; history is public.
+    const up = await cr('SUB_A', 'OFFICE_PARTICIPATION_SET', { officeId: office, level: 'L3', note: 'API integration live' });
+    expect(up.json().status).toBe('APPLIED');
+    const hist = (await app.inject({ method: 'GET', url: `/api/v1/public/offices/${office}/charter` })).json().participationHistory;
+    expect(hist.map((h: { to: string }) => h.to)).toEqual(['L2', 'L3']);
+    expect((await app.inject({ method: 'GET', url: '/api/v1/public/offices?nodeId=D144' })).json().offices).toEqual(expect.arrayContaining([expect.objectContaining({ id: office, participationLevel: 'L3' })]));
+
+    // F96: localities only under the finest area, by quorum.
+    expect((await call(g1, 'POST', '/api/v1/change-requests', { nodeId: 'D144', kind: 'LOCALITY_ADD', payload: { kind: 'COLONY', nameEn: 'Shanti Nagar', nameHi: 'शांति नगर' }, reason: 'test' })).json().error.code).toBe('NP-VAL-0001');
+    expect((await cr('SUB_A', 'LOCALITY_ADD', { kind: 'MOHALLA', nameEn: 'Purana Bazaar', nameHi: 'पुराना बाज़ार' })).json().status).toBe('APPLIED');
+    expect((await app.inject({ method: 'GET', url: '/api/v1/public/localities?nodeId=SUB_A' })).json().localities).toEqual([expect.objectContaining({ kind: 'MOHALLA', nameEn: 'Purana Bazaar' })]);
+
+    // F81: LGD units missing from the tree are listed with ready change requests; once the parent is added, the child becomes ready.
+    await rl.query(`INSERT INTO platform.lgd_units (lgd_code, level, parent_code, name_en, name_hi) VALUES ('144','DISTRICT','9','Gautam Buddha Nagar',NULL), ('7001','SUBDISTRICT','144','Tehsil C','तहसील सी'), ('700101','VILLAGE','7001','Village X',NULL)`);
+    const cov = (await call(g1, 'GET', '/api/v1/platform/coverage?nodeId=D144')).json();
+    expect(cov).toMatchObject({ lgdCode: '144', total: 2, present: 0 });
+    const ready = cov.missing.find((m: { lgdCode: string }) => m.lgdCode === '7001').proposal;
+    expect(cov.missing.find((m: { lgdCode: string }) => m.lgdCode === '700101').proposal).toBeNull();
+    expect((await cr(ready.nodeId, ready.kind, ready.payload)).json().status).toBe('APPLIED');
+    await new Promise((r) => setTimeout(r, 300)); // tree reload after the change
+    await policy.reload('test');
+    const cov2 = (await call(g1, 'GET', '/api/v1/platform/coverage?nodeId=D144')).json();
+    expect(cov2.present).toBe(1);
+    expect(cov2.missing[0].proposal).toMatchObject({ nodeId: 'LGD_7001', payload: { level: 'VILLAGE' } });
+    await rl.end();
+  });
+
   it('assigns a case, escalates it past its SLA, and closes it by citizen confirmation (and by auto-close on timeout)', async () => {
     const rl = new pg.Client({ connectionString: ownerUrl });
     await rl.connect();
