@@ -30,6 +30,8 @@ import {
 } from './worker/jobs.js';
 import { keyIdOf } from './audit/checkpoint.js';
 import type { OtpSender } from './citizen/otp-sender.js';
+import { dispatchNotifications, enqueueNotifications, inQuietHours } from './notify/jobs.js';
+import { CapturingSms } from './notify/sms.js';
 
 /** Test-only OTP sender: records the last code per mobile instead of sending an SMS. */
 class CapturingOtpSender implements OtpSender {
@@ -927,6 +929,75 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     expect((await declare(me, { mime: 'image/jpeg', size: 10, purpose: 'CLOSURE_PROOF' })).json().error.code).toBe('NP-MEDIA-0008');
     const proof = (await call(dm, 'POST', '/api/v1/media/uploads', { mime: 'image/png', size: 100, purpose: 'CLOSURE_PROOF' })).json();
     expect(proof.uploadToken).toBeUndefined();
+    await rl.end();
+  });
+
+  it('F09 notifications: template SMS on status changes, opt-out, quiet hours, one per day, retries, operator view', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username = 'dm1'`);
+    // Earlier tests' events: mark them sent so this test sees only its own.
+    await enqueueNotifications(pools.notify);
+    await rl.query(`UPDATE notify.outbox SET status = 'SUPPRESSED', reason = 'test reset' WHERE status = 'QUEUED'`);
+    const dm = await signIn('dm1');
+    async function citizenSession(mobile: string) {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp: otpSender.sent.get(`+91${mobile}`)! } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    }
+    const me = await citizenSession('9123452001');
+    const quiet = await citizenSession('9123452002');
+    const fileAs = async (h: Record<string, string> | null, subject: string) =>
+      (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers: h ?? {}, payload: { nodeId: 'SUB_A', subject, description: 'Details of the problem here.', complainant: { type: h ? 'CITIZEN' : 'ANONYMOUS' } } })).json().id as string;
+    const g1 = await fileAs(me, 'Tap water muddy');
+    const gq = await fileAs(quiet, 'Park lights');
+    await fileAs(null, 'Anonymous one');
+    // The second citizen turns SMS off.
+    expect((await app.inject({ method: 'PUT', url: '/api/v1/notify/preferences', headers: quiet, payload: { smsEnabled: false, everyUpdate: false } })).statusCode).toBe(200);
+    expect((await app.inject({ method: 'GET', url: '/api/v1/notify/preferences', headers: { cookie: quiet.cookie } })).json()).toEqual({ smsEnabled: false, everyUpdate: false });
+
+    const noon = new Date('2026-12-02T06:30:00Z'); // 12:00 India time
+    const night = new Date('2026-12-02T17:00:00Z'); // 22:30 India time
+    expect(inQuietHours(night, 21, 8)).toBe(true);
+    expect(inQuietHours(noon, 21, 8)).toBe(false);
+    const opts = { quietStartHour: 21, quietEndHour: 8, maxAttempts: 3 };
+    const sms = new CapturingSms();
+
+    expect(await enqueueNotifications(pools.notify)).toBe(2); // two named filings; nothing for the anonymous one
+    expect(await enqueueNotifications(pools.notify)).toBe(0); // idempotent
+    // Quiet hours: deferred to 08:00 India time, nothing sent.
+    expect(await dispatchNotifications(pools.notify, ring, sms, { ...opts, now: night })).toMatchObject({ sent: 0, suppressed: 1, deferred: 1 });
+    const nb = (await rl.query("SELECT not_before FROM notify.outbox WHERE grievance_id = $1", [g1])).rows[0].not_before as Date;
+    expect(nb.toISOString()).toBe('2026-12-03T02:30:00.000Z');
+    await rl.query("UPDATE notify.outbox SET not_before = now() - interval '1 minute' WHERE grievance_id = $1", [g1]);
+    expect(await dispatchNotifications(pools.notify, ring, sms, { ...opts, now: noon })).toMatchObject({ sent: 1 });
+    expect(sms.sent).toEqual([{ mobile: '+919123452001', templateCode: 'GRIEVANCE_FILED', text: expect.stringMatching(/^नागरिक पल्स: आपकी शिकायत NP-\S+ दर्ज/) }]);
+    expect((await rl.query("SELECT status, reason FROM notify.outbox WHERE grievance_id = $1", [gq])).rows[0]).toEqual({ status: 'SUPPRESSED', reason: 'citizen turned SMS off' });
+
+    // Two quick status changes: the older is superseded; the newer waits for the one-per-day cap.
+    await call(dm, 'PATCH', `/api/v1/intake/grievances/${g1}/status`, { toStatus: 'ACKNOWLEDGED' });
+    await call(dm, 'PATCH', `/api/v1/intake/grievances/${g1}/status`, { toStatus: 'IN_PROGRESS' });
+    await enqueueNotifications(pools.notify);
+    expect(await dispatchNotifications(pools.notify, ring, sms, { ...opts, now: noon })).toMatchObject({ sent: 0, suppressed: 1, deferred: 1 });
+    // Asking for every update lifts the cap.
+    await app.inject({ method: 'PUT', url: '/api/v1/notify/preferences', headers: me, payload: { smsEnabled: true, everyUpdate: true } });
+    await rl.query("UPDATE notify.outbox SET not_before = now() - interval '1 minute' WHERE grievance_id = $1 AND status = 'QUEUED'", [g1]);
+    expect(await dispatchNotifications(pools.notify, ring, sms, { ...opts, now: noon })).toMatchObject({ sent: 1 });
+    expect(sms.sent.at(-1)!.templateCode).toBe('STATUS_IN_PROGRESS');
+
+    // Gateway failure: retried with backoff, then FAILED, visible to the operator.
+    sms.fail = true;
+    await call(dm, 'PATCH', `/api/v1/intake/grievances/${g1}/status`, { toStatus: 'RESOLVED' });
+    await enqueueNotifications(pools.notify);
+    for (let i = 0; i < 3; i++) {
+      await rl.query("UPDATE notify.outbox SET not_before = now() - interval '1 minute' WHERE grievance_id = $1 AND status = 'QUEUED'", [g1]);
+      await dispatchNotifications(pools.notify, ring, sms, { ...opts, now: noon });
+    }
+    const failed = (await call(dm, 'GET', '/api/v1/notify/outbox?nodeId=D144&status=FAILED')).json().messages;
+    expect(failed).toEqual(expect.arrayContaining([expect.objectContaining({ template: 'STATUS_RESOLVED', attempts: 3, reason: 'gateway failed after retries' })]));
+    expect(JSON.stringify(failed)).not.toContain('9123452001');
     await rl.end();
   });
 

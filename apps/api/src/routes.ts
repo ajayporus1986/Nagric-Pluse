@@ -16,6 +16,7 @@ import { registerPublicIntakeRoutes } from './intake/public.js';
 import { registerCaseRoutes } from './case/routes.js';
 import { registerAccountabilityRoutes } from './accountability/routes.js';
 import { registerMediaRoutes } from './media/routes.js';
+import { registerNotifyRoutes } from './notify/routes.js';
 
 export function registerRoutes(app: App, deps: AppDeps): void {
   registerSystemRoutes(app, deps);
@@ -31,4 +32,5 @@ export function registerRoutes(app: App, deps: AppDeps): void {
   registerCaseRoutes(app, deps);
   registerAccountabilityRoutes(app, deps);
   registerMediaRoutes(app, deps);
+  registerNotifyRoutes(app, deps);
 }

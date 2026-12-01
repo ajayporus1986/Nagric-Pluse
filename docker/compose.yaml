@@ -100,7 +100,17 @@ services:
       SMS_PROVIDER: ${NP_SMS_PROVIDER:?}
       SMS_WEBHOOK_URL: ${NP_SMS_WEBHOOK_URL:-}
       SMS_WEBHOOK_SECRET: ${NP_SMS_WEBHOOK_SECRET:-}
+      MEDIA_DIR: /var/lib/nagrik-pulse/media
+      MEDIA_SCANNER: ${NP_MEDIA_SCANNER:-clamd}
+      CLAMD_HOST: ${NP_CLAMD_HOST:-clamav}
+      CLAMD_PORT: ${NP_CLAMD_PORT:-3310}
+    volumes: [media-data:/var/lib/nagrik-pulse/media]
     depends_on: { migrate: { condition: service_completed_successfully } }
+    networks: [internal]
+
+  # Virus scanner for uploaded evidence (F07). Official ClamAV image; signatures update themselves.
+  clamav:
+    image: clamav/clamav:1.4
     networks: [internal]
 
   worker:
@@ -112,6 +122,11 @@ services:
       NODE_ENV: ${NP_NODE_ENV:-production}
       LOG_LEVEL: ${NP_LOG_LEVEL:-info}
       AUDIT_SIGNING_KEY_FILE: /run/secrets/audit_signing_key
+      FIELD_ENCRYPTION_KEYS: ${NP_FIELD_ENCRYPTION_KEYS:?}
+      FIELD_ENCRYPTION_ACTIVE_KEY: ${NP_FIELD_ENCRYPTION_ACTIVE_KEY:?}
+      SMS_PROVIDER: ${NP_SMS_PROVIDER:?}
+      SMS_WEBHOOK_URL: ${NP_SMS_WEBHOOK_URL:-}
+      SMS_WEBHOOK_SECRET: ${NP_SMS_WEBHOOK_SECRET:-}
     secrets: [audit_signing_key]
     depends_on: { migrate: { condition: service_completed_successfully } }
     networks: [internal]
@@ -132,6 +147,7 @@ secrets:
 
 volumes:
   db-data:
+  media-data:
 
 networks:
   internal:
