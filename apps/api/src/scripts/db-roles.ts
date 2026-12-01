@@ -34,7 +34,8 @@ const ROLES = [
   { login: 'np_notify', group: 'np_notify_rw', env: 'NP_DB_PASSWORD_NOTIFY' },
   { login: 'np_consent', group: 'np_consent_rw', env: 'NP_DB_PASSWORD_CONSENT' },
   { login: 'np_appeal', group: 'np_appeal_rw', env: 'NP_DB_PASSWORD_APPEAL' },
-  { login: 'np_ai', group: 'np_ai_rw', env: 'NP_DB_PASSWORD_AI' }
+  { login: 'np_ai', group: 'np_ai_rw', env: 'NP_DB_PASSWORD_AI' },
+  { login: 'np_integ', group: 'np_integ_rw', env: 'NP_DB_PASSWORD_INTEG' }
 ] as const;
 
 async function main(): Promise<void> {

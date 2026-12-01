@@ -7,7 +7,7 @@
 import type pg from 'pg';
 import { AppError } from '../core/errors.js';
 
-export type RateLimitedSchema = 'media' | 'notify' | 'consent' | 'appeal' | 'ai';
+export type RateLimitedSchema = 'media' | 'notify' | 'consent' | 'appeal' | 'ai' | 'integ';
 
 export async function moduleRateLimit(db: pg.Pool | pg.PoolClient, schema: RateLimitedSchema, bucket: string, limit: number, windowSeconds: number): Promise<void> {
   const t = `${schema}.rate_limits`;

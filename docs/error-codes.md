@@ -288,6 +288,15 @@ Every failure carries one of these codes in the API response (`error.code`), in 
 | `NP-AI-0003` | 500 | error | The AI model is not set up correctly on the server (address not allowed or key missing). | सर्वर पर एआई मॉडल सही ढंग से सेट नहीं है (पता अनुमत नहीं या कुंजी नहीं)। |
 | `NP-AI-0004` | 400 | info | This AI feature needs different input. | इस एआई सुविधा को अलग इनपुट चाहिए। |
 
+## INTEG
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-INTEG-0001` | 404 | info | No such connector. | ऐसा कोई कनेक्टर नहीं है। |
+| `NP-INTEG-0002` | 500 | warn | The data source address is not allowed on this server. | इस सर्वर पर डेटा स्रोत का पता अनुमत नहीं है। |
+| `NP-INTEG-0003` | 502 | warn | The data source could not be read. The run is logged. | डेटा स्रोत पढ़ा नहीं जा सका। यह दर्ज है। |
+| `NP-INTEG-0004` | 409 | info | This connector is switched off. Switch it on by a change request first. | यह कनेक्टर बंद है। पहले परिवर्तन अनुरोध से इसे चालू करें। |
+
 ## Web console (client side)
 
 | Code | HTTP | Log level | English | Hindi |

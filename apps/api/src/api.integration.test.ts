@@ -143,7 +143,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     for (const [suffix, group] of [
       ['platform', 'np_platform_rw'], ['iam', 'np_iam_rw'], ['audit', 'np_audit_reader'], ['relay', 'np_audit_relay'],
       ['registry', 'np_registry_rw'], ['citizen', 'np_citizen_rw'], ['org', 'np_org_rw'], ['intake', 'np_intake_rw'], ['case', 'np_case_rw'],
-      ['accountability', 'np_accountability_rw'], ['media', 'np_media_rw'], ['notify', 'np_notify_rw'], ['consent', 'np_consent_rw'], ['appeal', 'np_appeal_rw'], ['ai', 'np_ai_rw']
+      ['accountability', 'np_accountability_rw'], ['media', 'np_media_rw'], ['notify', 'np_notify_rw'], ['consent', 'np_consent_rw'], ['appeal', 'np_appeal_rw'], ['ai', 'np_ai_rw'], ['integ', 'np_integ_rw']
     ]) {
       await admin.query(`CREATE ROLE np_t_${suffix}_${tag} LOGIN PASSWORD '${loginPw}' IN ROLE ${group}`);
     }
@@ -182,7 +182,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
       NODE_ENV: 'test', LOG_LEVEL: (process.env.TEST_LOG_LEVEL as string) ?? 'fatal', PUBLIC_ORIGIN: 'http://localhost:5173', COOKIE_SECURE: 'false',
       DATABASE_URL_PLATFORM: roleUrl('platform'), DATABASE_URL_IAM: roleUrl('iam'), DATABASE_URL_AUDIT: roleUrl('audit'), DATABASE_URL_REGISTRY: roleUrl('registry'),
       DATABASE_URL_CITIZEN: roleUrl('citizen'), DATABASE_URL_ORG: roleUrl('org'), DATABASE_URL_INTAKE: roleUrl('intake'), DATABASE_URL_CASE: roleUrl('case'),
-      DATABASE_URL_ACCOUNTABILITY: roleUrl('accountability'), DATABASE_URL_MEDIA: roleUrl('media'), DATABASE_URL_NOTIFY: roleUrl('notify'), DATABASE_URL_CONSENT: roleUrl('consent'), DATABASE_URL_APPEAL: roleUrl('appeal'), DATABASE_URL_AI: roleUrl('ai'),
+      DATABASE_URL_ACCOUNTABILITY: roleUrl('accountability'), DATABASE_URL_MEDIA: roleUrl('media'), DATABASE_URL_NOTIFY: roleUrl('notify'), DATABASE_URL_CONSENT: roleUrl('consent'), DATABASE_URL_APPEAL: roleUrl('appeal'), DATABASE_URL_AI: roleUrl('ai'), DATABASE_URL_INTEG: roleUrl('integ'),
       FIELD_ENCRYPTION_KEYS: `v1:${ring.keys.get('v1')!.toString('base64')}`, FIELD_ENCRYPTION_ACTIVE_KEY: 'v1',
       MEDIA_DIR: mkdtempSync(path.join(tmpdir(), 'np-media-')),
       // The suite sends thousands of requests from one address within a minute; per-feature limits are tested explicitly.
@@ -1614,6 +1614,45 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     expect(JSON.stringify(rep)).not.toContain('DM/2026/88');
     await rl.query(`DELETE FROM iam.rate_limits`);
     await rl.end();
+  });
+
+  it('integrations: public source catalogue, connectors switched on only by national quorum, runs store only changed records', async () => {
+    const { registerConnector } = await import('./integ/connectors/index.js');
+    let version = 1;
+    registerConnector({
+      code: 'test_feed', sources: ['lgd'], description: 'test feed', defaultIntervalMinutes: 60,
+      fetchBatch: async (ctx) => ctx.cursor === 'p2'
+        ? { records: [{ externalId: 'c', payload: { v: 3 } }], cursorAfter: 'p2' }
+        : { records: [{ externalId: 'a', payload: { v: 1 } }, { externalId: 'b', payload: { v: version } }], cursorAfter: 'p2' }
+    });
+    const cat = (await app.inject({ method: 'GET', url: '/api/v1/integrations/sources' })).json().sources;
+    expect(cat.length).toBeGreaterThan(40);
+    expect(cat.find((x: { code: string }) => x.code === 'cctns')).toMatchObject({ access: 'MOU_REQUIRED', status: 'NEEDS_MOU' });
+    expect(cat.find((x: { code: string }) => x.code === 'ecourts_services').notes).toMatch(/CAPTCHA/);
+
+    const sre = await signIn('sre1');
+    expect((await call(sre, 'POST', '/api/v1/integrations/connectors/test_feed/run?nodeId=D144')).json().error.code).toBe('NP-INTEG-0004');
+    const n1 = await signIn('natgov1');
+    const n2 = await signIn('natgov2');
+    const n3 = await signIn('natgov3');
+    const bad = await call(n1, 'POST', '/api/v1/change-requests', { nodeId: 'IN', kind: 'CONNECTOR_SET', payload: { connector: 'nope', enabled: true, intervalMinutes: 60, baseUrl: null, authEnv: null }, reason: 'try it' });
+    expect(bad.json().error.code).toBe('NP-VAL-0001');
+    const cr = await call(n1, 'POST', '/api/v1/change-requests', { nodeId: 'IN', kind: 'CONNECTOR_SET', payload: { connector: 'test_feed', enabled: true, intervalMinutes: 60, baseUrl: 'https://example.gov.in/feed', authEnv: 'INTEG_KEY_TEST' }, reason: 'switch on the feed' });
+    expect(cr.statusCode, cr.body).toBe(201);
+    const v = await call(n2, 'POST', `/api/v1/change-requests/${cr.json().id}/votes`, { verdict: 'APPROVE' });
+    if (v.json().status !== 'APPLIED') expect((await call(n3, 'POST', `/api/v1/change-requests/${cr.json().id}/votes`, { verdict: 'APPROVE' })).json().status).toBe('APPLIED');
+
+    const r1 = (await call(sre, 'POST', '/api/v1/integrations/connectors/test_feed/run?nodeId=D144')).json().run;
+    expect(r1).toMatchObject({ status: 'OK', fetched: 3, inserted: 3, changed: 0 });
+    version = 2;
+    const r2 = (await call(sre, 'POST', '/api/v1/integrations/connectors/test_feed/run?nodeId=D144')).json().run;
+    // The cursor carried over: only page 2 was fetched, and nothing in it changed.
+    expect(r2).toMatchObject({ status: 'OK', fetched: 1, inserted: 0, changed: 0 });
+    const list = (await call(sre, 'GET', '/api/v1/integrations/connectors?nodeId=D144')).json().connectors;
+    expect(list.find((c: { code: string }) => c.code === 'test_feed')).toMatchObject({ enabled: true, records: 3, hostAllowed: false, keyPresent: false, authEnv: 'INTEG_KEY_TEST' });
+    expect((await call(sre, 'GET', '/api/v1/integrations/runs?nodeId=D144&connector=test_feed')).json().runs).toHaveLength(2);
+    const clerk = await signIn('clerk2');
+    expect((await call(clerk, 'GET', '/api/v1/integrations/connectors?nodeId=D144')).statusCode).toBe(403);
   });
 
   it('AI gateway: models chosen per feature and area by quorum, scrubbed input, logged without content, fallback, kill by binding; OpenAPI export', async () => {

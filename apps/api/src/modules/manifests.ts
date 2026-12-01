@@ -499,6 +499,29 @@ const RAW: unknown[] = [
         defaultGrants: { REALM_GOVERNOR: ['view'], DATA_PROTECTION_OFFICER: ['view'], PLATFORM_OPERATOR: ['view'], OBSERVER: ['view'], DISTRICT_MAGISTRATE: ['view'], STATE_LEADERSHIP: ['view'], NATIONAL_LEADERSHIP: ['view'] }
       }
     ]
+  },
+  {
+    // Integrations: the catalogue of outside sources and the connectors that pull from them.
+    id: 'integ',
+    version: '0.1.0',
+    name: { en: 'Data sources', hi: 'डेटा स्रोत' },
+    realm: 'GOVERNANCE',
+    requires: ['platform'],
+    features: [
+      {
+        code: 'integ.view',
+        name: { en: 'See connectors and runs', hi: 'कनेक्टर और रन देखें' },
+        actions: ['view'],
+        defaultGrants: { REALM_GOVERNOR: ['view'], PLATFORM_OPERATOR: ['view'], OBSERVER: ['view'], DATA_PROTECTION_OFFICER: ['view'], DISTRICT_MAGISTRATE: ['view'], STATE_LEADERSHIP: ['view'], NATIONAL_LEADERSHIP: ['view'] }
+      },
+      {
+        code: 'integ.operate',
+        name: { en: 'Run a connector now', hi: 'कनेक्टर अभी चलाएँ' },
+        actions: ['view', 'create'],
+        auditedActions: ['create'],
+        defaultGrants: { PLATFORM_OPERATOR: ['view', 'create'] }
+      }
+    ]
   }
 ];
 
