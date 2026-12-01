@@ -32,7 +32,8 @@ export const PAYLOADS = {
   FEATURE_SETTING: z.object({ featureCode, state: toggle }).strict(),
   REALM_SETTING: z.object({ realm: z.enum(['GOVERNMENT', 'PARTY', 'OBSERVER']), state: toggle }).strict(),
   PERMISSION: z.object({ featureCode, role: z.string().min(1).max(40), actions: z.array(z.enum(ACTIONS)).max(7).nullable() }).strict(),
-  ROLE_GRANT: z.object({ userId: z.string().uuid(), role: z.string().min(1).max(40) }).strict(),
+  // F113: an interim appointment carries an end date (at most a year ahead); it then lapses by itself.
+  ROLE_GRANT: z.object({ userId: z.string().uuid(), role: z.string().min(1).max(40), expiresAt: z.string().datetime().optional() }).strict(),
   ROLE_REVOKE: z.object({ assignmentId: z.string().uuid() }).strict(),
   KILL_SWITCH_RATIFY: z.object({ killSwitchId: z.string().uuid() }).strict(),
   QUORUM_CONFIG: z.object({ level: z.enum(SCOPE_LEVELS), required: z.number().int().min(2).max(9) }).strict(),
@@ -152,6 +153,12 @@ export async function validateChange(db: pg.PoolClient, state: PolicyState, kind
     }
     case 'ROLE_GRANT': {
       const p = payload as z.infer<typeof PAYLOADS.ROLE_GRANT>;
+      if (p.expiresAt) {
+        const t = new Date(p.expiresAt).getTime();
+        if (t <= Date.now() || t > Date.now() + 366 * 86_400_000) {
+          throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'payload.expiresAt', message: 'must be in the future and within a year' }] });
+        }
+      }
       const role = getRole(p.role);
       if (!role || !role.staff) throw new AppError('NP-SCOPE-0002', { role: p.role, reason: 'unknown or not a staff role' });
       if (!role.levels.includes(node.level)) throw new AppError('NP-SCOPE-0002', { role: p.role, level: node.level });
@@ -410,8 +417,8 @@ export async function applyChange(
     }
     case 'ROLE_GRANT':
       await c.query(
-        `INSERT INTO iam.role_assignments (user_id, role, node_id, granted_by, change_request_id) VALUES ($1, $2, $3, $4, $5)`,
-        [p.userId, p.role, n, cr.proposed_by, cr.id]
+        `INSERT INTO iam.role_assignments (user_id, role, node_id, granted_by, change_request_id, expires_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+        [p.userId, p.role, n, cr.proposed_by, cr.id, p.expiresAt ?? null]
       );
       return {};
     case 'ROLE_REVOKE': {

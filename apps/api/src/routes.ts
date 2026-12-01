@@ -23,6 +23,8 @@ import { registerAppealRoutes } from './appeal/routes.js';
 import { registerConsentRoutes } from './consent/routes.js';
 import { registerRegistryPhase5Routes } from './registry/phase5.js';
 import { registerLgdRoutes } from './platform/lgd.js';
+import { registerIamPhase5Routes } from './iam/phase5.js';
+import { registerLadderRoutes } from './case/ladder.js';
 
 export function registerRoutes(app: App, deps: AppDeps): void {
   registerSystemRoutes(app, deps);
@@ -45,4 +47,6 @@ export function registerRoutes(app: App, deps: AppDeps): void {
   registerConsentRoutes(app, deps);
   registerRegistryPhase5Routes(app, deps);
   registerLgdRoutes(app, deps);
+  registerIamPhase5Routes(app, deps);
+  registerLadderRoutes(app, deps);
 }

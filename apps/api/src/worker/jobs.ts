@@ -155,6 +155,9 @@ export async function cleanupIam(iamPool: pg.Pool): Promise<{ sessions: number; 
   const r = await exclusive(iamPool, LOCK.cleanup, async (c) => {
     const s = await c.query(`DELETE FROM iam.sessions WHERE absolute_expires_at < now() - interval '30 days'`);
     const rl = await c.query(`DELETE FROM iam.rate_limits WHERE window_start < now() - interval '1 day'`);
+    // F113: interim appointments end on their date.
+    await c.query(`UPDATE iam.role_assignments SET revoked_at = expires_at WHERE revoked_at IS NULL AND expires_at IS NOT NULL AND expires_at <= now()`);
+    await c.query(`DELETE FROM iam.webauthn_challenges WHERE expires_at < now()`);
     return { sessions: s.rowCount ?? 0, rateLimits: rl.rowCount ?? 0 };
   });
   return r ?? { sessions: 0, rateLimits: 0 };

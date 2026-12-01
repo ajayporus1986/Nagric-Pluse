@@ -270,6 +270,15 @@ const RAW: unknown[] = [
           DISTRICT_MAGISTRATE: ['view'],
           AUTHORITY_CEO: ['view']
         }
+      },
+      {
+        // F33: which role (or post) each escalation level reaches in an area,
+        // from the state's rules. Set by the district; seniors see their queue.
+        code: 'case.escalation_ladder',
+        name: { en: 'Escalation ladder', hi: 'वृद्धि सीढ़ी' },
+        actions: ['view', 'create'],
+        auditedActions: ['create'],
+        defaultGrants: { ...ALL_STAFF_VIEW, DISTRICT_MAGISTRATE: ['view', 'create'], STATE_LEADERSHIP: ['view', 'create'] }
       }
     ]
   },

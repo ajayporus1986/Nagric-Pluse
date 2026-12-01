@@ -268,5 +268,6 @@ export function authOf(req: FastifyRequest): AuthContext {
 
 /** Roles of the caller, for audit records. */
 export function rolesOf(req: FastifyRequest): string[] {
-  return [...new Set(req.auth?.assignments.map((a) => a.role) ?? [])];
+  // F35: a delegated role is recorded as "ROLE@acting-for:<user id>" in every audit entry.
+  return [...new Set(req.auth?.assignments.map((a) => (a.actingFor ? `${a.role}@acting-for:${a.actingFor}` : a.role)) ?? [])];
 }

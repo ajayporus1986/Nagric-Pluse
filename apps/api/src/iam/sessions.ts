@@ -27,6 +27,8 @@ export interface SessionAssignment {
   nodeId: string;
   /** Node ids from the root down to the assignment node. */
   path: string[];
+  /** F35: set when the role is held by delegation; the delegating user's id. */
+  actingFor?: string;
 }
 
 /** Everything the request pipeline knows about an authenticated staff user. */
@@ -157,10 +159,18 @@ export async function loadSession(db: pg.Pool, token: string, times: SessionTime
   }
 
   // Active role assignments with their scope paths (ltree text "IN.UP.D144").
-  const roles = await db.query<{ role: string; node_id: string; path: string }>(
-    `SELECT ra.role, ra.node_id, sn.path::text AS path
+  // Plus roles held by delegation (F35): only while the delegation runs and the delegator still holds the role.
+  // Time-bound grants (F113) stop counting the moment they expire, before the cleanup job revokes them.
+  const roles = await db.query<{ role: string; node_id: string; path: string; acting_for: string | null }>(
+    `SELECT ra.role, ra.node_id, sn.path::text AS path, NULL::uuid AS acting_for
        FROM iam.role_assignments ra JOIN platform.scope_nodes sn ON sn.id = ra.node_id
-      WHERE ra.user_id = $1 AND ra.revoked_at IS NULL AND sn.active`,
+      WHERE ra.user_id = $1 AND ra.revoked_at IS NULL AND (ra.expires_at IS NULL OR ra.expires_at > now()) AND sn.active
+     UNION ALL
+     SELECT d.role, d.node_id, sn.path::text, d.from_user
+       FROM iam.delegations d JOIN platform.scope_nodes sn ON sn.id = d.node_id
+      WHERE d.to_user = $1 AND d.revoked_at IS NULL AND now() >= d.starts_at AND now() < d.ends_at AND sn.active
+        AND EXISTS (SELECT 1 FROM iam.role_assignments ra WHERE ra.user_id = d.from_user AND ra.role = d.role AND ra.node_id = d.node_id
+                     AND ra.revoked_at IS NULL AND (ra.expires_at IS NULL OR ra.expires_at > now()))`,
     [s.user_id]
   );
 
@@ -173,7 +183,7 @@ export async function loadSession(db: pg.Pool, token: string, times: SessionTime
     mfaVerified: s.mfa_verified_at !== null,
     totpEnrolled: s.totp_enrolled_at !== null,
     mustChangePassword: s.must_change_password,
-    assignments: roles.rows.map((r) => ({ role: r.role, nodeId: r.node_id, path: r.path.split('.') })),
+    assignments: roles.rows.map((r) => ({ role: r.role, nodeId: r.node_id, path: r.path.split('.'), ...(r.acting_for ? { actingFor: r.acting_for } : {}) })),
     token
   };
 }

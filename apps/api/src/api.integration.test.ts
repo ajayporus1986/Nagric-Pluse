@@ -5,7 +5,8 @@
  * Requires DATABASE_URL pointing at a superuser on a disposable server
  * (CI service container or local dev). Skipped otherwise.
  */
-import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { createHash, createSign, generateKeyPairSync, randomBytes } from 'node:crypto';
+import { isoCBOR } from '@simplewebauthn/server/helpers';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -25,7 +26,7 @@ import { registerRoutes } from './routes.js';
 import { buildKeyRing, encryptField, hashPassword, type KeyRing } from './security/crypto.js';
 import { generateTotpSecret, totpAt } from './security/totp.js';
 import {
-  cleanupCitizen, escalateOverdueCases, expireRecords, fireSlaAlerts, pushMonthlyRollup, relayAudit,
+  cleanupCitizen, cleanupIam, escalateOverdueCases, expireRecords, fireSlaAlerts, pushMonthlyRollup, relayAudit,
   rollupPersonMetrics, rollupProcessMetrics, signCheckpointIfDue, sweepClosureConfirmations
 } from './worker/jobs.js';
 import { keyIdOf } from './audit/checkpoint.js';
@@ -1414,6 +1415,107 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     expect((await call(sre, 'POST', `/api/v1/platform-complaints/${pc.json().id}/answer?nodeId=D144`, { response: 'Fixed in the next release: text size follows your phone setting.' })).statusCode).toBe(200);
     expect((await app.inject({ method: 'GET', url: '/api/v1/platform-complaints/mine', headers: { cookie: me.cookie } })).json().complaints[0]).toMatchObject({ status: 'CLOSED', response: expect.stringContaining('Fixed') });
     await rl.query(`UPDATE intake.grievances SET sla_due_at = now() + interval '30 days' WHERE id = $1`, [g]);
+    await rl.end();
+  });
+
+  it('Phase 5 IAM: delegation with acting-for tags, interim appointments that lapse, passkeys with clone detection, escalation ladder', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL`);
+    const oh = await signIn('ohead1');
+    const roles = async (s: { cookie: string; csrf: string }) => (await call(s, 'GET', '/api/v1/auth/session')).json().assignments.map((a: { role: string }) => a.role).sort();
+
+    // F35: delegate own role only; no loops; the delegate gets it, tagged "acting for"; revocable early.
+    const now = Date.now();
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const notMine = await call(oh, 'POST', '/api/v1/iam/delegations', { toUsername: 'clerk1', role: 'DISTRICT_MAGISTRATE', nodeId: 'D144', startsAt: iso(now - 1000), endsAt: iso(now + 86_400_000), reason: 'on leave' });
+    expect(notMine.json().error.code, notMine.body).toBe('NP-POL-0001');
+    expect((await call(oh, 'POST', '/api/v1/iam/delegations', { toUsername: 'clerk1', role: 'OFFICE_HEAD', nodeId: 'SUB_A', startsAt: iso(now - 1000), endsAt: iso(now + 100 * 86_400_000), reason: 'on leave' })).json().error.code).toBe('NP-VAL-0001');
+    const d = await call(oh, 'POST', '/api/v1/iam/delegations', { toUsername: 'clerk1', role: 'OFFICE_HEAD', nodeId: 'SUB_A', startsAt: iso(now - 1000), endsAt: iso(now + 7 * 86_400_000), reason: 'Earned leave 1–7 Dec' });
+    expect(d.statusCode, d.body).toBe(201);
+    const clerk = await signIn('clerk1');
+    expect(await roles(clerk)).toEqual(['OFFICER', 'OFFICE_HEAD']);
+    // Re-delegating a delegated role, or delegating back (a loop), is refused.
+    const passOn = await call(clerk, 'POST', '/api/v1/iam/delegations', { toUsername: 'clerk2', role: 'OFFICE_HEAD', nodeId: 'SUB_A', startsAt: iso(now), endsAt: iso(now + 86_400_000), reason: 'pass on' });
+    expect(passOn.json().error.code, passOn.body).toBe('NP-POL-0001');
+    const loop = await call(clerk, 'POST', '/api/v1/iam/delegations', { toUsername: 'ohead1', role: 'OFFICER', nodeId: 'SUB_A', startsAt: iso(now), endsAt: iso(now + 86_400_000), reason: 'swap back' });
+    expect(loop.json().error.code, loop.body).toBe('NP-POL-0001');
+    // An action taken with it is tagged in the audit outbox.
+    const actG = (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', payload: { nodeId: 'SUB_A', subject: 'Acting test', description: 'For the acting-for tag.', complainant: { type: 'ANONYMOUS' } } })).json().id;
+    expect((await call(clerk, 'PATCH', `/api/v1/intake/grievances/${actG}/status`, { toStatus: 'ACKNOWLEDGED' })).statusCode).toBe(200);
+    const tag = `%OFFICE_HEAD@acting-for:${ids.get('ohead1')}%`;
+    const tagged = (await rl.query(`SELECT (SELECT count(*) FROM audit.ledger WHERE array_to_string(actor_roles, ',') LIKE $1) + (SELECT count(*) FROM intake.audit_outbox WHERE array_to_string(actor_roles, ',') LIKE $1) AS n`, [tag])).rows[0];
+    expect(Number(tagged.n)).toBeGreaterThan(0);
+    expect((await call(oh, 'POST', `/api/v1/iam/delegations/${d.json().id}/revoke`, {})).statusCode).toBe(200);
+    expect(await roles(clerk)).toEqual(['OFFICER']);
+
+    // F113: an interim appointment carries an end date and lapses by itself.
+    const g1 = await signIn('gov1');
+    const g2 = await signIn('gov2');
+    const grant = async (expiresAt: string) => call(g1, 'POST', '/api/v1/change-requests', { nodeId: 'D144', kind: 'ROLE_GRANT', payload: { userId: ids.get('clerk2'), role: 'INTEGRITY_REVIEWER', expiresAt }, reason: 'interim moderator' });
+    expect((await grant(iso(now - 60_000))).json().error.code).toBe('NP-VAL-0001');
+    const p = await grant(iso(now + 30 * 86_400_000));
+    expect(p.statusCode, p.body).toBe(201);
+    expect((await call(g2, 'POST', `/api/v1/change-requests/${p.json().id}/votes`, { verdict: 'APPROVE' })).json().status).toBe('APPLIED');
+    const c2 = await signIn('clerk2');
+    expect(await roles(c2)).toContain('INTEGRITY_REVIEWER');
+    await rl.query(`UPDATE iam.role_assignments SET expires_at = now() - interval '1 second' WHERE role = 'INTEGRITY_REVIEWER' AND user_id = $1`, [ids.get('clerk2')]);
+    expect(await roles(c2)).not.toContain('INTEGRITY_REVIEWER');
+    await cleanupIam(pools.iam);
+    expect((await rl.query(`SELECT revoked_at IS NOT NULL AS r FROM iam.role_assignments WHERE role = 'INTEGRITY_REVIEWER' AND user_id = $1`, [ids.get('clerk2')])).rows[0].r).toBe(true);
+
+    // F73: a software authenticator (P-256) registers a passkey, then signs in with it; a replayed counter revokes it.
+    const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const jwk = publicKey.export({ format: 'jwk' }) as { x: string; y: string };
+    const coseKey = isoCBOR.encode(new Map<number, number | Uint8Array>([[1, 2], [3, -7], [-1, 1], [-2, Buffer.from(jwk.x, 'base64url')], [-3, Buffer.from(jwk.y, 'base64url')]]));
+    const credId = randomBytes(16);
+    const rpHash = createHash('sha256').update('localhost').digest(); // test config: PUBLIC_ORIGIN http://localhost:5173
+    const b64 = (b: Buffer | Uint8Array) => Buffer.from(b).toString('base64url');
+    const counterBuf = (n: number) => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b; };
+    const clientData = (type: string, challenge: string) => Buffer.from(JSON.stringify({ type, challenge, origin: 'http://localhost:5173', crossOrigin: false }));
+    const regRes = await call(oh, 'POST', '/api/v1/auth/passkeys/register/options', {});
+    expect(regRes.statusCode, regRes.body).toBe(200);
+    const regOpts = regRes.json();
+    const credLen = Buffer.alloc(2); credLen.writeUInt16BE(credId.length);
+    const authDataReg = Buffer.concat([rpHash, Buffer.from([0x45]), counterBuf(0), Buffer.alloc(16), credLen, credId, Buffer.from(coseKey)]);
+    const attObj = isoCBOR.encode(new Map<string, unknown>([['fmt', 'none'], ['attStmt', new Map()], ['authData', authDataReg]]) as never);
+    const reg = await call(oh, 'POST', '/api/v1/auth/passkeys/register/verify', {
+      name: 'Office laptop', response: { id: b64(credId), rawId: b64(credId), type: 'public-key', clientExtensionResults: {}, response: { clientDataJSON: b64(clientData('webauthn.create', regOpts.challenge)), attestationObject: b64(attObj), transports: ['internal'] } }
+    });
+    expect(reg.statusCode, reg.body).toBe(201);
+    const assertWith = async (counter: number) => {
+      const l = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: 'ohead1', password: PW } });
+      const ck = cookieOf(l);
+      const h = { cookie: ck, 'x-csrf-token': l.json().csrfToken };
+      const o = (await app.inject({ method: 'POST', url: '/api/v1/auth/passkeys/auth/options', headers: h })).json();
+      const ad = Buffer.concat([rpHash, Buffer.from([0x05]), counterBuf(counter)]);
+      const cd = clientData('webauthn.get', o.challenge);
+      const sig = createSign('SHA256').update(Buffer.concat([ad, createHash('sha256').update(cd).digest()])).sign(privateKey);
+      return app.inject({ method: 'POST', url: '/api/v1/auth/passkeys/auth/verify', headers: h, payload: { response: { id: b64(credId), rawId: b64(credId), type: 'public-key', clientExtensionResults: {}, response: { clientDataJSON: b64(cd), authenticatorData: b64(ad), signature: b64(sig) } } } });
+    };
+    const ok = await assertWith(1);
+    expect(ok.statusCode, ok.body).toBe(200);
+    expect(ok.json().next).toBe('READY');
+    expect((await assertWith(1)).json().error.code).toBe('NP-MFA-0003'); // counter did not increase: cloned
+    expect((await rl.query('SELECT revoke_reason FROM iam.passkeys WHERE credential_id = $1', [b64(credId)])).rows[0].revoke_reason).toBe('clone_suspected');
+
+    // F33: the ladder decides who sees each escalation level.
+    const dm = await signIn('dm1');
+    expect((await call(dm, 'PUT', '/api/v1/case/escalation-ladder/D144', { steps: [{ level: 1, role: 'PARTY_WORKER', sourceRule: 'x' }] })).json().error.code).toBe('NP-VAL-0001');
+    const lad = await call(dm, 'PUT', '/api/v1/case/escalation-ladder/D144', { steps: [
+      { level: 1, role: 'OFFICE_HEAD', sourceRule: 'UP Janhit Guarantee Rules, r.4' }, { level: 2, role: 'DEPARTMENT_HEAD', sourceRule: 'UP Janhit Guarantee Rules, r.4' }, { level: 3, role: 'DISTRICT_MAGISTRATE', sourceRule: 'UP Janhit Guarantee Rules, r.4' }
+    ] });
+    expect(lad.json().steps).toHaveLength(3);
+    const late = (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', payload: { nodeId: 'SUB_A', subject: 'Ladder test', description: 'Waiting long.', complainant: { type: 'ANONYMOUS' } } })).json().id;
+    await rl.query(`UPDATE intake.grievances SET escalation_level = 1 WHERE id = $1`, [late]);
+    const oh2 = await signIn('ohead1');
+    const dh = await signIn('depthead1');
+    expect((await call(oh2, 'GET', '/api/v1/case/escalations/mine')).json().escalations.map((e: { id: string }) => e.id)).toContain(late);
+    expect((await call(dh, 'GET', '/api/v1/case/escalations/mine')).json().escalations.map((e: { id: string }) => e.id)).not.toContain(late);
+    await rl.query(`UPDATE intake.grievances SET escalation_level = 2 WHERE id = $1`, [late]);
+    expect((await call(dh, 'GET', '/api/v1/case/escalations/mine')).json().escalations.map((e: { id: string }) => e.id)).toContain(late);
+    await rl.query(`UPDATE intake.grievances SET status = 'REJECTED' WHERE id = $1`, [late]);
     await rl.end();
   });
 
