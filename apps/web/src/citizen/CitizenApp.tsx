@@ -145,6 +145,11 @@ function Shell({ session, online, onSignedOut, children }: { session: Session | 
   );
 }
 
+/** An id taken from the address bar goes into API paths only URL-encoded, so it can never change which endpoint is called. */
+function routeId(raw: string): string {
+  return encodeURIComponent(raw);
+}
+
 function Router(props: { session: Session | null | undefined; onSignedIn: () => Promise<void>; area: Area | null; setArea: (a: Area | null) => void }) {
   const [hash] = useHash();
   if (props.session === undefined) return <Loading />;
@@ -152,13 +157,13 @@ function Router(props: { session: Session | null | undefined; onSignedIn: () => 
   if (hash === 'track') return <TrackPage />;
   if (hash === 'signin') return <SignInPage {...props} next="mine" />;
   if (hash === 'mine') return props.session ? <MinePage /> : <SignInPage {...props} next="mine" />;
-  if (hash.startsWith('mine-')) return props.session ? <MineDetail id={hash.slice(5)} /> : <SignInPage {...props} next={hash} />;
+  if (hash.startsWith('mine-')) return props.session ? <MineDetail id={routeId(hash.slice(5))} /> : <SignInPage {...props} next={hash} />;
   if (hash === 'nearby') return <NearbyPage area={props.area} setArea={props.setArea} signedIn={Boolean(props.session)} />;
   if (hash === 'privacy') return <PrivacyPage signedIn={Boolean(props.session)} />;
   if (hash === 'feedback') return <FeedbackPage signedIn={Boolean(props.session)} />;
   if (hash === 'charter') return <CharterPage />;
-  if (hash.startsWith('office-')) return <OfficeCharterPage id={hash.slice(7)} />;
-  if (hash.startsWith('guide-')) return <ServiceGuidePage id={hash.slice(6)} />;
+  if (hash.startsWith('office-')) return <OfficeCharterPage id={routeId(hash.slice(7))} />;
+  if (hash.startsWith('guide-')) return <ServiceGuidePage id={routeId(hash.slice(6))} />;
   return <Home signedIn={Boolean(props.session)} />;
 }
 
