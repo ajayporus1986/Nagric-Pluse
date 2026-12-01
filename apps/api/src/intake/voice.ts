@@ -19,6 +19,7 @@ import type { App, AppDeps } from '../http/app.js';
 import { resolveActor } from '../http/actor.js';
 import { citizenLookupKey, lookupHash } from '../security/crypto.js';
 import { scrubPersonalData } from './scrub.js';
+import { takeDaily } from './limits.js';
 
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
@@ -85,6 +86,10 @@ export function registerVoiceRoutes(app: App, deps: AppDeps): void {
       if (!OPEN.includes(row.status)) throw new AppError('NP-INTAKE-0012', {});
       if (row.citizen_id === me || row.co) throw new AppError('NP-INTAKE-0011', {});
       const nullifier = lookupHash(lookupKey, 'support', `${me}|${req.params.id}`);
+      const already = await query(pools.intake, 'SELECT 1 FROM intake.supports WHERE grievance_id = $1 AND nullifier = $2', [req.params.id, nullifier]);
+      if (already.rowCount) throw new AppError('NP-INTAKE-0011', {});
+      // F97: supports per person per day are limited (policy data); the limit resets tomorrow.
+      if (!(await takeDaily(pools.intake, lookupKey, me, 'SUPPORT'))) throw new AppError('NP-RATE-0002', { limit: 'SUPPORT' });
       const ins = await query(pools.intake, 'INSERT INTO intake.supports (grievance_id, nullifier) VALUES ($1, $2) ON CONFLICT DO NOTHING', [req.params.id, nullifier]);
       if (!ins.rowCount) throw new AppError('NP-INTAKE-0011', {});
       const n = await query<{ n: number }>(pools.intake, `SELECT ${supportsOf} AS n FROM intake.grievances g WHERE g.id = $1`, [req.params.id]);

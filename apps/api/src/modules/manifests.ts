@@ -424,6 +424,15 @@ const RAW: unknown[] = [
         invariant: true,
         auditedActions: ['update'],
         defaultGrants: { DATA_PROTECTION_OFFICER: ['view', 'update'], PLATFORM_OPERATOR: ['view', 'update'], OBSERVER: ['view'] }
+      },
+      {
+        // F116: the intermediary grievance / compliance desk: legal orders with citation and deadline.
+        code: 'consent.compliance',
+        name: { en: 'Legal orders and compliance', hi: 'कानूनी आदेश और अनुपालन' },
+        actions: ['view', 'update'],
+        invariant: true,
+        auditedActions: ['view', 'update'],
+        defaultGrants: { DATA_PROTECTION_OFFICER: ['view', 'update'], PLATFORM_OPERATOR: ['view'], OBSERVER: ['view'] }
       }
     ]
   },

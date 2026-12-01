@@ -38,8 +38,9 @@ import { authOf, rolesOf } from '../http/app.js';
 import { citizenCookieName, csrfValid, loadCitizenSession, type CitizenAuthContext } from '../citizen/sessions.js';
 import { bucketKey, dbRateLimit } from './rate-limit.js';
 import { complainantSchema } from '@np/shared';
-import { decryptField, encryptField, sha256 } from '../security/crypto.js';
+import { citizenLookupKey, decryptField, encryptField, sha256 } from '../security/crypto.js';
 import { scrubPersonalData } from './scrub.js';
+import { takeDaily, verifyPow } from './limits.js';
 
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
@@ -95,6 +96,7 @@ const TRANSITIONS: Record<string, readonly string[]> = {
 
 export function registerIntakeRoutes(app: App, deps: AppDeps): void {
   const { pools, policy, cfg, ring } = deps;
+  const volumeKey = citizenLookupKey(cfg.CITIZEN_LOOKUP_KEY, ring);
   const cookieName = citizenCookieName(cfg.COOKIE_SECURE);
   const times = { idleMinutes: cfg.CITIZEN_SESSION_IDLE_MINUTES, absoluteHours: cfg.CITIZEN_SESSION_ABSOLUTE_HOURS };
 
@@ -160,7 +162,12 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
         }
       }
 
+      // F97: anonymous filing carries a small proof of work (a named citizen's own complaint never does).
+      if (anonymous) await verifyPow(deps, req.headers['x-pow']);
       await dbRateLimit(pools.intake, bucketKey('intake-file-ip', req.ip), 20, 3600);
+      // F97: sharing with neighbours is limited per person per day; over the limit the complaint is filed, just not shared.
+      const shareWithheld = b.shareable && !(await takeDaily(pools.intake, volumeKey, citizenId ?? `ip:${req.ip}`, 'SHARE'));
+      const shareable = b.shareable && !shareWithheld;
       const scrub = scrubPersonalData(b.description);
       const receiptSecret = anonymous ? randomBytes(32).toString('base64url') : null;
 
@@ -210,7 +217,7 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
             b.complainant.frictionReport ? JSON.stringify(b.complainant.frictionReport) : null,
             b.subject, b.description, b.locale, b.subtype, slaDays,
             anonymous ? null : req.ip, // F03: no IP kept for an anonymous filing
-            receiptSecret ? sha256(receiptSecret) : null, scrub.scrubbed, b.areaUnsure, b.shareable,
+            receiptSecret ? sha256(receiptSecret) : null, scrub.scrubbed, b.areaUnsure, shareable,
             b.location?.lat ?? null, b.location?.lng ?? null, b.localityId ?? null
           ]
         );
@@ -234,7 +241,8 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
           // Shown once. Only its hash is stored, so it cannot be recovered later.
           ...(receiptSecret ? { receiptSecret } : {}),
           // Personal data found in the description (masked in the shared summary); the client warns the filer.
-          personalDataFound: scrub.found
+          personalDataFound: scrub.found,
+          ...(shareWithheld ? { shareWithheld: true } : {})
         };
         if (keyHash) {
           await c.query('UPDATE intake.idempotency SET response_enc = $2 WHERE key_hash = $1', [keyHash, encryptField(ring, JSON.stringify(response), keyAad(keyHash))]);

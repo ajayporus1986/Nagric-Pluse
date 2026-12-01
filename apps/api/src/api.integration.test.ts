@@ -32,6 +32,7 @@ import {
 import { keyIdOf } from './audit/checkpoint.js';
 import type { OtpSender } from './citizen/otp-sender.js';
 import { dispatchNotifications, enqueueNotifications, inQuietHours } from './notify/jobs.js';
+import { solvePow } from './intake/limits.js';
 import { CapturingSms } from './notify/sms.js';
 
 /** Test-only OTP sender: records the last code per mobile instead of sending an SMS. */
@@ -158,7 +159,12 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
       ('IN', NULL, 'NATION', NULL, 'India', 'भारत'), ('UP', 'IN', 'STATE', '9', 'Uttar Pradesh', 'उत्तर प्रदेश'),
       ('D144', 'UP', 'DISTRICT', '144', 'Gautam Buddha Nagar', 'गौतम बुद्ध नगर'),
       ('SUB_A', 'D144', 'SUBDISTRICT', NULL, 'Tehsil A', 'तहसील ए'), ('SUB_B', 'D144', 'SUBDISTRICT', NULL, 'Tehsil B', 'तहसील बी')`);
+    // F97 proof of work is exercised in its own test; elsewhere anonymous filing runs without it.
+    await owner.query(`UPDATE platform.volume_limits SET value = 0 WHERE code = 'ANON_POW'`);
     for (const g of ['gov1', 'gov2', 'gov3']) await seedUser(owner, g, [['REALM_GOVERNOR', 'D144']]);
+    await seedUser(owner, 'natgov1', [['REALM_GOVERNOR', 'IN']]);
+    await seedUser(owner, 'natgov2', [['REALM_GOVERNOR', 'IN']]);
+    await seedUser(owner, 'natgov3', [['REALM_GOVERNOR', 'IN']]);
     await seedUser(owner, 'sre1', [['PLATFORM_OPERATOR', 'D144']]);
     await seedUser(owner, 'obs1', [['OBSERVER', 'D144']]);
     await seedUser(owner, 'clerk1', [['OFFICER', 'SUB_A']]);
@@ -178,7 +184,9 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
       DATABASE_URL_CITIZEN: roleUrl('citizen'), DATABASE_URL_ORG: roleUrl('org'), DATABASE_URL_INTAKE: roleUrl('intake'), DATABASE_URL_CASE: roleUrl('case'),
       DATABASE_URL_ACCOUNTABILITY: roleUrl('accountability'), DATABASE_URL_MEDIA: roleUrl('media'), DATABASE_URL_NOTIFY: roleUrl('notify'), DATABASE_URL_CONSENT: roleUrl('consent'), DATABASE_URL_APPEAL: roleUrl('appeal'),
       FIELD_ENCRYPTION_KEYS: `v1:${ring.keys.get('v1')!.toString('base64')}`, FIELD_ENCRYPTION_ACTIVE_KEY: 'v1',
-      MEDIA_DIR: mkdtempSync(path.join(tmpdir(), 'np-media-'))
+      MEDIA_DIR: mkdtempSync(path.join(tmpdir(), 'np-media-')),
+      // The suite sends thousands of requests from one address within a minute; per-feature limits are tested explicitly.
+      RATE_LIMIT_PER_IP_PER_MIN: '100000'
     });
     const log = createLogger('api-test', cfg.LOG_LEVEL);
     pools = createPools(cfg, log);
@@ -1516,6 +1524,95 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     await rl.query(`UPDATE intake.grievances SET escalation_level = 2 WHERE id = $1`, [late]);
     expect((await call(dh, 'GET', '/api/v1/case/escalations/mine')).json().escalations.map((e: { id: string }) => e.id)).toContain(late);
     await rl.query(`UPDATE intake.grievances SET status = 'REJECTED' WHERE id = $1`, [late]);
+    await rl.end();
+  });
+
+  it('F97 limits and proof of work, F116 compliance desk, F117 data trust charter', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits`);
+    await rl.query(`DELETE FROM intake.rate_limits`);
+    await rl.query(`DELETE FROM citizen.rate_limits`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL`);
+    async function citizenSession(mobile: string) {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp: otpSender.sent.get(`+91${mobile}`)! } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    }
+
+    // F97 proof of work for anonymous filing (difficulty is policy data).
+    await rl.query(`UPDATE platform.volume_limits SET value = 8 WHERE code = 'ANON_POW'`);
+    const anon = (headers: Record<string, string> = {}) => app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers, payload: { nodeId: 'SUB_A', subject: 'PoW test', description: 'Anonymous filing with proof of work.', complainant: { type: 'ANONYMOUS' } } });
+    expect((await anon()).json().error.code).toBe('NP-INTAKE-0017');
+    const pow = (await app.inject({ method: 'GET', url: '/api/v1/public/pow' })).json();
+    expect(pow.bits).toBe(8);
+    const solved = `${pow.challenge}:${solvePow(pow.challenge, 8)}`;
+    expect((await anon({ 'x-pow': `${pow.challenge}:999999999` })).json().error.code).toBe('NP-INTAKE-0017'); // wrong nonce (almost surely)
+    expect((await anon({ 'x-pow': solved })).statusCode).toBe(201);
+    expect((await anon({ 'x-pow': solved })).json().error.code).toBe('NP-INTAKE-0017'); // single use
+    // A named citizen's own complaint never needs it.
+    const me = await citizenSession('9123457001');
+    expect((await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers: me, payload: { nodeId: 'SUB_A', subject: 'Named', description: 'No proof of work needed.', complainant: { type: 'CITIZEN' } } })).statusCode).toBe(201);
+    await rl.query(`UPDATE platform.volume_limits SET value = 0 WHERE code = 'ANON_POW'`);
+
+    // F97 daily limits: sharing over the limit files the complaint but does not share it; supports stop for the day.
+    await rl.query(`UPDATE platform.volume_limits SET value = 1 WHERE code IN ('SHARE', 'SUPPORT')`);
+    const share = () => app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers: me, payload: { nodeId: 'SUB_A', subject: 'Shared problem', description: 'Neighbours should see.', shareable: true, complainant: { type: 'CITIZEN' } } });
+    const s1 = (await share()).json();
+    const s2 = (await share()).json();
+    expect(s1.shareWithheld).toBeUndefined();
+    expect(s2.shareWithheld).toBe(true);
+    const other = await citizenSession('9123457002');
+    expect((await app.inject({ method: 'POST', url: `/api/v1/intake/grievances/${s1.id}/support`, headers: other })).statusCode).toBe(200);
+    const third = (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', headers: other, payload: { nodeId: 'SUB_A', subject: 'Another', description: 'Shared too.', shareable: true, complainant: { type: 'CITIZEN' } } })).json();
+    const fourthCitizen = await citizenSession('9123457003');
+    void fourthCitizen;
+    expect((await app.inject({ method: 'POST', url: `/api/v1/intake/grievances/${third.id}/support`, headers: me })).statusCode).toBe(200); // me: first support today
+    await rl.query(`UPDATE intake.grievances SET shareable = true WHERE id = $1`, [s2.id]);
+    expect((await app.inject({ method: 'POST', url: `/api/v1/intake/grievances/${s2.id}/support`, headers: other })).json().error.code).toBe('NP-RATE-0002');
+    await rl.query(`UPDATE platform.volume_limits SET value = 50 WHERE code = 'SUPPORT'`);
+    await rl.query(`UPDATE platform.volume_limits SET value = 10 WHERE code = 'SHARE'`);
+
+    // F97 limits change only by a national quorum (policy data).
+    const n1 = await signIn('natgov1');
+    const n2 = await signIn('natgov2');
+    const n3 = await signIn('natgov3');
+    // The national level needs a larger quorum: every other national governor approves.
+    const approveAll = async (id: string) => {
+      const a = await call(n2, 'POST', `/api/v1/change-requests/${id}/votes`, { verdict: 'APPROVE' });
+      return a.json().status === 'APPLIED' ? a : call(n3, 'POST', `/api/v1/change-requests/${id}/votes`, { verdict: 'APPROVE' });
+    };
+    expect((await call(n1, 'POST', '/api/v1/change-requests', { nodeId: 'D144', kind: 'VOLUME_LIMIT_SET', payload: { code: 'SUPPORT', value: 20 }, reason: 'x' })).json().error.code).toBe('NP-VAL-0001');
+    const vl = await call(n1, 'POST', '/api/v1/change-requests', { nodeId: 'IN', kind: 'VOLUME_LIMIT_SET', payload: { code: 'SUPPORT', value: 20 }, reason: 'reduce bot pressure' });
+    expect(vl.statusCode, vl.body).toBe(201);
+    expect((await approveAll(vl.json().id)).json().status).toBe('APPLIED');
+    expect((await rl.query(`SELECT value FROM platform.volume_limits WHERE code = 'SUPPORT'`)).rows[0].value).toBe(20);
+
+    // F117 charter: public, versioned, changed only by the national quorum.
+    expect((await app.inject({ method: 'GET', url: '/api/v1/public/data-trust-charter' })).json().current).toMatchObject({ version: 1, textEn: expect.stringContaining('No sale') });
+    const text = { textEn: 'Version 2. ' + 'Personal data is never sold and never used for campaign targeting. '.repeat(3), textHi: 'संस्करण 2। ' + 'व्यक्तिगत डेटा कभी बेचा नहीं जाता और अभियान लक्ष्यीकरण में उपयोग नहीं होता। '.repeat(3) };
+    const g1 = await signIn('gov1');
+    expect((await call(g1, 'POST', '/api/v1/change-requests', { nodeId: 'D144', kind: 'CHARTER_PUBLISH', payload: text, reason: 'x' })).json().error.code).toBe('NP-VAL-0001');
+    const ch = await call(n1, 'POST', '/api/v1/change-requests', { nodeId: 'IN', kind: 'CHARTER_PUBLISH', payload: text, reason: 'council resolution 2026/4' });
+    expect((await approveAll(ch.json().id)).json().status).toBe('APPLIED');
+    const charter = (await app.inject({ method: 'GET', url: '/api/v1/public/data-trust-charter' })).json();
+    expect(charter.current.version).toBe(2);
+    expect(charter.history).toEqual([expect.objectContaining({ version: 1 })]);
+
+    // F116 compliance desk: orders with citation and deadline, outcome once, public monthly counts.
+    const dpo = await signIn('dpo1');
+    const dm = await signIn('dm1');
+    const order = { kind: 'TAKEDOWN', issuingAuthority: 'District Magistrate, Example', legalBasis: 'IT Act 2000 s.79(3)(b); IT Rules 2021 r.3(1)(d)', referenceNo: 'DM/2026/88', targetRef: 'public problem title P5', receivedAt: '2026-12-01T05:00:00Z', dueAt: '2026-12-02T17:00:00Z' };
+    expect((await call(dm, 'POST', '/api/v1/compliance/orders?nodeId=D144', order)).json().error.code).toBe('NP-POL-0001');
+    const o = await call(dpo, 'POST', '/api/v1/compliance/orders?nodeId=D144', order);
+    expect(o.statusCode, o.body).toBe(201);
+    expect((await call(dpo, 'GET', '/api/v1/compliance/orders?nodeId=D144&status=RECEIVED')).json().orders[0]).toMatchObject({ id: o.json().id, referenceNo: 'DM/2026/88' });
+    expect((await call(dpo, 'POST', `/api/v1/compliance/orders/${o.json().id}/outcome?nodeId=D144`, { status: 'COMPLIED', actionNote: 'Title hidden from public listing.' })).statusCode).toBe(200);
+    expect((await call(dpo, 'POST', `/api/v1/compliance/orders/${o.json().id}/outcome?nodeId=D144`, { status: 'REJECTED', actionNote: 'again' })).json().error.code).toBe('NP-CONSENT-0009');
+    const rep = (await app.inject({ method: 'GET', url: '/api/v1/public/compliance-report?month=2026-12' })).json();
+    expect(rep.rows).toEqual([{ kind: 'TAKEDOWN', status: 'COMPLIED', count: 1, decidedOnTime: 1 }]);
+    expect(JSON.stringify(rep)).not.toContain('DM/2026/88');
+    await rl.query(`DELETE FROM iam.rate_limits`);
     await rl.end();
   });
 

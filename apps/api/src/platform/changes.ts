@@ -56,6 +56,10 @@ export const PAYLOADS = {
   // F96: a locality (mohalla, tola, colony, hamlet, sector) under the ward or village the request is raised at.
   LOCALITY_ADD: z.object({ kind: z.enum(['MOHALLA', 'TOLA', 'COLONY', 'HAMLET', 'SECTOR', 'OTHER']), nameEn: z.string().trim().min(1).max(200), nameHi: z.string().trim().min(1).max(200) }).strict(),
   // F81: a unit present in the LGD directory but missing from the tree, added under the node the request is raised at.
+  // F117: a new version of the data trust charter. Raised only at the national node (the national council's quorum).
+  CHARTER_PUBLISH: z.object({ textEn: z.string().trim().min(100).max(30000), textHi: z.string().trim().min(100).max(30000) }).strict(),
+  // F97: a volume limit or proof-of-work difficulty, as policy data. National node only.
+  VOLUME_LIMIT_SET: z.object({ code: z.string().regex(/^[A-Z][A-Z_]{2,40}$/), value: z.number().int().min(0).max(1000) }).strict(),
   SCOPE_NODE_ADD: z.object({
     id: z.string().regex(/^[A-Za-z0-9_]{1,64}$/), level: z.enum(['SUBDISTRICT', 'BLOCK', 'URBAN_BODY', 'AUTHORITY', 'WARD', 'VILLAGE']),
     lgdCode: z.string().regex(/^[0-9]{1,12}$/).nullable(), nameEn: z.string().trim().min(1).max(200), nameHi: z.string().trim().min(1).max(200)
@@ -267,6 +271,19 @@ export async function validateChange(db: pg.PoolClient, state: PolicyState, kind
       const dup = await db.query('SELECT 1 FROM registry.localities WHERE node_id = $1 AND lower(name_en) = lower($2)', [nodeId, p.nameEn]);
       if (dup.rowCount) throw new AppError('NP-CR-0005', {});
       targetKey = `LOCALITY_ADD:${nodeId}:${p.nameEn.toLowerCase()}`;
+      break;
+    }
+    case 'CHARTER_PUBLISH':
+    case 'VOLUME_LIMIT_SET': {
+      if (node.level !== 'NATION') throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'nodeId', message: 'raised at the national node only' }] });
+      if (kind === 'VOLUME_LIMIT_SET') {
+        const p = payload as z.infer<typeof PAYLOADS.VOLUME_LIMIT_SET>;
+        const cur = await db.query<{ value: number; unit: string }>('SELECT value, unit FROM platform.volume_limits WHERE code = $1', [p.code]);
+        if (!cur.rows[0]) throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'payload.code', message: 'unknown limit' }] });
+        if (cur.rows[0].unit === 'BITS' && p.value > 24) throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'payload.value', message: 'at most 24 bits (must stay usable on basic phones)' }] });
+        if (cur.rows[0].value === p.value) throw new AppError('NP-CR-0005', {});
+        targetKey = `VOLUME_LIMIT_SET:${p.code}`;
+      } else targetKey = 'CHARTER_PUBLISH';
       break;
     }
     case 'SCOPE_NODE_ADD': {
@@ -501,6 +518,16 @@ export async function applyChange(
     case 'LOCALITY_ADD': {
       const cp = cr.payload as unknown as { kind: string; nameEn: string; nameHi: string };
       await c.query('INSERT INTO registry.localities (node_id, kind, name_en, name_hi, change_request_id) VALUES ($1,$2,$3,$4,$5)', [n, cp.kind, cp.nameEn, cp.nameHi, cr.id]);
+      return {};
+    }
+    case 'CHARTER_PUBLISH': {
+      const cp = cr.payload as unknown as { textEn: string; textHi: string };
+      await c.query('INSERT INTO platform.charter_versions (version, text_en, text_hi, change_request_id) SELECT coalesce(max(version), 0) + 1, $1, $2, $3 FROM platform.charter_versions', [cp.textEn, cp.textHi, cr.id]);
+      return {};
+    }
+    case 'VOLUME_LIMIT_SET': {
+      const cp = cr.payload as unknown as { code: string; value: number };
+      await c.query('UPDATE platform.volume_limits SET value = $2 WHERE code = $1', [cp.code, cp.value]);
       return {};
     }
     case 'SCOPE_NODE_ADD': {

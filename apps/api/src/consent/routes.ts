@@ -372,4 +372,99 @@ export function registerConsentRoutes(app: App, deps: AppDeps): void {
       return { ok: true };
     }
   );
+
+  // ----- F116 compliance desk -------------------------------------------------
+  const nodeQ = z.object({ nodeId: z.string().regex(/^[A-Za-z0-9_]{1,64}$/) });
+  app.post(
+    '/api/v1/compliance/orders',
+    {
+      config: { access: { kind: 'feature', feature: 'consent.compliance', action: 'update', node: (req) => (req.query as { nodeId: string }).nodeId } },
+      schema: {
+        querystring: nodeQ.strict(),
+        body: z.object({
+          kind: z.enum(['TAKEDOWN', 'INFORMATION', 'BLOCKING', 'PRESERVATION']), issuingAuthority: z.string().trim().min(3).max(300),
+          legalBasis: z.string().trim().min(3).max(500), referenceNo: z.string().trim().min(1).max(200), targetRef: z.string().trim().min(1).max(500),
+          receivedAt: z.string().datetime(), dueAt: z.string().datetime(), gag: z.boolean().default(false)
+        }).strict()
+      }
+    },
+    async (req, reply) => {
+      const auth = req.auth!;
+      const b = req.body;
+      if (new Date(b.dueAt) <= new Date(b.receivedAt)) throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'dueAt', message: 'after receipt' }] });
+      const id = await withTx(pools.consent, async (c) => {
+        const ch = await c.query<{ v: number }>('SELECT max(version) AS v FROM platform.charter_versions');
+        const r = await c.query<{ id: string }>(
+          `INSERT INTO consent.legal_orders (kind, issuing_authority, legal_basis, reference_no, target_ref, received_at, due_at, gag, charter_version, recorded_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+          [b.kind, b.issuingAuthority, b.legalBasis, b.referenceNo, b.targetRef, b.receivedAt, b.dueAt, b.gag, ch.rows[0]!.v, auth.userId]
+        );
+        await writeAudit(c, 'consent', { action: 'compliance.order.recorded', actorId: auth.userId, featureCode: 'consent.compliance', targetType: 'legal_order', targetId: r.rows[0]!.id, ip: req.ip, detail: { kind: b.kind, referenceNo: b.referenceNo } });
+        return r.rows[0]!.id;
+      });
+      void reply.status(201);
+      return { id };
+    }
+  );
+  app.get(
+    '/api/v1/compliance/orders',
+    {
+      config: { access: { kind: 'feature', feature: 'consent.compliance', action: 'view', node: (req) => (req.query as { nodeId: string }).nodeId } },
+      schema: { querystring: nodeQ.extend({ status: z.enum(['RECEIVED', 'COMPLIED', 'PARTLY_COMPLIED', 'CHALLENGED', 'REJECTED']).optional() }).strict() }
+    },
+    async (req) => {
+      const r = await query<{ id: string; kind: string; issuing_authority: string; legal_basis: string; reference_no: string; target_ref: string; received_at: string; due_at: string; gag: boolean; status: string; action_note: string | null; counter_notice: string | null; decided_at: string | null }>(
+        pools.consent,
+        `SELECT id, kind, issuing_authority, legal_basis, reference_no, target_ref, received_at, due_at, gag, status, action_note, counter_notice, decided_at
+           FROM consent.legal_orders WHERE ($1::text IS NULL OR status = $1) ORDER BY (status = 'RECEIVED') DESC, due_at LIMIT 500`,
+        [req.query.status ?? null]
+      );
+      return {
+        orders: r.rows.map((o) => ({
+          id: o.id, kind: o.kind, issuingAuthority: o.issuing_authority, legalBasis: o.legal_basis, referenceNo: o.reference_no, targetRef: o.target_ref,
+          receivedAt: o.received_at, dueAt: o.due_at, gag: o.gag, status: o.status, actionNote: o.action_note, counterNotice: o.counter_notice, decidedAt: o.decided_at,
+          overdue: o.status === 'RECEIVED' && new Date(o.due_at).getTime() < Date.now()
+        }))
+      };
+    }
+  );
+  app.post(
+    '/api/v1/compliance/orders/:id/outcome',
+    {
+      config: { access: { kind: 'feature', feature: 'consent.compliance', action: 'update', node: (req) => (req.query as { nodeId: string }).nodeId } },
+      schema: {
+        params: uuidParam, querystring: nodeQ.strict(),
+        body: z.object({ status: z.enum(['COMPLIED', 'PARTLY_COMPLIED', 'CHALLENGED', 'REJECTED']), actionNote: z.string().trim().min(3).max(4000), counterNotice: z.string().trim().max(4000).optional() }).strict()
+      }
+    },
+    async (req) => {
+      const auth = req.auth!;
+      await withTx(pools.consent, async (c) => {
+        const u = await c.query(
+          "UPDATE consent.legal_orders SET status = $2, action_note = $3, counter_notice = $4, decided_by = $5, decided_at = now() WHERE id = $1 AND status = 'RECEIVED' RETURNING id",
+          [req.params.id, req.body.status, req.body.actionNote, req.body.counterNotice ?? null, auth.userId]
+        );
+        if (!u.rowCount) {
+          const e = await c.query('SELECT 1 FROM consent.legal_orders WHERE id = $1', [req.params.id]);
+          throw new AppError(e.rowCount ? 'NP-CONSENT-0009' : 'NP-CONSENT-0008', {});
+        }
+        await writeAudit(c, 'consent', { action: 'compliance.order.outcome', actorId: auth.userId, featureCode: 'consent.compliance', targetType: 'legal_order', targetId: req.params.id, ip: req.ip, detail: { status: req.body.status } });
+      });
+      return { ok: true };
+    }
+  );
+  // Public monthly compliance report: counts only, never targets or references.
+  app.get(
+    '/api/v1/public/compliance-report',
+    { config: { access: { kind: 'public' } }, schema: { querystring: z.object({ month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/) }).strict() } },
+    async (req) => {
+      const r = await query<{ kind: string; status: string; n: number; on_time: number }>(
+        pools.consent,
+        `SELECT kind, status, count(*)::int AS n, count(*) FILTER (WHERE decided_at IS NOT NULL AND decided_at <= due_at)::int AS on_time
+           FROM consent.legal_orders WHERE to_char(received_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM') = $1 GROUP BY kind, status ORDER BY kind, status`,
+        [req.query.month]
+      );
+      return { month: req.query.month, rows: r.rows.map((x) => ({ kind: x.kind, status: x.status, count: x.n, decidedOnTime: x.on_time })) };
+    }
+  );
 }

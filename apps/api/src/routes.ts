@@ -25,6 +25,7 @@ import { registerRegistryPhase5Routes } from './registry/phase5.js';
 import { registerLgdRoutes } from './platform/lgd.js';
 import { registerIamPhase5Routes } from './iam/phase5.js';
 import { registerLadderRoutes } from './case/ladder.js';
+import { registerLimitRoutes } from './intake/limits.js';
 
 export function registerRoutes(app: App, deps: AppDeps): void {
   registerSystemRoutes(app, deps);
@@ -49,4 +50,5 @@ export function registerRoutes(app: App, deps: AppDeps): void {
   registerLgdRoutes(app, deps);
   registerIamPhase5Routes(app, deps);
   registerLadderRoutes(app, deps);
+  registerLimitRoutes(app, deps);
 }

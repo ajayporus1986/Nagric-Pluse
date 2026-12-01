@@ -77,6 +77,7 @@ export const ERRORS = {
 
   // ---- Rate limiting (RATE) -----------------------------------------------
   'NP-RATE-0001': { http: 429, level: 'warn', en: 'Too many attempts. Please wait and try again.', hi: 'बहुत अधिक प्रयास। कृपया प्रतीक्षा करें।' },
+  'NP-RATE-0002': { http: 429, level: 'info', en: 'You have reached today\'s limit for this. You can do it again tomorrow.', hi: 'आप आज की सीमा तक पहुँच गए हैं। कल फिर से कर सकते हैं।' },
 
   // ---- Policy / Lego controls (POL) ---------------------------------------
   'NP-POL-0001': { http: 403, level: 'warn', en: 'You do not have permission for this action here.', hi: 'आपको यहाँ इस कार्य की अनुमति नहीं है।' },
@@ -144,6 +145,7 @@ export const ERRORS = {
   'NP-INTAKE-0014': { http: 409, level: 'info', en: 'The deadline cannot be paused or resumed in the complaint\'s current state.', hi: 'शिकायत की वर्तमान स्थिति में समय-सीमा रोकी या फिर से शुरू नहीं की जा सकती।' },
   'NP-INTAKE-0015': { http: 403, level: 'info', en: 'The citizen has withdrawn consent to be contacted by offices.', hi: 'नागरिक ने कार्यालयों द्वारा संपर्क की सहमति वापस ले ली है।' },
   'NP-INTAKE-0016': { http: 400, level: 'info', en: 'That locality is not in the chosen area.', hi: 'यह मोहल्ला/कॉलोनी चुने गए क्षेत्र में नहीं है।' },
+  'NP-INTAKE-0017': { http: 400, level: 'info', en: 'The security check did not complete. Please submit again.', hi: 'सुरक्षा जाँच पूरी नहीं हुई। कृपया फिर से जमा करें।' },
 
   // ---- Case engine (CASE) ----------------------------------------------------
   'NP-CASE-0001': { http: 404, level: 'info', en: 'Case not found.', hi: 'मामला नहीं मिला।' },
@@ -207,6 +209,8 @@ export const ERRORS = {
   'NP-CONSENT-0004': { http: 409, level: 'info', en: 'This request has already been decided.', hi: 'इस अनुरोध पर पहले ही निर्णय हो चुका है।' },
   'NP-CONSENT-0005': { http: 409, level: 'info', en: 'You already have an open request of this kind.', hi: 'इस प्रकार का आपका एक अनुरोध पहले से खुला है।' },
   'NP-CONSENT-0007': { http: 404, level: 'info', en: 'Complaint about the platform not found.', hi: 'प्लेटफ़ॉर्म संबंधी शिकायत नहीं मिली।' },
+  'NP-CONSENT-0008': { http: 404, level: 'info', en: 'Legal order not found.', hi: 'कानूनी आदेश नहीं मिला।' },
+  'NP-CONSENT-0009': { http: 409, level: 'info', en: 'This legal order already has a recorded outcome.', hi: 'इस कानूनी आदेश का परिणाम पहले ही दर्ज है।' },
   'NP-CONSENT-0006': { http: 400, level: 'info', en: 'That notice version is not the current one. Reload the page and read the latest notice.', hi: 'यह सूचना संस्करण वर्तमान नहीं है। पृष्ठ दोबारा खोलें और नवीनतम सूचना पढ़ें।' },
 
   // ---- Statutory appeals (APPEAL) -----------------------------------------
