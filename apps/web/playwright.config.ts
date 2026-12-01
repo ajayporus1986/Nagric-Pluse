@@ -15,7 +15,7 @@ export default defineConfig({
   globalSetup: './e2e/global-setup.ts',
   globalTeardown: './e2e/global-teardown.ts',
   use: {
-    baseURL: 'http://localhost:4173',
+    baseURL: `http://localhost:${process.env.E2E_WEB_PORT ?? '4173'}`,
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure'
   }

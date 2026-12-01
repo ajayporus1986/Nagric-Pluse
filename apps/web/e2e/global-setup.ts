@@ -15,7 +15,10 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../../..');
 const apiDist = path.join(root, 'apps/api/dist');
 export const TMP = path.join(here, '.tmp');
-const DB = 'np_e2e';
+// Overridable so several checkouts can run browser tests on one machine at once.
+const DB = process.env.E2E_DB ?? 'np_e2e';
+const API_PORT = process.env.E2E_API_PORT ?? '8080';
+const WEB_PORT = process.env.E2E_WEB_PORT ?? '4173';
 
 /** Waits until `url` answers 200 or the timeout expires. */
 async function waitFor(url: string, ms = 30_000): Promise<void> {
@@ -90,7 +93,7 @@ export default async function globalSetup(): Promise<void> {
   // 5. Start API, worker and the web preview.
   const common = {
     MEDIA_DIR: path.join(os.tmpdir(), `np-e2e-media-${process.pid}`),
-    ...process.env, NODE_ENV: 'test', LOG_LEVEL: 'debug', PORT: '8080', PUBLIC_ORIGIN: 'http://localhost:4173', COOKIE_SECURE: 'false',
+    ...process.env, NODE_ENV: 'test', LOG_LEVEL: 'debug', PORT: API_PORT, PUBLIC_ORIGIN: `http://localhost:${WEB_PORT}`, API_URL: `http://127.0.0.1:${API_PORT}`, COOKIE_SECURE: 'false',
     FIELD_ENCRYPTION_KEYS: `v1:${randomBytes(32).toString('base64')}`, FIELD_ENCRYPTION_ACTIVE_KEY: 'v1',
     DATABASE_URL_PLATFORM: urls.platform, DATABASE_URL_IAM: urls.iam, DATABASE_URL_AUDIT: urls.audit, DATABASE_URL_AUDIT_RELAY: urls.relay, DATABASE_URL_REGISTRY: urls.registry,
     DATABASE_URL_CITIZEN: urls.citizen, DATABASE_URL_ORG: urls.org, DATABASE_URL_INTAKE: urls.intake, DATABASE_URL_CASE: urls.case, DATABASE_URL_ACCOUNTABILITY: urls.accountability, DATABASE_URL_MEDIA: urls.media, DATABASE_URL_NOTIFY: urls.notify, DATABASE_URL_CONSENT: urls.consent, DATABASE_URL_APPEAL: urls.appeal, DATABASE_URL_AI: urls.ai, DATABASE_URL_INTEG: urls.integ, SMS_PROVIDER: 'console',
@@ -105,9 +108,9 @@ export default async function globalSetup(): Promise<void> {
   const pids = [
     start('api', 'node', [path.join(apiDist, 'server.js')], root),
     start('worker', 'node', [path.join(apiDist, 'worker/main.js')], root),
-    start('web', 'pnpm', ['exec', 'vite', 'preview'], path.resolve(here, '..'))
+    start('web', 'pnpm', ['exec', 'vite', 'preview', '--port', WEB_PORT, '--strictPort'], path.resolve(here, '..'))
   ];
   writeFileSync(path.join(TMP, 'state.json'), JSON.stringify({ pids, otps, adminUrl, db: DB }));
-  await waitFor('http://127.0.0.1:8080/readyz');
-  await waitFor('http://localhost:4173/');
+  await waitFor(`http://127.0.0.1:${API_PORT}/readyz`);
+  await waitFor(`http://localhost:${WEB_PORT}/`);
 }
