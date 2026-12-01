@@ -26,6 +26,7 @@ export interface Pools {
   notify: pg.Pool;
   consent: pg.Pool;
   appeal: pg.Pool;
+  ai: pg.Pool;
 }
 
 /** Creates one pool with safe defaults and error logging. */
@@ -62,13 +63,14 @@ export function createPools(cfg: Config, log: Logger): Pools {
     media: makePool('media', cfg.db.media, cfg, log),
     notify: makePool('notify', cfg.db.notify, cfg, log),
     consent: makePool('consent', cfg.db.consent, cfg, log),
-    appeal: makePool('appeal', cfg.db.appeal, cfg, log)
+    appeal: makePool('appeal', cfg.db.appeal, cfg, log),
+    ai: makePool('ai', cfg.db.ai, cfg, log)
   };
 }
 
 /** Closes all pools; used on graceful shutdown. */
 export async function closePools(p: Pools): Promise<void> {
-  await Promise.allSettled([p.platform.end(), p.iam.end(), p.audit.end(), p.registry.end(), p.citizen.end(), p.org.end(), p.intake.end(), p.case.end(), p.accountability.end()]);
+  await Promise.allSettled([p.platform.end(), p.iam.end(), p.audit.end(), p.registry.end(), p.citizen.end(), p.org.end(), p.intake.end(), p.case.end(), p.accountability.end(), p.media.end(), p.notify.end(), p.consent.end(), p.appeal.end(), p.ai.end()]);
 }
 
 /**

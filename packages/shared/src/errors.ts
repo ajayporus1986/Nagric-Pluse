@@ -224,6 +224,12 @@ export const ERRORS = {
   'NP-APPEAL-0008': { http: 400, level: 'info', en: 'A second appeal needs a decided or overdue first appeal.', hi: 'दूसरी अपील के लिए पहली अपील का निर्णय या उसकी समय-सीमा बीतना आवश्यक है।' },
   'NP-APPEAL-0009': { http: 400, level: 'info', en: 'No appeal rules are loaded for this service. The district must load them before appeals can be filed.', hi: 'इस सेवा के लिए अपील नियम लोड नहीं हैं। अपील से पहले ज़िले को नियम लोड करने होंगे।' },
 
+  // ---- AI gateway (AI) -----------------------------------------------------
+  'NP-AI-0001': { http: 409, level: 'info', en: 'This AI feature is switched off for this area.', hi: 'यह एआई सुविधा इस क्षेत्र में बंद है।' },
+  'NP-AI-0002': { http: 502, level: 'warn', en: 'The AI model did not answer. Please carry on without it.', hi: 'एआई मॉडल ने उत्तर नहीं दिया। कृपया इसके बिना आगे बढ़ें।' },
+  'NP-AI-0003': { http: 500, level: 'error', en: 'The AI model is not set up correctly on the server (address not allowed or key missing).', hi: 'सर्वर पर एआई मॉडल सही ढंग से सेट नहीं है (पता अनुमत नहीं या कुंजी नहीं)।' },
+  'NP-AI-0004': { http: 400, level: 'info', en: 'This AI feature needs different input.', hi: 'इस एआई सुविधा को अलग इनपुट चाहिए।' },
+
   // ---- Client-side (CLIENT) — reported by the web app ---------------------
   'NP-CLIENT-0001': { http: 0, level: 'warn', en: 'The server could not be reached. Check your connection.', hi: 'सर्वर से संपर्क नहीं हो सका। कनेक्शन जाँचें।' },
   'NP-CLIENT-0002': { http: 0, level: 'error', en: 'Something went wrong on this page.', hi: 'इस पृष्ठ पर कुछ गड़बड़ हुई।' },

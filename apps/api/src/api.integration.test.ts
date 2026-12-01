@@ -143,7 +143,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     for (const [suffix, group] of [
       ['platform', 'np_platform_rw'], ['iam', 'np_iam_rw'], ['audit', 'np_audit_reader'], ['relay', 'np_audit_relay'],
       ['registry', 'np_registry_rw'], ['citizen', 'np_citizen_rw'], ['org', 'np_org_rw'], ['intake', 'np_intake_rw'], ['case', 'np_case_rw'],
-      ['accountability', 'np_accountability_rw'], ['media', 'np_media_rw'], ['notify', 'np_notify_rw'], ['consent', 'np_consent_rw'], ['appeal', 'np_appeal_rw']
+      ['accountability', 'np_accountability_rw'], ['media', 'np_media_rw'], ['notify', 'np_notify_rw'], ['consent', 'np_consent_rw'], ['appeal', 'np_appeal_rw'], ['ai', 'np_ai_rw']
     ]) {
       await admin.query(`CREATE ROLE np_t_${suffix}_${tag} LOGIN PASSWORD '${loginPw}' IN ROLE ${group}`);
     }
@@ -182,7 +182,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
       NODE_ENV: 'test', LOG_LEVEL: (process.env.TEST_LOG_LEVEL as string) ?? 'fatal', PUBLIC_ORIGIN: 'http://localhost:5173', COOKIE_SECURE: 'false',
       DATABASE_URL_PLATFORM: roleUrl('platform'), DATABASE_URL_IAM: roleUrl('iam'), DATABASE_URL_AUDIT: roleUrl('audit'), DATABASE_URL_REGISTRY: roleUrl('registry'),
       DATABASE_URL_CITIZEN: roleUrl('citizen'), DATABASE_URL_ORG: roleUrl('org'), DATABASE_URL_INTAKE: roleUrl('intake'), DATABASE_URL_CASE: roleUrl('case'),
-      DATABASE_URL_ACCOUNTABILITY: roleUrl('accountability'), DATABASE_URL_MEDIA: roleUrl('media'), DATABASE_URL_NOTIFY: roleUrl('notify'), DATABASE_URL_CONSENT: roleUrl('consent'), DATABASE_URL_APPEAL: roleUrl('appeal'),
+      DATABASE_URL_ACCOUNTABILITY: roleUrl('accountability'), DATABASE_URL_MEDIA: roleUrl('media'), DATABASE_URL_NOTIFY: roleUrl('notify'), DATABASE_URL_CONSENT: roleUrl('consent'), DATABASE_URL_APPEAL: roleUrl('appeal'), DATABASE_URL_AI: roleUrl('ai'),
       FIELD_ENCRYPTION_KEYS: `v1:${ring.keys.get('v1')!.toString('base64')}`, FIELD_ENCRYPTION_ACTIVE_KEY: 'v1',
       MEDIA_DIR: mkdtempSync(path.join(tmpdir(), 'np-media-')),
       // The suite sends thousands of requests from one address within a minute; per-feature limits are tested explicitly.
@@ -1613,6 +1613,100 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     expect(rep.rows).toEqual([{ kind: 'TAKEDOWN', status: 'COMPLIED', count: 1, decidedOnTime: 1 }]);
     expect(JSON.stringify(rep)).not.toContain('DM/2026/88');
     await rl.query(`DELETE FROM iam.rate_limits`);
+    await rl.end();
+  });
+
+  it('AI gateway: models chosen per feature and area by quorum, scrubbed input, logged without content, fallback, kill by binding; OpenAPI export', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits`);
+    const dm = await signIn('dm1');
+    const g1 = await signIn('gov1');
+    const g2 = await signIn('gov2');
+    const n1 = await signIn('natgov1');
+    const n2 = await signIn('natgov2');
+    const n3 = await signIn('natgov3');
+    const approveAll = async (id: string) => {
+      const a = await call(n2, 'POST', `/api/v1/change-requests/${id}/votes`, { verdict: 'APPROVE' });
+      return a.json().status === 'APPLIED' ? a : call(n3, 'POST', `/api/v1/change-requests/${id}/votes`, { verdict: 'APPROVE' });
+    };
+
+    // Nothing is bound yet: every AI feature is off.
+    const fr = await call(dm, 'GET', '/api/v1/ai/features?nodeId=D144');
+    expect(fr.statusCode, fr.body).toBe(200);
+    const feats = fr.json().features;
+    expect(feats.map((f: { code: string }) => f.code)).toEqual(['case.summarise', 'intake.classify', 'citizen.translate', 'dashboard.narrate', 'voice.transcribe']);
+    expect(feats.every((f: { enabled: boolean }) => !f.enabled)).toBe(true);
+    const off = await call(dm, 'POST', '/api/v1/ai/invoke', { feature: 'intake.classify', nodeId: 'D144', text: 'Paani nahi aa raha, water pipeline broken' });
+    expect(off.json().error.code).toBe('NP-AI-0001');
+
+    // The district binds classification to the built-in rules (two governors).
+    const b1 = await call(g1, 'POST', '/api/v1/change-requests', { nodeId: 'D144', kind: 'AI_BINDING_SET', payload: { feature: 'intake.classify', providerCode: 'local_rules' }, reason: 'try category hints' });
+    expect(b1.statusCode, b1.body).toBe(201);
+    expect((await call(g2, 'POST', `/api/v1/change-requests/${b1.json().id}/votes`, { verdict: 'APPROVE' })).json().status).toBe('APPLIED');
+    const cls = await call(dm, 'POST', '/api/v1/ai/invoke', { feature: 'intake.classify', nodeId: 'D144', text: 'Water pipeline broken near 9876543210, call me' });
+    expect(cls.statusCode, cls.body).toBe(200);
+    expect(cls.json()).toMatchObject({ answer: 'WATER', suggestion: true, outcome: 'OK', scrubbed: ['PHONE'], provider: { code: 'local_rules', hostedInIndia: true } });
+    // Unknown features and providers are refused at proposal time.
+    expect((await call(g1, 'POST', '/api/v1/change-requests', { nodeId: 'D144', kind: 'AI_BINDING_SET', payload: { feature: 'case.decide', providerCode: 'local_rules' }, reason: 'x' })).json().error.code).toBe('NP-VAL-0001');
+    expect((await call(g1, 'POST', '/api/v1/change-requests', { nodeId: 'D144', kind: 'AI_BINDING_SET', payload: { feature: 'case.summarise', providerCode: 'nope' }, reason: 'x' })).json().error.code).toBe('NP-VAL-0001');
+
+    // A model endpoint is registered only by the national quorum, only over https; keys are named, never stored.
+    expect((await call(g1, 'POST', '/api/v1/change-requests', { nodeId: 'D144', kind: 'AI_PROVIDER_SET', payload: { code: 'ext_llm', name: 'External LLM', modelClass: 'LLM', protocol: 'OPENAI_COMPATIBLE', endpoint: 'https://llm.example.in/v1', model: 'm', hostedInIndia: true, keyEnv: 'AI_KEY_EXT', enabled: true }, reason: 'x' })).json().error.code).toBe('NP-VAL-0001');
+    const pr = await call(n1, 'POST', '/api/v1/change-requests', { nodeId: 'IN', kind: 'AI_PROVIDER_SET', payload: { code: 'ext_llm', name: 'External LLM', modelClass: 'LLM', protocol: 'OPENAI_COMPATIBLE', endpoint: 'https://llm.example.in/v1', model: 'm', hostedInIndia: true, keyEnv: 'AI_KEY_EXT', enabled: true }, reason: 'council approved model' });
+    expect(pr.statusCode, pr.body).toBe(201);
+    expect((await approveAll(pr.json().id)).json().status).toBe('APPLIED');
+    const provs = (await call(n1, 'GET', '/api/v1/ai/providers?nodeId=IN')).json();
+    expect(provs.providers.find((p: { code: string }) => p.code === 'ext_llm')).toMatchObject({ keyEnv: 'AI_KEY_EXT', keyPresent: false, hostAllowed: false });
+    expect(JSON.stringify(provs)).not.toMatch(/sk-|Bearer/);
+
+    // The state binds summaries to the external model with the rules as fallback; the district inherits it.
+    const s1 = await call(n1, 'POST', '/api/v1/change-requests', { nodeId: 'IN', kind: 'AI_BINDING_SET', payload: { feature: 'case.summarise', providerCode: 'ext_llm', fallbackCode: 'local_rules', maxOutputTokens: 200 }, reason: 'national default' });
+    expect((await approveAll(s1.json().id)).json().status).toBe('APPLIED');
+    const gid = (await rl.query(`SELECT g.id FROM intake.grievances g JOIN platform.scope_nodes n ON n.id = g.node_id WHERE n.path <@ (SELECT path FROM platform.scope_nodes WHERE id = 'D144') LIMIT 1`)).rows[0].id;
+    await rl.query(`UPDATE intake.grievances SET summary_scrubbed = 'Streetlight on the main road has been off for two weeks. It is dark and unsafe at night. Please fix it.' WHERE id = $1`, [gid]);
+    // The external host is not in AI_ALLOWED_HOSTS, so the call falls back to the rules.
+    const sum = await call(dm, 'POST', '/api/v1/ai/invoke', { feature: 'case.summarise', nodeId: 'D144', grievanceId: gid });
+    expect(sum.statusCode, sum.body).toBe(200);
+    expect(sum.json()).toMatchObject({ outcome: 'FALLBACK', provider: { code: 'local_rules' }, answer: 'Streetlight on the main road has been off for two weeks. It is dark and unsafe at night.' });
+    // A complaint outside the caller's area is not found.
+    expect((await call(dm, 'POST', '/api/v1/ai/invoke', { feature: 'case.summarise', nodeId: 'D144', grievanceId: '00000000-0000-4000-8000-000000000000' })).json().error.code).toBe('NP-INTAKE-0001');
+
+    // Dashboard narration from numbers only.
+    const nb = await call(g1, 'POST', '/api/v1/change-requests', { nodeId: 'D144', kind: 'AI_BINDING_SET', payload: { feature: 'dashboard.narrate', providerCode: 'local_rules' }, reason: 'plain-words dashboard' });
+    expect((await call(g2, 'POST', `/api/v1/change-requests/${nb.json().id}/votes`, { verdict: 'APPROVE' })).json().status).toBe('APPLIED');
+    const nar = await call(dm, 'POST', '/api/v1/ai/invoke', { feature: 'dashboard.narrate', nodeId: 'D144', stats: [{ label: 'Water', open: 12, overdue: 5, avgDaysToClose: 9 }, { label: 'Roads', open: 30, overdue: 2 }] });
+    expect(nar.json().answer).toContain('The biggest backlog is Roads (30 open).');
+    // Translation needs a real model: the rules refuse honestly.
+    const tb = await call(g1, 'POST', '/api/v1/change-requests', { nodeId: 'D144', kind: 'AI_BINDING_SET', payload: { feature: 'citizen.translate', providerCode: 'local_rules' }, reason: 'try translation' });
+    expect((await call(g2, 'POST', `/api/v1/change-requests/${tb.json().id}/votes`, { verdict: 'APPROVE' })).json().status).toBe('APPLIED');
+    expect((await call(dm, 'POST', '/api/v1/ai/invoke', { feature: 'citizen.translate', nodeId: 'D144', text: 'hello', targetLang: 'hi' })).json().error.code).toBe('NP-AI-0004');
+    // Voice needs an ASR model; a bad body is refused before anything is sent.
+    const tr = await app.inject({ method: 'POST', url: '/api/v1/ai/transcribe?nodeId=D144', headers: { cookie: dm.cookie, 'x-csrf-token': dm.csrf, 'content-type': 'audio/webm' }, payload: Buffer.alloc(10) });
+    expect(tr.json().error.code).toBe('NP-AI-0004');
+
+    // Switching a feature off is a binding with no provider.
+    const ob = await call(g1, 'POST', '/api/v1/change-requests', { nodeId: 'D144', kind: 'AI_BINDING_SET', payload: { feature: 'intake.classify', providerCode: null }, reason: 'pause hints' });
+    expect((await call(g2, 'POST', `/api/v1/change-requests/${ob.json().id}/votes`, { verdict: 'APPROVE' })).json().status).toBe('APPLIED');
+    expect((await call(dm, 'POST', '/api/v1/ai/invoke', { feature: 'intake.classify', nodeId: 'D144', text: 'water' })).json().error.code).toBe('NP-AI-0001');
+
+    // Bindings show the path and the effective choice; usage holds counts only.
+    const bind = (await call(dm, 'GET', '/api/v1/ai/bindings?nodeId=D144')).json();
+    expect(bind.effective).toMatchObject({ 'case.summarise': 'ext_llm', 'intake.classify': null, 'dashboard.narrate': 'local_rules' });
+    const usage = (await call(dm, 'GET', '/api/v1/ai/usage?nodeId=D144')).json().usage;
+    expect(usage).toEqual(expect.arrayContaining([expect.objectContaining({ feature: 'case.summarise', provider: 'local_rules', outcome: 'FALLBACK', calls: 1 })]));
+    const logged = await rl.query(`SELECT * FROM ai.invocations`);
+    expect(JSON.stringify(logged.rows)).not.toMatch(/Streetlight|9876543210|pipeline/);
+    // Officers without the feature are refused.
+    const clerk = await signIn('clerk2');
+    expect((await call(clerk, 'GET', '/api/v1/ai/usage?nodeId=D144')).statusCode).toBe(403);
+
+    // OpenAPI lists every route with its access rule.
+    const spec = (await app.inject({ method: 'GET', url: '/api/v1/openapi.json' })).json();
+    expect(spec.openapi).toBe('3.1.0');
+    expect(spec.paths['/api/v1/ai/invoke'].post['x-np-access']).toBe('ai.use:create');
+    expect(spec.paths['/api/v1/appeals/{id}'].get).toBeDefined();
+    expect(Object.keys(spec.paths).length).toBeGreaterThan(120);
     await rl.end();
   });
 

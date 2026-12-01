@@ -33,6 +33,7 @@ x-db-urls: &db-urls
   DATABASE_URL_NOTIFY: postgres://np_notify:${NP_DB_PASSWORD_NOTIFY:?}@db:5432/nagrik_pulse
   DATABASE_URL_CONSENT: postgres://np_consent:${NP_DB_PASSWORD_CONSENT:?}@db:5432/nagrik_pulse
   DATABASE_URL_APPEAL: postgres://np_appeal:${NP_DB_PASSWORD_APPEAL:?}@db:5432/nagrik_pulse
+  DATABASE_URL_AI: postgres://np_ai:${NP_DB_PASSWORD_AI:?}@db:5432/nagrik_pulse
 
 services:
   db:

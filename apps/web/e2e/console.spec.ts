@@ -105,6 +105,22 @@ test('a module is switched off in the district only after quorum', async () => {
   await g1.screenshot({ path: path.join(here, '.tmp/modules.png'), fullPage: true });
 });
 
+test('an AI feature gets a model in the district only after quorum', async () => {
+  const g1 = pages.gov1!;
+  await g1.goto('/#/ai');
+  await expect(g1.locator('tr', { hasText: 'intake.classify' }).locator('.pill-warn')).toBeVisible();
+  const form = g1.locator('form', { has: g1.locator('button', { hasText: /प्रस्ताव दें|Propose/ }) });
+  await form.locator('select').first().selectOption('intake.classify');
+  await form.locator('select').nth(1).selectOption('local_rules');
+  await form.locator('input').fill('Category hints for the help desk');
+  await form.locator('button[type=submit]').click();
+  await expect(form.locator('p.ok')).toBeVisible();
+  await approve(pages.gov2!, 'AI_BINDING_SET');
+  await g1.goto('/#/ai');
+  await g1.reload();
+  await expect(g1.locator('tr', { hasText: 'intake.classify' })).toContainText('Built-in rules');
+});
+
 test('protected governance modules offer no switch-off controls', async () => {
   const g1 = pages.gov1!;
   await g1.goto('/#/modules');
