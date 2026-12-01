@@ -18,3 +18,4 @@ apps/web/e2e/.tmp/
 
 # Deployment secrets
 docker/secrets/
+var/

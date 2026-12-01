@@ -79,6 +79,7 @@ Every failure carries one of these codes in the API response (`error.code`), in 
 | Code | HTTP | Log level | English | Hindi |
 | --- | --- | --- | --- | --- |
 | `NP-RATE-0001` | 429 | warn | Too many attempts. Please wait and try again. | बहुत अधिक प्रयास। कृपया प्रतीक्षा करें। |
+| `NP-RATE-0002` | 429 | info | You have reached today's limit for this. You can do it again tomorrow. | आप आज की सीमा तक पहुँच गए हैं। कल फिर से कर सकते हैं। |
 
 ## Access policy (Lego controls)
 
@@ -161,6 +162,18 @@ Every failure carries one of these codes in the API response (`error.code`), in 
 | `NP-INTAKE-0003` | 400 | info | That status change is not allowed from the current status. | वर्तमान स्थिति से यह बदलाव स्वीकार्य नहीं है। |
 | `NP-INTAKE-0004` | 403 | info | Grievance intake is not switched on here yet. | शिकायत दर्ज करना अभी यहाँ सक्रिय नहीं है। |
 | `NP-INTAKE-0005` | 400 | info | Only an authenticated citizen may file under their own identity; use ANONYMOUS otherwise. | केवल प्रमाणित नागरिक ही अपनी पहचान से दर्ज कर सकता है; अन्यथा गुमनाम विकल्प का उपयोग करें। |
+| `NP-INTAKE-0006` | 400 | info | Please choose your ward or village, or tick "Not sure of the exact area". | कृपया अपना वार्ड या गाँव चुनें, या "सटीक क्षेत्र पता नहीं" चुनें। |
+| `NP-INTAKE-0007` | 409 | warn | This request was already sent with different details. Start a new complaint instead. | यह अनुरोध अलग विवरण के साथ पहले ही भेजा जा चुका है। कृपया नई शिकायत शुरू करें। |
+| `NP-INTAKE-0008` | 404 | info | No complaint matches that receipt. Check that you copied it completely. | इस रसीद से कोई शिकायत नहीं मिली। जाँचें कि आपने पूरी रसीद कॉपी की है। |
+| `NP-INTAKE-0009` | 400 | info | The Idempotency-Key header must be 16 to 128 letters, digits, dashes or underscores. | Idempotency-Key हेडर में 16 से 128 अक्षर, अंक, डैश या अंडरस्कोर होने चाहिए। |
+| `NP-INTAKE-0010` | 400 | info | That service is not offered in the chosen area. | चुने गए क्षेत्र में यह सेवा उपलब्ध नहीं है। |
+| `NP-INTAKE-0011` | 409 | info | You are already a reporter on this complaint. | आप इस शिकायत में पहले से शामिल हैं। |
+| `NP-INTAKE-0012` | 409 | info | This complaint is closed or merged and cannot be joined. File a new one if the problem is back. | यह शिकायत बंद या विलय हो चुकी है, इसमें शामिल नहीं हो सकते। समस्या फिर हो तो नई शिकायत दर्ज करें। |
+| `NP-INTAKE-0013` | 409 | info | Attach a closure proof (photo, order or certificate) taken at the site before marking this resolved. | हल चिह्नित करने से पहले स्थल पर लिया गया समापन प्रमाण (फ़ोटो, आदेश या प्रमाण पत्र) जोड़ें। |
+| `NP-INTAKE-0014` | 409 | info | The deadline cannot be paused or resumed in the complaint's current state. | शिकायत की वर्तमान स्थिति में समय-सीमा रोकी या फिर से शुरू नहीं की जा सकती। |
+| `NP-INTAKE-0015` | 403 | info | The citizen has withdrawn consent to be contacted by offices. | नागरिक ने कार्यालयों द्वारा संपर्क की सहमति वापस ले ली है। |
+| `NP-INTAKE-0016` | 400 | info | That locality is not in the chosen area. | यह मोहल्ला/कॉलोनी चुने गए क्षेत्र में नहीं है। |
+| `NP-INTAKE-0017` | 400 | info | The security check did not complete. Please submit again. | सुरक्षा जाँच पूरी नहीं हुई। कृपया फिर से जमा करें। |
 
 ## Case engine
 
@@ -171,6 +184,8 @@ Every failure carries one of these codes in the API response (`error.code`), in 
 | `NP-CASE-0003` | 409 | info | This grievance is not awaiting closure confirmation. | यह शिकायत समापन पुष्टि की प्रतीक्षा में नहीं है। |
 | `NP-CASE-0004` | 403 | info | Only the citizen who filed this grievance may confirm or dispute its closure. | इस शिकायत को दर्ज करने वाला नागरिक ही इसके समापन की पुष्टि या विवाद कर सकता है। |
 | `NP-CASE-0005` | 410 | info | The window to confirm or dispute this closure has already passed. | इस समापन की पुष्टि या विवाद करने की समय-सीमा समाप्त हो चुकी है। |
+| `NP-CASE-0006` | 409 | info | These complaints cannot be merged: one is already merged, closed, or they are the same complaint. | इन शिकायतों का विलय नहीं हो सकता: एक पहले से विलय या बंद है, या दोनों एक ही हैं। |
+| `NP-CASE-0007` | 400 | info | Only complaints from the same area can be merged. | केवल एक ही क्षेत्र की शिकायतों का विलय हो सकता है। |
 
 ## Official accountability & leadership reporting
 
@@ -212,6 +227,57 @@ Every failure carries one of these codes in the API response (`error.code`), in 
 | `NP-WORK-0001` | 500 | error | Background job failed. | पृष्ठभूमि कार्य विफल रहा। |
 | `NP-WORK-0002` | 500 | error | Audit relay failed. | ऑडिट रिले विफल रहा। |
 | `NP-WORK-0003` | 500 | error | Audit checkpoint signing failed. | ऑडिट चेकपॉइंट हस्ताक्षर विफल रहा। |
+
+## MEDIA
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-MEDIA-0001` | 404 | info | File not found. | फ़ाइल नहीं मिली। |
+| `NP-MEDIA-0002` | 400 | info | This file type is not allowed. Use a photo (JPEG, PNG), a PDF, an MP4 video or an M4A/Opus audio clip. | यह फ़ाइल प्रकार स्वीकार्य नहीं है। फ़ोटो (JPEG, PNG), PDF, MP4 वीडियो या M4A/Opus ऑडियो का उपयोग करें। |
+| `NP-MEDIA-0003` | 413 | info | The file is too large. | फ़ाइल बहुत बड़ी है। |
+| `NP-MEDIA-0004` | 422 | warn | The file content does not match its type. | फ़ाइल की सामग्री उसके प्रकार से मेल नहीं खाती। |
+| `NP-MEDIA-0005` | 422 | warn | This file failed the safety check and was not accepted. | यह फ़ाइल सुरक्षा जाँच में विफल रही और स्वीकार नहीं की गई। |
+| `NP-MEDIA-0006` | 403 | info | This link has expired. Open the file again from the complaint. | यह लिंक समाप्त हो गया है। शिकायत से फ़ाइल दोबारा खोलें। |
+| `NP-MEDIA-0007` | 409 | info | This file is not in a state that allows that action. | इस फ़ाइल की वर्तमान स्थिति में यह कार्य संभव नहीं है। |
+| `NP-MEDIA-0008` | 403 | info | You cannot attach files to this complaint. | आप इस शिकायत में फ़ाइल नहीं जोड़ सकते। |
+| `NP-MEDIA-0009` | 400 | info | Without your name you can attach photos only (JPEG or PNG), so that no hidden details identify you. | बिना नाम के आप केवल फ़ोटो (JPEG या PNG) जोड़ सकते हैं, ताकि कोई छिपी जानकारी आपकी पहचान न बताए। |
+| `NP-MEDIA-0010` | 503 | error | Files cannot be checked right now. Please try again shortly. | अभी फ़ाइलों की जाँच नहीं हो पा रही है। कृपया थोड़ी देर बाद प्रयास करें। |
+| `NP-MEDIA-0011` | 409 | info | This complaint already has the maximum number of files. | इस शिकायत में पहले से अधिकतम फ़ाइलें हैं। |
+
+## NOTIFY
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-NOTIFY-0001` | 400 | info | Those notification settings are not valid. | ये सूचना सेटिंग मान्य नहीं हैं। |
+| `NP-NOTIFY-0002` | 500 | warn | No message template exists for this event; it was not sent. | इस घटना के लिए संदेश टेम्पलेट नहीं है; संदेश नहीं भेजा गया। |
+
+## CONSENT
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-CONSENT-0001` | 404 | info | No privacy notice is published yet. | अभी कोई गोपनीयता सूचना प्रकाशित नहीं है। |
+| `NP-CONSENT-0002` | 400 | info | Unknown consent purpose. | अज्ञात सहमति उद्देश्य। |
+| `NP-CONSENT-0003` | 404 | info | Request not found. | अनुरोध नहीं मिला। |
+| `NP-CONSENT-0004` | 409 | info | This request has already been decided. | इस अनुरोध पर पहले ही निर्णय हो चुका है। |
+| `NP-CONSENT-0005` | 409 | info | You already have an open request of this kind. | इस प्रकार का आपका एक अनुरोध पहले से खुला है। |
+| `NP-CONSENT-0007` | 404 | info | Complaint about the platform not found. | प्लेटफ़ॉर्म संबंधी शिकायत नहीं मिली। |
+| `NP-CONSENT-0008` | 404 | info | Legal order not found. | कानूनी आदेश नहीं मिला। |
+| `NP-CONSENT-0009` | 409 | info | This legal order already has a recorded outcome. | इस कानूनी आदेश का परिणाम पहले ही दर्ज है। |
+| `NP-CONSENT-0006` | 400 | info | That notice version is not the current one. Reload the page and read the latest notice. | यह सूचना संस्करण वर्तमान नहीं है। पृष्ठ दोबारा खोलें और नवीनतम सूचना पढ़ें। |
+
+## APPEAL
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-APPEAL-0001` | 404 | info | Appeal not found. | अपील नहीं मिली। |
+| `NP-APPEAL-0002` | 400 | info | Only complaints about a notified service can be appealed under the service guarantee Act. | सेवा गारंटी अधिनियम के तहत केवल अधिसूचित सेवा से जुड़ी शिकायत पर अपील हो सकती है। |
+| `NP-APPEAL-0003` | 400 | info | An appeal can be filed only after the legal time limit has passed or the application was rejected, and within the appeal window. | अपील केवल कानूनी समय-सीमा बीतने या आवेदन अस्वीकार होने के बाद, और अपील अवधि के भीतर ही की जा सकती है। |
+| `NP-APPEAL-0004` | 409 | info | An appeal at this level already exists for this complaint. | इस शिकायत पर इस स्तर की अपील पहले से है। |
+| `NP-APPEAL-0005` | 403 | info | Only the person who filed the complaint can appeal it. | केवल शिकायतकर्ता ही अपील कर सकता है। |
+| `NP-APPEAL-0006` | 409 | warn | The appellate post is vacant; the appeal has been sent to the district for assignment. | अपीलीय पद रिक्त है; अपील नियुक्ति के लिए ज़िले को भेजी गई है। |
+| `NP-APPEAL-0007` | 409 | info | An order has already been recorded for this appeal. Orders cannot be changed. | इस अपील पर आदेश पहले ही दर्ज हो चुका है। आदेश बदले नहीं जा सकते। |
+| `NP-APPEAL-0008` | 400 | info | A second appeal needs a decided or overdue first appeal. | दूसरी अपील के लिए पहली अपील का निर्णय या उसकी समय-सीमा बीतना आवश्यक है। |
+| `NP-APPEAL-0009` | 400 | info | No appeal rules are loaded for this service. The district must load them before appeals can be filed. | इस सेवा के लिए अपील नियम लोड नहीं हैं। अपील से पहले ज़िले को नियम लोड करने होंगे। |
 
 ## Web console (client side)
 

@@ -1,3 +1,4 @@
+import os from 'node:os';
 /**
  * E2E environment: fresh database, real per-module login roles, bootstrap via
  * the production CLI, API + worker + `vite preview` as child processes.
@@ -88,6 +89,7 @@ export default async function globalSetup(): Promise<void> {
 
   // 5. Start API, worker and the web preview.
   const common = {
+    MEDIA_DIR: path.join(os.tmpdir(), `np-e2e-media-${process.pid}`),
     ...process.env, NODE_ENV: 'test', LOG_LEVEL: 'debug', PORT: '8080', PUBLIC_ORIGIN: 'http://localhost:4173', COOKIE_SECURE: 'false',
     FIELD_ENCRYPTION_KEYS: `v1:${randomBytes(32).toString('base64')}`, FIELD_ENCRYPTION_ACTIVE_KEY: 'v1',
     DATABASE_URL_PLATFORM: urls.platform, DATABASE_URL_IAM: urls.iam, DATABASE_URL_AUDIT: urls.audit, DATABASE_URL_AUDIT_RELAY: urls.relay, DATABASE_URL_REGISTRY: urls.registry,
