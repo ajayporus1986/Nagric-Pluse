@@ -27,6 +27,7 @@ import { registerIamPhase5Routes } from './iam/phase5.js';
 import { registerLadderRoutes } from './case/ladder.js';
 import { registerLimitRoutes } from './intake/limits.js';
 import { registerAiRoutes } from './ai/routes.js';
+import { registerIntegRoutes } from './integ/routes.js';
 import { registerOpenApi } from './http/openapi.js';
 
 export function registerRoutes(app: App, deps: AppDeps): void {
@@ -56,4 +57,5 @@ export function registerRoutes(app: App, deps: AppDeps): void {
   registerLadderRoutes(app, deps);
   registerLimitRoutes(app, deps);
   registerAiRoutes(app, deps);
+  registerIntegRoutes(app, deps);
 }

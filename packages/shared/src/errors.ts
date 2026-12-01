@@ -230,6 +230,12 @@ export const ERRORS = {
   'NP-AI-0003': { http: 500, level: 'error', en: 'The AI model is not set up correctly on the server (address not allowed or key missing).', hi: 'सर्वर पर एआई मॉडल सही ढंग से सेट नहीं है (पता अनुमत नहीं या कुंजी नहीं)।' },
   'NP-AI-0004': { http: 400, level: 'info', en: 'This AI feature needs different input.', hi: 'इस एआई सुविधा को अलग इनपुट चाहिए।' },
 
+  // ---- Integrations (INTEG) --------------------------------------------------
+  'NP-INTEG-0001': { http: 404, level: 'info', en: 'No such connector.', hi: 'ऐसा कोई कनेक्टर नहीं है।' },
+  'NP-INTEG-0002': { http: 500, level: 'warn', en: 'The data source address is not allowed on this server.', hi: 'इस सर्वर पर डेटा स्रोत का पता अनुमत नहीं है।' },
+  'NP-INTEG-0003': { http: 502, level: 'warn', en: 'The data source could not be read. The run is logged.', hi: 'डेटा स्रोत पढ़ा नहीं जा सका। यह दर्ज है।' },
+  'NP-INTEG-0004': { http: 409, level: 'info', en: 'This connector is switched off. Switch it on by a change request first.', hi: 'यह कनेक्टर बंद है। पहले परिवर्तन अनुरोध से इसे चालू करें।' },
+
   // ---- Client-side (CLIENT) — reported by the web app ---------------------
   'NP-CLIENT-0001': { http: 0, level: 'warn', en: 'The server could not be reached. Check your connection.', hi: 'सर्वर से संपर्क नहीं हो सका। कनेक्शन जाँचें।' },
   'NP-CLIENT-0002': { http: 0, level: 'error', en: 'Something went wrong on this page.', hi: 'इस पृष्ठ पर कुछ गड़बड़ हुई।' },

@@ -14,6 +14,7 @@
  * preview, apply); HTTP handling lives in routes.ts.
  */
 import { AI_FEATURE_CODES } from '../ai/features.js';
+import { connector } from '../integ/connectors/index.js';
 import { z } from 'zod';
 import type pg from 'pg';
 import { buildSnapshot, featureAvailability, grantedActions, type SnapshotRows } from '@np/policy';
@@ -61,6 +62,11 @@ export const PAYLOADS = {
   CHARTER_PUBLISH: z.object({ textEn: z.string().trim().min(100).max(30000), textHi: z.string().trim().min(100).max(30000) }).strict(),
   // F97: a volume limit or proof-of-work difficulty, as policy data. National node only.
   VOLUME_LIMIT_SET: z.object({ code: z.string().regex(/^[A-Z][A-Z_]{2,40}$/), value: z.number().int().min(0).max(1000) }).strict(),
+  // Integrations: switch a connector on or off, set how often it runs, its https base URL and the NAME of the env variable holding its key. National node only.
+  CONNECTOR_SET: z.object({
+    connector: z.string().regex(/^[a-z][a-z0-9_]{1,60}$/), enabled: z.boolean(), intervalMinutes: z.number().int().min(5).max(525600),
+    baseUrl: z.string().url().max(500).regex(/^https:\/\//).nullable(), authEnv: z.string().regex(/^INTEG_KEY_[A-Z0-9_]{1,40}$/).nullable()
+  }).strict(),
   // AI gateway: register or change a model endpoint. National node only. Keys are never in the payload:
   // keyEnv names the server environment variable (AI_KEY_*) that holds the key.
   AI_PROVIDER_SET: z.object({
@@ -297,6 +303,13 @@ export async function validateChange(db: pg.PoolClient, state: PolicyState, kind
         if (cur.rows[0].value === p.value) throw new AppError('NP-CR-0005', {});
         targetKey = `VOLUME_LIMIT_SET:${p.code}`;
       } else targetKey = 'CHARTER_PUBLISH';
+      break;
+    }
+    case 'CONNECTOR_SET': {
+      if (node.level !== 'NATION') throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'nodeId', message: 'raised at the national node only' }] });
+      const p = payload as z.infer<typeof PAYLOADS.CONNECTOR_SET>;
+      if (!connector(p.connector)) throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'payload.connector', message: 'unknown connector' }] });
+      targetKey = `CONNECTOR_SET:${p.connector}`;
       break;
     }
     case 'AI_PROVIDER_SET': {
@@ -560,6 +573,15 @@ export async function applyChange(
     case 'VOLUME_LIMIT_SET': {
       const cp = cr.payload as unknown as { code: string; value: number };
       await c.query('UPDATE platform.volume_limits SET value = $2 WHERE code = $1', [cp.code, cp.value]);
+      return {};
+    }
+    case 'CONNECTOR_SET': {
+      const cp = cr.payload as unknown as z.infer<typeof PAYLOADS.CONNECTOR_SET>;
+      await c.query(
+        `INSERT INTO integ.connector_settings (connector, enabled, interval_minutes, base_url, auth_env, change_request_id) VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (connector) DO UPDATE SET enabled = $2, interval_minutes = $3, base_url = $4, auth_env = $5, change_request_id = $6, updated_at = now()`,
+        [cp.connector, cp.enabled, cp.intervalMinutes, cp.baseUrl, cp.authEnv, cr.id]
+      );
       return {};
     }
     case 'AI_PROVIDER_SET': {

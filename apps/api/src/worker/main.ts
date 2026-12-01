@@ -4,6 +4,8 @@
  * Runs the background jobs on fixed intervals. A failing job logs its error
  * code and is retried on the next tick; it never stops other jobs.
  */
+import { connectors } from '../integ/connectors/index.js';
+import { runDueConnectors } from '../integ/runner.js';
 import { createPrivateKey, createPublicKey } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
@@ -30,6 +32,8 @@ const env = z
     DATABASE_URL_CASE: z.string().url().optional(),
     DATABASE_URL_ACCOUNTABILITY: z.string().url().optional(),
     DATABASE_URL_NOTIFY: z.string().url().optional(),
+    DATABASE_URL_INTEG: z.string().url().optional(),
+    INTEG_ALLOWED_HOSTS: z.string().default(''),
     // Notifications (F09): the worker decrypts the citizen's mobile number to send template SMS.
     FIELD_ENCRYPTION_KEYS: z.string().optional(),
     FIELD_ENCRYPTION_ACTIVE_KEY: z.string().optional(),
@@ -74,7 +78,8 @@ const pools = {
   citizen: new pg.Pool({ connectionString: url(env.DATABASE_URL_CITIZEN, 'DATABASE_URL_CITIZEN'), max: 2, application_name: 'np-worker-citizen' }),
   case: new pg.Pool({ connectionString: url(env.DATABASE_URL_CASE, 'DATABASE_URL_CASE'), max: 2, application_name: 'np-worker-case' }),
   accountability: new pg.Pool({ connectionString: url(env.DATABASE_URL_ACCOUNTABILITY, 'DATABASE_URL_ACCOUNTABILITY'), max: 2, application_name: 'np-worker-accountability' }),
-  notify: new pg.Pool({ connectionString: url(env.DATABASE_URL_NOTIFY, 'DATABASE_URL_NOTIFY'), max: 2, application_name: 'np-worker-notify' })
+  notify: new pg.Pool({ connectionString: url(env.DATABASE_URL_NOTIFY, 'DATABASE_URL_NOTIFY'), max: 2, application_name: 'np-worker-notify' }),
+  integ: new pg.Pool({ connectionString: url(env.DATABASE_URL_INTEG, 'DATABASE_URL_INTEG'), max: 2, application_name: 'np-worker-integ' })
 };
 for (const [name, p] of Object.entries(pools)) p.on('error', (err) => log.error({ err, pool: name, errCode: 'NP-DB-0001' }, 'idle client error'));
 
@@ -139,6 +144,9 @@ async function main(): Promise<void> {
   } else {
     log.warn({ errCode: 'NP-WORK-0001' }, 'FIELD_ENCRYPTION_KEYS not set: citizen notifications are NOT being sent');
   }
+  // Connectors switched on by CONNECTOR_SET run on their own interval.
+  const integHosts = (env.INTEG_ALLOWED_HOSTS ?? '').split(',').map((h) => h.trim()).filter(Boolean);
+  timers.push(every('runDueConnectors', 60_000, 'NP-WORK-0001', () => runDueConnectors(pools.integ, connectors(), { allowedHosts: integHosts, env: process.env, log })));
   if (key) timers.push(every('signCheckpoint', env.CHECKPOINT_TICK_MS, 'NP-WORK-0003', () => signCheckpointIfDue(pools.relay, key, env.CHECKPOINT_MIN_ROWS, env.CHECKPOINT_MAX_AGE_MS, log)));
 
   const shutdown = async (signal: string) => {
