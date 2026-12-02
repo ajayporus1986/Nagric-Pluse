@@ -2,6 +2,24 @@
 
 A public-grievance and accountability platform built one district at a time. The pilot district is **Gautam Buddh Nagar (LGD 144), Uttar Pradesh**. Every other district is replicated from the same district package: jurisdiction tree, offices and posts, service timelines (editable per district; the UP Janhit Guarantee Act is the baseline), languages (Hindi and English), and module defaults.
 
+## Run it on your computer (Docker Desktop)
+
+Windows: in PowerShell, from this folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\local\start.ps1
+```
+
+Linux or macOS: `bash scripts/local/start.sh`.
+
+The first run builds the images, creates `docker/.env` with fresh random secrets, starts
+the database, API, worker, virus scanner and web server, and prints one-time passwords for
+three first users (also saved in `docker/secrets/first-users.txt`). Then open
+http://localhost:8081 (staff console) or http://localhost:8081/citizen/ (citizen app).
+This is a local trial over plain http; production needs https and real secrets management
+(see `docker/compose.yaml` and `docs/operations.md`). Stop with
+`docker compose -f docker/compose.yaml --env-file docker/.env down`.
+
 ## Layout
 
 | Path | What it is |
