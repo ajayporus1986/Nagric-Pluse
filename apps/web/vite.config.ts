@@ -24,7 +24,13 @@ export default defineConfig({
     sourcemap: false,
     // Keep module preload polyfill out: it injects an inline script that a strict CSP would block.
     modulePreload: { polyfill: false },
-    // Two pages: the staff console (/) and the citizen web app (/citizen/).
-    rollupOptions: { input: { console: resolve(import.meta.dirname, 'index.html'), citizen: resolve(import.meta.dirname, 'citizen/index.html') } }
+    // Three entry pages: public portal (/), citizen PWA (/citizen/), and staff console (/console/).
+    rollupOptions: {
+      input: {
+        public: resolve(import.meta.dirname, 'index.html'),
+        citizen: resolve(import.meta.dirname, 'citizen/index.html'),
+        console: resolve(import.meta.dirname, 'console/index.html')
+      }
+    }
   }
 });

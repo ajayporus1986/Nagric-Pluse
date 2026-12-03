@@ -15,7 +15,12 @@ export function OrgPage({ nodeId, caps }: { nodeId: string; caps: Capabilities }
   const [creating, setCreating] = useState(false);
   const [form, setForm] = useState({ kind: 'DEPARTMENT', nameEn: '', nameHi: '', parentEntityId: '', contactEn: '', contactHi: '' });
 
-  const entities = useAsync(() => get<{ entities: OrgEntity[] }>(`/api/v1/org/entities?nodeId=${encodeURIComponent(nodeId)}`, locale), [nodeId, locale]);
+  const [includeInactive, setIncludeInactive] = useState(false);
+
+  const entities = useAsync(
+    () => get<{ entities: Array<OrgEntity & { active?: boolean }> }>(`/api/v1/org/entities?nodeId=${encodeURIComponent(nodeId)}&includeInactive=${includeInactive}`, locale),
+    [nodeId, locale, includeInactive]
+  );
   const canCreate = Boolean(caps['org.directory']?.create);
 
   const create = useAction(async (e: FormEvent) => {
@@ -33,6 +38,10 @@ export function OrgPage({ nodeId, caps }: { nodeId: string; caps: Capabilities }
     await del(`/api/v1/org/entities/${id}`);
     entities.reload();
   });
+  const restore = useAction(async (id: string) => {
+    await post(`/api/v1/org/entities/${id}/restore`, {});
+    entities.reload();
+  });
 
   const nameOf = (id: string | null) => {
     const e = entities.data?.entities.find((x) => x.id === id);
@@ -45,20 +54,27 @@ export function OrgPage({ nodeId, caps }: { nodeId: string; caps: Capabilities }
       <div className="card">
         <div className="row spread">
           <h3>{t('entities')}</h3>
-          {canCreate && (
-            <button type="button" onClick={() => setCreating(true)}>
-              {t('createEntity')}
-            </button>
-          )}
+          <div className="row">
+            <label className="row small">
+              <input type="checkbox" checked={includeInactive} onChange={(e) => setIncludeInactive(e.target.checked)} />
+              <span>{locale === 'hi' ? 'निष्क्रिय/अभिलेखित दिखाएँ' : 'Show inactive / archived'}</span>
+            </label>
+            {canCreate && (
+              <button type="button" onClick={() => setCreating(true)}>
+                {t('createEntity')}
+              </button>
+            )}
+          </div>
         </div>
         {entities.loading && <p>{t('loading')}</p>}
-        <ErrorBox error={entities.error ?? retire.error} onRetry={entities.reload} />
+        <ErrorBox error={entities.error ?? retire.error ?? restore.error} onRetry={entities.reload} />
         <table className="list">
           <thead>
             <tr>
               <th>{t('entityName')}</th>
               <th>{t('entityKind')}</th>
               <th>{t('parentEntity')}</th>
+              <th>{locale === 'hi' ? 'स्थिति' : 'Status'}</th>
               <th />
             </tr>
           </thead>
@@ -68,9 +84,15 @@ export function OrgPage({ nodeId, caps }: { nodeId: string; caps: Capabilities }
                 <td>{locale === 'hi' ? o.nameHi : o.nameEn}</td>
                 <td className="mono">{o.kind}</td>
                 <td>{nameOf(o.parentEntityId)}</td>
+                <td><span className={o.active === false ? 'pill pill-off' : 'pill pill-ok'}>{o.active === false ? 'INACTIVE' : 'ACTIVE'}</span></td>
                 <td className="actions">
-                  {canCreate && (
+                  {canCreate && o.active !== false && (
                     <ConfirmButton label={t('retire')} confirmLabel={t('confirmRetire')} busy={retire.busy} onConfirm={() => void retire.run(o.id)} />
+                  )}
+                  {canCreate && o.active === false && (
+                    <button type="button" className="secondary small" disabled={restore.busy} onClick={() => void restore.run(o.id)}>
+                      {locale === 'hi' ? 'पुनः सक्रिय करें' : 'Restore'}
+                    </button>
                   )}
                 </td>
               </tr>

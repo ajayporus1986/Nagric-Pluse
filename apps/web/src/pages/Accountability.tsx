@@ -58,9 +58,111 @@ export function AccountabilityPage({ nodeId, caps, myUserId }: { nodeId: string;
 function DashboardTab({ nodeId }: { nodeId: string }) {
   const { t, locale } = useT();
   const rows = useAsync(() => get<{ rows: ProcessMetricRow[] }>(`/api/v1/accountability/dashboard?nodeId=${encodeURIComponent(nodeId)}`, locale), [nodeId, locale]);
+  const topIssues = useAsync(
+    () =>
+      get<{
+        issues: Array<{
+          rank: number;
+          source: string;
+          issueKey: string;
+          titleEn: string;
+          titleHi: string;
+          departmentEn: string;
+          departmentHi: string;
+          totalCount: number;
+          overdueCount: number;
+          resolvedCount: number;
+        }>;
+      }>(`/api/v1/accountability/top-issues?nodeId=${encodeURIComponent(nodeId)}`, locale),
+    [nodeId, locale]
+  );
+  const oversight = useAsync(
+    () =>
+      get<{
+        officials: Array<{
+          oid: string;
+          employeeCode: string;
+          cadre: string;
+          designationEn: string;
+          designationHi: string;
+          kpiCitizenRating: number;
+          financialDisclosuresCount: number;
+          publicTipsCount: number;
+          metrics: { assignedCount: number; resolvedCount: number; slaCompliancePct: number | null } | null;
+        }>;
+        recentTips: Array<{ id: string; targetKind: string; category: string; summary: string; status: string }>;
+      }>(`/api/v1/oversight/lifecycle?nodeId=${encodeURIComponent(nodeId)}`, locale).catch(() => null),
+    [nodeId, locale]
+  );
+
   return (
     <div className="card">
       <p className="muted">{t('accDashboardIntro')}</p>
+
+      {topIssues.data && topIssues.data.issues.length > 0 && (
+        <div className="card">
+          <h3>Top 10 Reported Issues Driving Employee &amp; Contractor KPI Workflow</h3>
+          <table className="list">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Source</th>
+                <th>Issue / Service</th>
+                <th>Department</th>
+                <th>Total</th>
+                <th>Overdue</th>
+                <th>Resolved</th>
+              </tr>
+            </thead>
+            <tbody>
+              {topIssues.data.issues.map((it) => (
+                <tr key={`${it.source}-${it.issueKey}`}>
+                  <td>{it.rank}</td>
+                  <td>{it.source}</td>
+                  <td>{locale === 'hi' ? it.titleHi : it.titleEn}</td>
+                  <td>{locale === 'hi' ? it.departmentHi : it.departmentEn}</td>
+                  <td>{it.totalCount}</td>
+                  <td>{it.overdueCount > 0 ? <span className="tag warn">{it.overdueCount}</span> : 0}</td>
+                  <td>{it.resolvedCount}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {oversight.data && oversight.data.officials.length > 0 && (
+        <div className="card">
+          <h3>Employee Lifecycle KPIs, Financial Disclosures &amp; Oversight (Govt / CAG / Lokayukta / Leadership)</h3>
+          <table className="list">
+            <thead>
+              <tr>
+                <th>Employee Code</th>
+                <th>Designation / Cadre</th>
+                <th>Assigned / Resolved</th>
+                <th>SLA %</th>
+                <th>Citizen Rating</th>
+                <th>Declared Financials</th>
+                <th>Public Evidence Tips</th>
+              </tr>
+            </thead>
+            <tbody>
+              {oversight.data.officials.map((o) => (
+                <tr key={o.oid}>
+                  <td>{o.employeeCode}</td>
+                  <td>{locale === 'hi' ? o.designationHi : o.designationEn} ({o.cadre})</td>
+                  <td>{o.metrics ? `${o.metrics.assignedCount} / ${o.metrics.resolvedCount}` : '—'}</td>
+                  <td>{o.metrics?.slaCompliancePct != null ? `${o.metrics.slaCompliancePct}%` : '—'}</td>
+                  <td>{o.kpiCitizenRating.toFixed(1)}★</td>
+                  <td>{o.financialDisclosuresCount} filing(s)</td>
+                  <td>{o.publicTipsCount} tip(s)</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       {rows.loading && <p>{t('loading')}</p>}
       <ErrorBox error={rows.error} onRetry={rows.reload} />
       {rows.data && (rows.data.rows.length === 0 ? (

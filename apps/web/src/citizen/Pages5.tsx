@@ -11,7 +11,7 @@
 import { useState, type FormEvent } from 'react';
 import { api, get, openMedia, post, put } from '../api';
 import { ErrorBox, useAction, useAsync } from '../components';
-import { AreaPicker, Back, Loading, StatusPill, fmtDate, nameOf, type Area, type PublicView } from './CitizenApp';
+import { Loading, StatusPill, fmtDate, nameOf, type Area, type PublicView } from './CitizenApp';
 import { useCT, type CKey } from './i18n';
 
 // ---------------------------------------------------------------------------
@@ -182,22 +182,28 @@ function BridgePack({ id }: { id: string }) {
 // ---------------------------------------------------------------------------
 type Problem = { id: string; title: string; status: string; createdAt: string; supports: number; area: Area; service: { nameEn: string; nameHi: string } | null };
 
-export function NearbyPage({ area, setArea, signedIn }: { area: Area | null; setArea: (a: Area | null) => void; signedIn: boolean }) {
+export function NearbyPage({ area, onPickAreaClick, signedIn }: { area: Area | null; onPickAreaClick?: () => void; signedIn: boolean }) {
   const { t, locale } = useCT();
-  const list = useAsync(() => (area ? get<{ problems: Problem[] }>(`/api/v1/public/grievances?nodeId=${area.id}`) : Promise.resolve({ problems: [] })), [area?.id]);
+  const nodeId = area?.id ?? 'D144';
+  const list = useAsync(() => get<{ problems: Problem[] }>(`/api/v1/public/grievances?nodeId=${encodeURIComponent(nodeId)}`), [nodeId]);
   const [done, setDone] = useState<Record<string, number>>({});
   const support = useAction(async (id: string) => {
     const r = await post<{ supports: number }>(`/api/v1/intake/grievances/${id}/support`);
     setDone((d) => ({ ...d, [id]: r.supports }));
   });
-  if (!area) return (<><Back /><AreaPicker onPick={setArea} /></>);
   return (
-    <>
-      <Back />
-      <h2>{t('nearby')}</h2>
-      <p className="small">{nameOf(area, locale)} · <button type="button" className="link" onClick={() => setArea(null)}>{t('areaChange')}</button></p>
+    <section id="nearby" className="c-card">
+      <div className="c-spread">
+        <h2>{t('nearby')}</h2>
+        {onPickAreaClick && (
+          <button type="button" className="link small" onClick={onPickAreaClick}>{t('areaChange')}</button>
+        )}
+      </div>
+      <p className="small muted">{t('nearbyHelp')}</p>
+      <p className="small"><strong>{t('areaChosen')}:</strong> {area ? nameOf(area, locale) : 'D144'}</p>
       <ErrorBox error={list.error ?? support.error} onRetry={list.reload} />
       {list.loading && <Loading />}
+      {!list.loading && list.data?.problems.length === 0 && <p className="muted small">{t('noRecordsYet')}</p>}
       <ul className="c-list" data-testid="nearby-list">
         {list.data?.problems.map((p) => (
           <li key={p.id} className="c-problem">
@@ -216,7 +222,7 @@ export function NearbyPage({ area, setArea, signedIn }: { area: Area | null; set
           </li>
         ))}
       </ul>
-    </>
+    </section>
   );
 }
 
@@ -229,19 +235,19 @@ export function PrivacyPage({ signedIn }: { signedIn: boolean }) {
   const { t, locale } = useCT();
   const notice = useAsync(() => get<Notice>('/api/v1/privacy/notice'), []);
   return (
-    <>
-      <Back />
+    <section id="privacy" className="c-card">
       <h2>{t('privacy')}</h2>
+      <p className="small muted">{t('privacyHelp')}</p>
       <ErrorBox error={notice.error} onRetry={notice.reload} />
       {notice.data && (
-        <details className="c-card">
+        <details className="c-section">
           <summary><strong>{t('noticeTitle')}</strong> (v{notice.data.version})</summary>
           <p className="small">{locale === 'hi' ? notice.data.textHi : notice.data.textEn}</p>
         </details>
       )}
-      {signedIn ? <SignedInPrivacy notice={notice.data} /> : <p className="c-card"><a href="#signin">{t('signIn')}</a></p>}
+      {signedIn ? <SignedInPrivacy notice={notice.data} /> : <p className="small"><a href="#signin">{t('signIn')} →</a></p>}
       <ReceiptPrivacy />
-    </>
+    </section>
   );
 }
 
@@ -354,7 +360,7 @@ function ReceiptPrivacy() {
   return (
     <section className="c-card">
       <h3>{t('receiptPrivacy')}</h3>
-      <input className="c-input" value={secret} onChange={(e) => setSecret(e.target.value)} placeholder={t('trackByReceipt')} autoComplete="off" spellCheck={false} />
+      <input className="c-input" aria-label={t('trackByReceipt')} value={secret} onChange={(e) => setSecret(e.target.value)} placeholder={t('trackByReceipt')} autoComplete="off" spellCheck={false} />
       <div className="c-two">
         <button type="button" className="secondary" disabled={secret.trim().length !== 43 || exp.busy} onClick={() => void exp.run()}>{t('receiptExport')}</button>
         <button type="button" className="danger" disabled={secret.trim().length !== 43 || erase.busy} onClick={() => void erase.run()}>{t('receiptErase')}</button>
@@ -382,9 +388,8 @@ export function FeedbackPage({ signedIn }: { signedIn: boolean }) {
     setSent(true);
   });
   return (
-    <>
-      <Back />
-      <form className="c-card" onSubmit={(e) => void send.run(e)}>
+    <section id="feedback" className="c-card">
+      <form onSubmit={(e) => void send.run(e)}>
         <h2>{t('feedback')}</h2>
         <p className="small muted">{t('feedbackHelp')}</p>
         <label className="c-field">
@@ -393,13 +398,13 @@ export function FeedbackPage({ signedIn }: { signedIn: boolean }) {
             {['BUG', 'ACCESS', 'MISUSE', 'PRIVACY', 'OTHER'].map((c) => <option key={c} value={c}>{t(`cat_${c}` as CKey)}</option>)}
           </select>
         </label>
-        <textarea className="c-input" required minLength={10} maxLength={4000} rows={4} value={text} onChange={(e) => setText(e.target.value)} />
+        <textarea className="c-input" name="feedbackText" aria-label={t('feedback')} required minLength={10} maxLength={4000} rows={4} value={text} onChange={(e) => setText(e.target.value)} />
         <ErrorBox error={send.error} />
         <button type="submit" className="c-full" disabled={send.busy}>{t('feedbackSend')}</button>
         {sent && <p className="ok small" role="status">{t('feedbackThanks')}</p>}
       </form>
       {signedIn && (mine.data?.complaints.length ?? 0) > 0 && (
-        <section className="c-card">
+        <div className="c-section">
           <h3>{t('myFeedback')}</h3>
           {mine.data!.complaints.map((c) => (
             <div key={c.id} className="c-section">
@@ -408,9 +413,9 @@ export function FeedbackPage({ signedIn }: { signedIn: boolean }) {
               {c.response && <p className="small ok">↳ {c.response}</p>}
             </div>
           ))}
-        </section>
+        </div>
       )}
-    </>
+    </section>
   );
 }
 
@@ -421,19 +426,16 @@ export function CharterPage() {
   const { t, locale } = useCT();
   const c = useAsync(() => get<{ current: { version: number; textEn: string; textHi: string; publishedAt: string } | null }>('/api/v1/public/data-trust-charter'), []);
   return (
-    <>
-      <Back />
-      <section className="c-card">
-        <h2>{t('charter')}</h2>
-        <ErrorBox error={c.error} onRetry={c.reload} />
-        {c.data?.current && (
-          <>
-            <p className="muted small">v{c.data.current.version} · {fmtDate(c.data.current.publishedAt, locale)}</p>
-            {(locale === 'hi' ? c.data.current.textHi : c.data.current.textEn).split(/(?=\s\d+\.\s)/).map((para, i) => <p key={i}>{para.trim()}</p>)}
-          </>
-        )}
-      </section>
-    </>
+    <section id="charter" className="c-card">
+      <h2>{t('charter')}</h2>
+      <ErrorBox error={c.error} onRetry={c.reload} />
+      {c.data?.current && (
+        <>
+          <p className="muted small">v{c.data.current.version} · {fmtDate(c.data.current.publishedAt, locale)}</p>
+          {(locale === 'hi' ? c.data.current.textHi : c.data.current.textEn).split(/(?=\s\d+\.\s)/).map((para, i) => <p key={i}>{para.trim()}</p>)}
+        </>
+      )}
+    </section>
   );
 }
 
@@ -446,41 +448,47 @@ type OfficeCharter = {
   posts: { titleEn: string; titleHi: string; filled: boolean }[]; services: { id: string; nameEn: string; nameHi: string; slaDays: number; hasGuide: boolean }[];
 };
 
-export function OfficeCharterPage({ id }: { id: string }) {
+export function OfficeCharterPage({ id, onClose, onSelectGuide }: { id: string; onClose?: () => void; onSelectGuide?: (serviceId: string) => void }) {
   const { t, locale } = useCT();
   const o = useAsync(() => get<OfficeCharter>(`/api/v1/public/offices/${encodeURIComponent(id)}/charter`), [id]);
   const c = o.data;
   const L = (en: string | null, hi: string | null) => (locale === 'hi' ? hi ?? en : en ?? hi);
   return (
-    <>
-      <Back />
+    <div className="c-section" data-testid="office-charter">
+      <div className="c-spread">
+        <h3>{c ? nameOf(c, locale) : t('office')}</h3>
+        {onClose && <button type="button" className="secondary small" onClick={onClose}>{t('closeDetail')}</button>}
+      </div>
       <ErrorBox error={o.error} onRetry={o.reload} />
       {o.loading && <Loading />}
       {c && (
-        <section className="c-card" data-testid="office-charter">
-          <h2>{nameOf(c, locale)}</h2>
+        <>
           <p className="muted">{locale === 'hi' ? c.departmentHi : c.departmentEn} · {nameOf(c.area, locale)}</p>
           <p><strong>{t('participation')}:</strong> {t(`lvl_${c.participationLevel}` as CKey)}</p>
           {(c.addressEn || c.addressHi) && <p>{L(c.addressEn, c.addressHi)}{c.phone ? ` · ${c.phone}` : ''}</p>}
           {(c.timingsEn || c.timingsHi) && <p><strong>{t('officeTimings')}:</strong> {L(c.timingsEn, c.timingsHi)}</p>}
           {c.grievanceOfficer && <p><strong>{t('grievanceOfficer')}:</strong> {L(c.grievanceOfficer.en, c.grievanceOfficer.hi)}</p>}
-          <h3>{t('officeServices')}</h3>
+          <h4>{t('officeServices')}</h4>
           <ul className="c-list">
             {c.services.map((s) => (
               <li key={s.id} className="c-row-static">
-                <span>{nameOf(s, locale)}{s.hasGuide && <> · <a href={`#guide-${s.id}`}>{t('guide')}</a></>}</span>
+                <span>
+                  {nameOf(s, locale)}
+                  {s.hasGuide && (
+                    <> · <button type="button" className="link" onClick={() => onSelectGuide?.(s.id)}>{t('guide')}</button></>
+                  )}
+                </span>
                 <span className="c-sla">{t('serviceSla', { n: s.slaDays })}</span>
               </li>
             ))}
           </ul>
-          <h3>{t('officePosts')}</h3>
+          <h4>{t('officePosts')}</h4>
           <ul className="c-list">
             {c.posts.map((p, i) => <li key={i} className="c-row-static small"><span>{L(p.titleEn, p.titleHi)}</span>{!p.filled && <span className="warn">{t('vacant')}</span>}</li>)}
           </ul>
-          <a className="c-btnlink" href="#file">{t('file')}</a>
-        </section>
+        </>
       )}
-    </>
+    </div>
   );
 }
 
@@ -491,37 +499,39 @@ type Guide = {
   appeal: { firstWindowDays: number; sourceReference: string } | null;
 };
 
-export function ServiceGuidePage({ id }: { id: string }) {
+export function ServiceGuidePage({ id, onClose }: { id: string; onClose?: () => void }) {
   const { t, locale } = useCT();
   const g = useAsync(() => get<Guide>(`/api/v1/public/services/${encodeURIComponent(id)}/guide`), [id]);
   const d = g.data;
   const hi = locale === 'hi';
   return (
-    <>
-      <Back to="file" />
+    <div className="c-section c-pack" data-testid="service-guide">
+      <div className="c-spread">
+        <h4>{d ? nameOf(d, locale) : t('guide')}</h4>
+        {onClose && <button type="button" className="secondary small" onClick={onClose}>{t('closeDetail')}</button>}
+      </div>
       <ErrorBox error={g.error} onRetry={g.reload} />
       {g.loading && <Loading />}
       {d && (
-        <section className="c-card" data-testid="service-guide">
-          <h2>{nameOf(d, locale)}</h2>
-          <p className="muted">{hi ? d.departmentHi : d.departmentEn}</p>
-          <p className="c-sla">{t('serviceSla', { n: d.slaDays })} · {hi ? d.actHi : d.actEn}</p>
-          {d.decidedBy && <p><strong>{t('guideDecides')}:</strong> {hi ? d.decidedBy.hi : d.decidedBy.en}</p>}
-          {d.firstAppealTo && <p><strong>{t('guideAppeal')}:</strong> {hi ? d.firstAppealTo.hi : d.firstAppealTo.en}{d.appeal ? ` (${d.appeal.firstWindowDays} ${hi ? 'दिन' : 'days'})` : ''}</p>}
+        <>
+          <p className="muted small">{hi ? d.departmentHi : d.departmentEn}</p>
+          <p className="c-sla small">{t('serviceSla', { n: d.slaDays })} · {hi ? d.actHi : d.actEn}</p>
+          {d.decidedBy && <p className="small"><strong>{t('guideDecides')}:</strong> {hi ? d.decidedBy.hi : d.decidedBy.en}</p>}
+          {d.firstAppealTo && <p className="small"><strong>{t('guideAppeal')}:</strong> {hi ? d.firstAppealTo.hi : d.firstAppealTo.en}{d.appeal ? ` (${d.appeal.firstWindowDays} ${hi ? 'दिन' : 'days'})` : ''}</p>}
           {d.template ? (
             <>
-              <h3>{t('guideDocs')}</h3>
+              <strong>{t('guideDocs')}</strong>
               <ul>{(hi ? d.template.documentsHi : d.template.documentsEn).map((x, i) => <li key={i}>{x}</li>)}</ul>
-              {(d.template.feeEn || d.template.feeHi) && <p><strong>{t('guideFee')}:</strong> {hi ? d.template.feeHi ?? d.template.feeEn : d.template.feeEn ?? d.template.feeHi}</p>}
-              {(d.template.howToApplyEn || d.template.howToApplyHi) && <p><strong>{t('guideHow')}:</strong> {hi ? d.template.howToApplyHi ?? d.template.howToApplyEn : d.template.howToApplyEn ?? d.template.howToApplyHi}</p>}
+              {(d.template.feeEn || d.template.feeHi) && <p className="small"><strong>{t('guideFee')}:</strong> {hi ? d.template.feeHi ?? d.template.feeEn : d.template.feeEn ?? d.template.feeHi}</p>}
+              {(d.template.howToApplyEn || d.template.howToApplyHi) && <p className="small"><strong>{t('guideHow')}:</strong> {hi ? d.template.howToApplyHi ?? d.template.howToApplyEn : d.template.howToApplyEn ?? d.template.howToApplyHi}</p>}
               <p className="small muted">{t('guideCitation')}: {d.template.citation}</p>
             </>
           ) : (
-            <p className="muted">{t('guideNone')}</p>
+            <p className="muted small">{t('guideNone')}</p>
           )}
-        </section>
+        </>
       )}
-    </>
+    </div>
   );
 }
 

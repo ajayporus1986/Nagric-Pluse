@@ -224,3 +224,46 @@ describe('capability map and impact preview', () => {
     expect(changes.map((c) => `${c.path.at(-1)}:${c.featureCode}`).sort()).toEqual(['D144:analytics.dash', 'D144:works.projects', 'D144:works.tenders']);
   });
 });
+
+describe('Phase 6–10 security & realm invariants', () => {
+  it('blocks unknown/custom role codes when not in builtin registry', () => {
+    const custom: Principal = { userId: 'u9', mfaVerified: true, assignments: [{ role: 'CUSTOM_EXT_ROLE', path: GBN }] };
+    expect(decide(custom, 'works.projects', 'view', GBN, buildSnapshot(rows())).decision).toBe('BLOCK');
+  });
+
+  it('keeps non-switchable CITIZEN realm active even if realmSettings DISABLED exists, while GOVERNMENT and PARTY are switchable', () => {
+    const citizen: Principal = { userId: 'c1', mfaVerified: false, assignments: [{ role: 'CITIZEN_ANONYMOUS', path: GBN }] };
+    const partyUser: Principal = { userId: 'p1', mfaVerified: true, assignments: [{ role: 'PARTY_WORKER', path: GBN }] };
+    const s = buildSnapshot(
+      rows({
+        moduleSettings: [{ nodeId: 'D144', moduleId: 'party', state: 'ENABLED' }],
+        realmSettings: [
+          { nodeId: 'D144', realm: 'CITIZEN', state: 'DISABLED' },
+          { nodeId: 'D144', realm: 'GOVERNMENT', state: 'DISABLED' },
+          { nodeId: 'D144', realm: 'PARTY', state: 'DISABLED' }
+        ]
+      })
+    );
+    expect(decide(citizen, 'grievance.intake', 'create', GBN, s).decision).toBe('ALLOW');
+    expect(decide(officer(GBN), 'works.projects', 'view', GBN, s).decision).toBe('BLOCK');
+    expect(decide(partyUser, 'party.outreach', 'view', GBN, s).decision).toBe('BLOCK');
+  });
+
+  it('prevents lower feature ENABLED from re-enabling a feature inside a disabled module', () => {
+    const s = buildSnapshot(
+      rows({
+        moduleSettings: [{ nodeId: 'D144', moduleId: 'works', state: 'DISABLED' }],
+        featureSettings: [{ nodeId: 'AUTH_NOIDA', featureCode: 'works.projects', state: 'ENABLED' }]
+      })
+    );
+    expect(decide(officer(GBN), 'works.projects', 'view', NOIDA, s).decision).toBe('BLOCK');
+  });
+
+  it('strictest applies LIMIT over ALLOW_AUDITED for election overlay without blocking invariant features', () => {
+    const head: Principal = { userId: 'h', mfaVerified: true, assignments: [{ role: 'OFFICE_HEAD', path: GBN }] };
+    const s = buildSnapshot(rows());
+    const limitOverlay = () => ({ decision: 'LIMIT' as const, reason: 'MCC silent period' });
+    expect(decide(head, 'works.projects', 'approve', GBN, s, { overlay: limitOverlay }).decision).toBe('LIMIT');
+    expect(decide(officer(GBN), 'grievance.intake', 'view', GBN, s, { overlay: limitOverlay }).decision).toBe('ALLOW');
+  });
+});

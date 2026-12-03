@@ -31,7 +31,8 @@ export class WebhookSms implements SmsSender {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-np-timestamp': timestamp, 'x-np-signature': signature },
       body,
-      signal: AbortSignal.timeout(10_000)
+      signal: AbortSignal.timeout(10_000),
+      redirect: 'error'
     });
     if (!res.ok) throw new Error(`sms webhook returned ${res.status}`);
   }

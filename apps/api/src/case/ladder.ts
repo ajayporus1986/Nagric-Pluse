@@ -14,7 +14,7 @@ import { AppError } from '../core/errors.js';
 import { query, withTx } from '../db/pools.js';
 import { writeAudit } from '../audit/outbox.js';
 import type { App, AppDeps } from '../http/app.js';
-import { authOf } from '../http/app.js';
+import { authOf, rolesOf } from '../http/app.js';
 import { getRole } from '@np/shared';
 
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
@@ -65,6 +65,12 @@ export function registerLadderRoutes(app: App, deps: AppDeps): void {
       for (const s of steps) {
         const role = getRole(s.role);
         if (!role || role.realm !== 'GOVERNMENT') throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'steps.role', message: `${s.role} is not a government role` }] });
+        if (s.postId) {
+          const p = await query<{ active: boolean }>(pools.case, 'SELECT active FROM registry.posts WHERE id = $1', [s.postId]);
+          if (!p.rows[0] || !p.rows[0].active) {
+            throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'steps.postId', message: `unknown or retired post ${s.postId}` }] });
+          }
+        }
       }
       await withTx(pools.case, async (c) => {
         await c.query('DELETE FROM "case".escalation_ladder WHERE node_id = $1', [req.params.nodeId]);
@@ -72,8 +78,8 @@ export function registerLadderRoutes(app: App, deps: AppDeps): void {
           await c.query('INSERT INTO "case".escalation_ladder (node_id, level, role, post_id, source_rule, set_by) VALUES ($1,$2,$3,$4,$5,$6)', [req.params.nodeId, s.level, s.role, s.postId, s.sourceRule, auth.userId]);
         }
         await writeAudit(c, 'case', {
-          action: 'case.escalation_ladder.set', actorId: auth.userId, featureCode: 'case.escalation_ladder', scopePath: policy.pathOf(req.params.nodeId).join('.'),
-          targetType: 'node', targetId: req.params.nodeId, ip: req.ip, detail: { steps }
+          action: 'case.escalation_ladder.set', actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'case.escalation_ladder', scopePath: policy.pathOf(req.params.nodeId).join('.'),
+          decision: req.decision?.decision ?? null, targetType: 'node', targetId: req.params.nodeId, ip: req.ip, detail: { steps }
         });
       });
       return { steps: await ladderFor(req.params.nodeId) };
@@ -84,13 +90,16 @@ export function registerLadderRoutes(app: App, deps: AppDeps): void {
     const auth = authOf(req);
     const posts = await query<{ post_id: string }>(
       pools.case,
-      `SELECT post_id FROM registry.post_holders WHERE user_id = $1 AND assigned_from <= CURRENT_DATE AND (assigned_to IS NULL OR assigned_to >= CURRENT_DATE)`,
+      `SELECT ph.post_id FROM registry.post_holders ph
+         JOIN registry.posts p ON p.id = ph.post_id
+        WHERE ph.user_id = $1 AND p.active AND ph.assigned_from <= CURRENT_DATE AND (ph.assigned_to IS NULL OR ph.assigned_to >= CURRENT_DATE)`,
       [auth.userId]
     );
     const myPosts = new Set(posts.rows.map((p) => p.post_id));
     // Candidate cases: escalated, open, in areas my roles cover.
     const roots = [...new Set(auth.assignments.map((a) => a.nodeId))];
-    const nodes = [...new Set(roots.flatMap((n) => policy.subtree(n, 5000)))];
+    const nodes = [...new Set(roots.flatMap((n) => policy.subtree(n, 5000)))].filter((n) => policy.featureAvailable('case.escalation_ladder', n));
+    if (nodes.length === 0) return { escalations: [] };
     const r = await query<{ id: string; reference_code: string; subject: string; node_id: string; escalation_level: number; sla_due_at: string; status: string }>(
       pools.case,
       `SELECT id, reference_code, subject, node_id, escalation_level, sla_due_at, status FROM intake.grievances

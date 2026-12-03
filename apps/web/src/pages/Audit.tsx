@@ -37,17 +37,38 @@ export function AuditPage({ nodeId, caps }: { nodeId: string; caps: Capabilities
   });
   const [result, setResult] = useState<VerifyResult | null>(null);
   const verify = useAction(async () => setResult(await post<VerifyResult>('/api/v1/audit/verify', { nodeId }, locale)));
+  const coverage = useAsync(
+    () => get<{ totalEvents: number; chainVerified: boolean; distinctActions: number; recent24h: number; coverageByAction: Array<{ action: string; count: number; lastSeen: string }> }>(`/api/v1/audit/coverage?nodeId=${encodeURIComponent(nodeId)}`, locale),
+    [nodeId, locale]
+  );
 
   return (
-    <section>
+    <section className="stack">
       <div className="row spread">
         <h2>{t('auditTitle')}</h2>
-        {caps['audit.ledger']?.special && (
-          <button type="button" data-testid="verify-ledger" onClick={() => void verify.run()} disabled={verify.busy}>
-            {t('verifyLedger')}
-          </button>
-        )}
+        <div className="row">
+          <a
+            className="secondary small"
+            href={`/api/v1/audit/export?nodeId=${encodeURIComponent(nodeId)}${filter ? `&action=${encodeURIComponent(filter)}` : ''}`}
+            download="audit-ledger.csv"
+          >
+            {locale === 'hi' ? 'CSV निर्यात' : 'Export CSV'}
+          </a>
+          {caps['audit.ledger']?.special && (
+            <button type="button" data-testid="verify-ledger" onClick={() => void verify.run()} disabled={verify.busy}>
+              {t('verifyLedger')}
+            </button>
+          )}
+        </div>
       </div>
+      {coverage.data && (
+        <div className="grid-4">
+          <div className="stat-card"><span>{locale === 'hi' ? 'कुल ऑडिट प्रविष्टियाँ' : 'Total Ledger Events'}</span><strong>{coverage.data.totalEvents}</strong></div>
+          <div className="stat-card accent-indigo"><span>{locale === 'hi' ? 'पिछले 24 घंटे' : 'Events (24h)'}</span><strong>{coverage.data.recent24h}</strong></div>
+          <div className="stat-card accent-ok"><span>{locale === 'hi' ? 'अद्वितीय क्रियाएँ' : 'Tracked Action Types'}</span><strong>{coverage.data.distinctActions}</strong></div>
+          <div className="stat-card"><span>{locale === 'hi' ? 'शृंखला स्थिति' : 'Tamper-Evident Chain'}</span><strong>{coverage.data.chainVerified ? 'VERIFIED' : 'CHECK'}</strong></div>
+        </div>
+      )}
       <ErrorBox error={verify.error} />
       {result && (
         <div className={result.ok ? 'card ok' : 'card error'} role="status" data-verify={result.ok ? 'ok' : 'fail'}>

@@ -221,7 +221,15 @@ export function registerConsentRoutes(app: App, deps: AppDeps): void {
     const g = await byReceipt(req.body.secret);
     const media = await query<{ id: string }>(pools.consent, "SELECT id FROM media.objects WHERE grievance_id = $1 AND status <> 'ERASED'", [g.id]);
     await withTx(pools.consent, async (c) => {
-      await c.query('UPDATE intake.grievances SET description = $2, subject = $3 WHERE id = $1', [g.id, ERASED_TEXT, scrubPersonalData(g.subject).scrubbed]);
+      await c.query(
+        `UPDATE intake.grievances
+            SET description = $2, subject = $3, summary_scrubbed = $2,
+                business_profile = NULL, friction_report = NULL, location_lat = NULL, location_lng = NULL, updated_at = now()
+          WHERE id = $1`,
+        [g.id, ERASED_TEXT, scrubPersonalData(g.subject).scrubbed]
+      );
+      await c.query('UPDATE intake.sla_pauses SET citizen_response = NULL WHERE grievance_id = $1 AND citizen_response IS NOT NULL', [g.id]);
+      await c.query('UPDATE "case".closure_confirmations SET dispute_note = NULL WHERE grievance_id = $1 AND dispute_note IS NOT NULL', [g.id]);
       await c.query(`INSERT INTO consent.dsr_requests (receipt_hash, kind, status, due_at, outcome, decided_at) VALUES ($1, 'ERASURE', 'DONE', now(), 'complaint text and files erased', now())`, [sha256(req.body.secret)]);
       await writeAudit(c, 'consent', { action: 'dsr.erasure.receipt', actorId: null, targetType: 'grievance', targetId: g.id, ip: null, detail: { files: media.rows.length } });
     });
@@ -247,22 +255,30 @@ export function registerConsentRoutes(app: App, deps: AppDeps): void {
     }
   );
 
-  /** Erasure of a citizen: identity replaced, sessions revoked, complaint text replaced, files crypto-shredded. */
-  async function eraseCitizen(citizenId: string, dpoId: string, ip: string): Promise<{ complaints: number; files: number }> {
-    const media = await query<{ id: string }>(pools.consent, `SELECT id FROM media.objects WHERE owner_kind = 'CITIZEN' AND owner_id = $1 AND status <> 'ERASED'`, [citizenId]);
-    const out = await withTx(pools.consent, async (c) => {
+  /** Erasure of a citizen: identity replaced, sessions revoked, complaint text & metadata cleared, files crypto-shredded. */
+  async function eraseCitizenInTx(c: import('pg').PoolClient, citizenId: string, dpoId: string, ip: string): Promise<{ complaints: number }> {
+    await c.query(
+      `UPDATE citizen.citizens SET mobile_hash = $2, mobile_number_enc = $3, display_name = NULL, status = 'DISABLED' WHERE id = $1`,
+      [citizenId, randomBytes(32), encryptField(ring, 'ERASED', mobileAad(citizenId))]
+    );
+    await c.query("UPDATE citizen.sessions SET revoked_at = now(), revoke_reason = 'data erased' WHERE citizen_id = $1 AND revoked_at IS NULL", [citizenId]);
+    const g = await c.query<{ id: string; subject: string }>('SELECT id, subject FROM intake.grievances WHERE citizen_id = $1', [citizenId]);
+    for (const x of g.rows) {
       await c.query(
-        `UPDATE citizen.citizens SET mobile_hash = $2, mobile_number_enc = $3, display_name = NULL, status = 'DISABLED' WHERE id = $1`,
-        [citizenId, randomBytes(32), encryptField(ring, 'ERASED', mobileAad(citizenId))]
+        `UPDATE intake.grievances
+            SET description = $2, subject = $3, summary_scrubbed = $2,
+                business_profile = NULL, friction_report = NULL, created_by_ip = NULL,
+                location_lat = NULL, location_lng = NULL, updated_at = now()
+          WHERE id = $1`,
+        [x.id, ERASED_TEXT, scrubPersonalData(x.subject).scrubbed]
       );
-      await c.query("UPDATE citizen.sessions SET revoked_at = now(), revoke_reason = 'data erased' WHERE citizen_id = $1 AND revoked_at IS NULL", [citizenId]);
-      const g = await c.query<{ id: string; subject: string }>('SELECT id, subject FROM intake.grievances WHERE citizen_id = $1', [citizenId]);
-      for (const x of g.rows) await c.query('UPDATE intake.grievances SET description = $2, subject = $3 WHERE id = $1', [x.id, ERASED_TEXT, scrubPersonalData(x.subject).scrubbed]);
-      await writeAudit(c, 'consent', { action: 'dsr.erasure.executed', actorId: dpoId, featureCode: 'consent.requests', targetType: 'citizen', targetId: citizenId, ip, detail: { complaints: g.rows.length, files: media.rows.length } });
-      return g.rows.length;
-    });
-    await eraseMedia(pools, cfg.MEDIA_DIR, ring, media.rows.map((x) => x.id));
-    return { complaints: out, files: media.rows.length };
+      await c.query('UPDATE intake.sla_pauses SET citizen_response = NULL WHERE grievance_id = $1 AND citizen_response IS NOT NULL', [x.id]);
+      await c.query('UPDATE "case".closure_confirmations SET dispute_note = NULL WHERE grievance_id = $1 AND dispute_note IS NOT NULL', [x.id]);
+    }
+    await c.query('UPDATE appeal.appeals SET grounds = $2 WHERE citizen_id = $1', [citizenId, ERASED_TEXT]);
+    await c.query('UPDATE consent.dsr_requests SET detail = NULL, nominee_enc = NULL WHERE citizen_id = $1 AND (detail IS NOT NULL OR nominee_enc IS NOT NULL)', [citizenId]);
+    await writeAudit(c, 'consent', { action: 'dsr.erasure.executed', actorId: dpoId, featureCode: 'consent.requests', targetType: 'citizen', targetId: citizenId, ip, detail: { complaints: g.rows.length } });
+    return { complaints: g.rows.length };
   }
 
   app.post(
@@ -273,18 +289,29 @@ export function registerConsentRoutes(app: App, deps: AppDeps): void {
     },
     async (req) => {
       const auth = req.auth!;
-      const r = await query<{ id: string; kind: string; status: string; citizen_id: string | null }>(pools.consent, 'SELECT id, kind, status, citizen_id FROM consent.dsr_requests WHERE id = $1', [req.params.id]);
-      const d = r.rows[0];
-      if (!d) throw new AppError('NP-CONSENT-0003', {});
-      if (d.status !== 'OPEN') throw new AppError('NP-CONSENT-0004', {});
-      let result: object = {};
-      if (req.body.approve && d.kind === 'ERASURE' && d.citizen_id) result = await eraseCitizen(d.citizen_id, auth.userId, req.ip);
-      await withTx(pools.consent, async (c) => {
-        const u = await c.query("UPDATE consent.dsr_requests SET status = $2, outcome = $3, decided_by = $4, decided_at = now() WHERE id = $1 AND status = 'OPEN'", [d.id, req.body.approve ? 'DONE' : 'REJECTED', req.body.outcome, auth.userId]);
-        if (!u.rowCount) throw new AppError('NP-CONSENT-0004', {});
+      const { result, mediaIds } = await withTx(pools.consent, async (c) => {
+        const r = await c.query<{ id: string; kind: string; status: string; citizen_id: string | null }>(
+          'SELECT id, kind, status, citizen_id FROM consent.dsr_requests WHERE id = $1 FOR UPDATE',
+          [req.params.id]
+        );
+        const d = r.rows[0];
+        if (!d) throw new AppError('NP-CONSENT-0003', {});
+        if (d.status !== 'OPEN') throw new AppError('NP-CONSENT-0004', {});
+        let res: { complaints?: number } = {};
+        let mIds: string[] = [];
+        if (req.body.approve && d.kind === 'ERASURE' && d.citizen_id) {
+          const media = await c.query<{ id: string }>(`SELECT id FROM media.objects WHERE owner_kind = 'CITIZEN' AND owner_id = $1 AND status <> 'ERASED'`, [d.citizen_id]);
+          mIds = media.rows.map((x) => x.id);
+          res = await eraseCitizenInTx(c, d.citizen_id, auth.userId, req.ip);
+        }
+        await c.query("UPDATE consent.dsr_requests SET status = $2, outcome = $3, decided_by = $4, decided_at = now() WHERE id = $1", [
+          d.id, req.body.approve ? 'DONE' : 'REJECTED', req.body.outcome, auth.userId
+        ]);
         await writeAudit(c, 'consent', { action: 'dsr.decided', actorId: auth.userId, featureCode: 'consent.requests', targetType: 'dsr', targetId: d.id, ip: req.ip, detail: { kind: d.kind, approve: req.body.approve } });
+        return { result: res, mediaIds: mIds };
       });
-      return { status: req.body.approve ? 'DONE' : 'REJECTED', ...result };
+      if (mediaIds.length > 0) await eraseMedia(pools, cfg.MEDIA_DIR, ring, mediaIds);
+      return { status: req.body.approve ? 'DONE' : 'REJECTED', ...result, ...(mediaIds.length > 0 || result.complaints !== undefined ? { files: mediaIds.length } : {}) };
     }
   );
 
@@ -453,7 +480,385 @@ export function registerConsentRoutes(app: App, deps: AppDeps): void {
       return { ok: true };
     }
   );
-  // Public monthly compliance report: counts only, never targets or references.
+  // Public monthly compliance report & enhanced Retention Engine (legal holds, dual-control disposal, DSR shredding).
+  app.get(
+    '/api/v1/privacy/retention',
+    {
+      config: { access: { kind: 'feature', feature: 'consent.requests', action: 'view', node: (req) => (req.query as { nodeId: string }).nodeId } },
+      schema: {
+        querystring: z
+          .object({
+            nodeId: z.string().regex(/^[A-Za-z0-9_]{1,64}$/),
+            status: z.enum(['DUE', 'SCHEDULED', 'SHREDDED', 'HELD']).optional()
+          })
+          .strict()
+      }
+    },
+    async (req) => {
+      const subtree = policy.subtree(req.query.nodeId, 5000);
+      const statusClause =
+        req.query.status === 'DUE'
+          ? 'AND shredded_at IS NULL AND legal_hold = false AND due_at <= now()'
+          : req.query.status === 'SCHEDULED'
+            ? 'AND shredded_at IS NULL AND legal_hold = false AND due_at > now()'
+            : req.query.status === 'HELD'
+              ? 'AND legal_hold = true'
+              : req.query.status === 'SHREDDED'
+                ? 'AND shredded_at IS NOT NULL'
+                : '';
+      const [items, summary, approvals] = await Promise.all([
+        query<{
+          id: string; entity_kind: string; entity_id: string; node_id: string; due_at: string;
+          shredded_at: string | null; ledger_event_id: string | null; created_at: string;
+          classification: string; legal_basis: string; retention_days: number; owner_user_id: string | null;
+          review_at: string | null; legal_hold: boolean; legal_hold_reason: string | null;
+          disposal_status: string; disposal_approved_by: string | null; disposal_approved_at: string | null;
+        }>(
+          pools.consent,
+          `SELECT id, entity_kind, entity_id, node_id, due_at, shredded_at, ledger_event_id, created_at,
+                  classification, legal_basis, retention_days, owner_user_id, review_at,
+                  legal_hold, legal_hold_reason, disposal_status, disposal_approved_by, disposal_approved_at
+             FROM consent.retention_items
+            WHERE node_id = ANY($1::text[]) ${statusClause}
+            ORDER BY due_at ASC LIMIT 200`,
+          [subtree]
+        ),
+        query<{ due: number; scheduled: number; shredded: number; held: number }>(
+          pools.consent,
+          `SELECT
+             count(*) FILTER (WHERE shredded_at IS NULL AND legal_hold = false AND due_at <= now())::int AS due,
+             count(*) FILTER (WHERE shredded_at IS NULL AND legal_hold = false AND due_at > now())::int AS scheduled,
+             count(*) FILTER (WHERE shredded_at IS NOT NULL)::int AS shredded,
+             count(*) FILTER (WHERE legal_hold = true AND shredded_at IS NULL)::int AS held
+           FROM consent.retention_items WHERE node_id = ANY($1::text[])`,
+          [subtree]
+        ),
+        query(
+          pools.consent,
+          `SELECT da.id, da.retention_item_id AS "retentionItemId", da.requested_by AS "requestedBy",
+                  da.approver_id AS "approverId", da.decision, da.reason, da.created_at AS "createdAt"
+             FROM consent.disposal_approvals da
+             JOIN consent.retention_items ri ON ri.id = da.retention_item_id
+            WHERE ri.node_id = ANY($1::text[])
+            ORDER BY da.created_at DESC LIMIT 100`,
+          [subtree]
+        )
+      ]);
+      const counts = summary.rows[0] ?? { due: 0, scheduled: 0, shredded: 0, held: 0 };
+      return {
+        nodeId: req.query.nodeId,
+        counts,
+        approvals: approvals.rows,
+        items: items.rows.map((x) => ({
+          id: x.id,
+          entityKind: x.entity_kind,
+          entityId: x.entity_id,
+          nodeId: x.node_id,
+          dueAt: x.due_at,
+          shreddedAt: x.shredded_at,
+          ledgerEventId: x.ledger_event_id,
+          createdAt: x.created_at,
+          classification: x.classification,
+          legalBasis: x.legal_basis,
+          retentionDays: x.retention_days,
+          ownerUserId: x.owner_user_id,
+          reviewAt: x.review_at,
+          legalHold: x.legal_hold,
+          legalHoldReason: x.legal_hold_reason,
+          disposalStatus: x.disposal_status,
+          disposalApprovedBy: x.disposal_approved_by,
+          disposalApprovedAt: x.disposal_approved_at
+        }))
+      };
+    }
+  );
+
+  app.post(
+    '/api/v1/privacy/retention/items',
+    {
+      config: { access: { kind: 'feature', feature: 'consent.requests', action: 'update', node: (req) => (req.body as { nodeId: string }).nodeId } },
+      schema: {
+        body: z
+          .object({
+            entityKind: z.enum(['GRIEVANCE', 'MEDIA', 'CITIZEN', 'DSR']),
+            entityId: z.string().uuid(),
+            nodeId: z.string().regex(/^[A-Za-z0-9_]{1,64}$/),
+            dueAt: z.string().datetime(),
+            classification: z.enum(['PUBLIC', 'STANDARD', 'PERSONAL', 'SENSITIVE', 'LEGAL_EVIDENCE']).default('STANDARD'),
+            legalBasis: z.string().trim().min(3).max(200).default('DPDP Act 2023 s.8(7)'),
+            retentionDays: z.number().int().min(1).max(3650).default(365),
+            ownerUserId: z.string().uuid().optional(),
+            reviewAt: z.string().datetime().optional(),
+            legalHold: z.boolean().default(false),
+            legalHoldReason: z.string().trim().max(500).optional()
+          })
+          .strict()
+      }
+    },
+    async (req, reply) => {
+      const auth = req.auth!;
+      const b = req.body;
+      const r = await withTx(pools.consent, async (c) => {
+        const up = await c.query<{ id: string }>(
+          `INSERT INTO consent.retention_items
+             (entity_kind, entity_id, node_id, due_at, classification, legal_basis, retention_days,
+              owner_user_id, review_at, legal_hold, legal_hold_reason, legal_hold_by, legal_hold_at, disposal_status)
+           VALUES ($1,$2,$3,$4::timestamptz,$5,$6,$7,$8,COALESCE($9::timestamptz,$4::timestamptz),$10,$11,$12,CASE WHEN $10 THEN now() ELSE NULL END,CASE WHEN $10 THEN 'LEGAL_HOLD' ELSE 'ACTIVE' END)
+           ON CONFLICT (entity_kind, entity_id) DO UPDATE
+             SET node_id = EXCLUDED.node_id,
+                 due_at = EXCLUDED.due_at,
+                 classification = EXCLUDED.classification,
+                 legal_basis = EXCLUDED.legal_basis,
+                 retention_days = EXCLUDED.retention_days,
+                 legal_hold = EXCLUDED.legal_hold,
+                 legal_hold_reason = EXCLUDED.legal_hold_reason,
+                 disposal_status = EXCLUDED.disposal_status
+           WHERE consent.retention_items.shredded_at IS NULL
+           RETURNING id`,
+          [
+            b.entityKind, b.entityId, b.nodeId, b.dueAt, b.classification, b.legalBasis,
+            b.retentionDays, b.ownerUserId ?? auth.userId, b.reviewAt ?? null,
+            b.legalHold, b.legalHoldReason ?? null, b.legalHold ? auth.userId : null
+          ]
+        );
+        if (!up.rows[0]) throw new AppError('NP-CONSENT-0004', {});
+        await writeAudit(c, 'consent', {
+          action: 'consent.retention.scheduled',
+          actorId: auth.userId,
+          targetType: b.entityKind.toLowerCase(),
+          targetId: b.entityId,
+          ip: req.ip,
+          detail: { nodeId: b.nodeId, dueAt: b.dueAt, classification: b.classification, legalHold: b.legalHold }
+        });
+        return up.rows[0]!;
+      });
+      void reply.status(201);
+      return { id: r.id };
+    }
+  );
+
+  /** Places or releases a legal hold on a retention record (`NP-RET-0001` blocks disposal while held). */
+  app.post(
+    '/api/v1/privacy/retention/:id/hold',
+    {
+      config: { access: { kind: 'feature', feature: 'consent.requests', action: 'update', node: () => policy.rootId() } },
+      schema: {
+        params: z.object({ id: z.string().uuid() }).strict(),
+        body: z.object({ hold: z.boolean(), reason: z.string().trim().min(3).max(500) }).strict()
+      }
+    },
+    async (req) => {
+      const auth = req.auth!;
+      await withTx(pools.consent, async (c) => {
+        const up = await c.query<{ node_id: string; shredded_at: string | null }>(
+          `UPDATE consent.retention_items
+              SET legal_hold = $2,
+                  legal_hold_reason = $3,
+                  legal_hold_by = $4,
+                  legal_hold_at = CASE WHEN $2 THEN now() ELSE NULL END,
+                  disposal_status = CASE WHEN shredded_at IS NOT NULL THEN disposal_status WHEN $2 THEN 'LEGAL_HOLD' ELSE 'REVIEW_DUE' END
+            WHERE id = $1
+            RETURNING node_id, shredded_at`,
+          [req.params.id, req.body.hold, req.body.reason, auth.userId]
+        );
+        if (!up.rows[0]) throw new AppError('NP-RET-0003', { id: req.params.id });
+        if (up.rows[0].shredded_at) throw new AppError('NP-CONSENT-0004', { id: req.params.id });
+        await writeAudit(c, 'consent', {
+          action: req.body.hold ? 'consent.retention.legal_hold_placed' : 'consent.retention.legal_hold_released',
+          actorId: auth.userId,
+          targetType: 'retention_item',
+          targetId: req.params.id,
+          ip: req.ip,
+          detail: req.body
+        });
+      });
+      return { ok: true, id: req.params.id, legalHold: req.body.hold };
+    }
+  );
+
+  /** Records dual-control disposal approval (`approver_id !== owner_user_id`), blocking on legal holds. */
+  app.post(
+    '/api/v1/privacy/retention/:id/disposal-decide',
+    {
+      config: { access: { kind: 'feature', feature: 'consent.requests', action: 'update', node: () => policy.rootId() } },
+      schema: {
+        params: z.object({ id: z.string().uuid() }).strict(),
+        body: z.object({
+          approve: z.boolean(),
+          reason: z.string().trim().min(3).max(500)
+        }).strict()
+      }
+    },
+    async (req) => {
+      const auth = req.auth!;
+      await withTx(pools.consent, async (c) => {
+        const cur = await c.query<{ legal_hold: boolean; owner_user_id: string | null; node_id: string }>(
+          'SELECT legal_hold, owner_user_id, node_id FROM consent.retention_items WHERE id = $1 FOR UPDATE',
+          [req.params.id]
+        );
+        if (!cur.rows[0]) throw new AppError('NP-RET-0003', { id: req.params.id });
+        if (cur.rows[0].legal_hold && req.body.approve) throw new AppError('NP-RET-0001', { id: req.params.id });
+        const requesterId = cur.rows[0].owner_user_id && cur.rows[0].owner_user_id !== auth.userId
+          ? cur.rows[0].owner_user_id
+          : auth.userId;
+        if (cur.rows[0].owner_user_id && cur.rows[0].owner_user_id === auth.userId && req.body.approve) {
+          throw new AppError('NP-RET-0002', { id: req.params.id });
+        }
+        await c.query(
+          `INSERT INTO consent.disposal_approvals (retention_item_id, requested_by, approver_id, decision, reason)
+           SELECT $1, $2, $3, $4, $5 WHERE $2 <> $3`,
+          [req.params.id, requesterId, auth.userId, req.body.approve ? 'APPROVED' : 'REJECTED', req.body.reason]
+        );
+        await c.query(
+          `UPDATE consent.retention_items
+              SET disposal_status = $2,
+                  disposal_approved_by = CASE WHEN $3 THEN $4 ELSE disposal_approved_by END,
+                  disposal_approved_at = CASE WHEN $3 THEN now() ELSE disposal_approved_at END,
+                  disposal_note = $5
+            WHERE id = $1`,
+          [req.params.id, req.body.approve ? 'APPROVED_DISPOSAL' : 'LEGAL_HOLD', req.body.approve, auth.userId, req.body.reason]
+        );
+        await writeAudit(c, 'consent', {
+          action: req.body.approve ? 'consent.retention.disposal_approved' : 'consent.retention.disposal_rejected',
+          actorId: auth.userId,
+          targetType: 'retention_item',
+          targetId: req.params.id,
+          ip: req.ip,
+          detail: req.body
+        });
+      });
+      return { ok: true, id: req.params.id };
+    }
+  );
+
+  app.post(
+    '/api/v1/privacy/retention/sweep',
+    {
+      config: { access: { kind: 'feature', feature: 'consent.requests', action: 'update', node: (req) => (req.body as { nodeId: string }).nodeId } },
+      schema: {
+        body: z
+          .object({
+            nodeId: z.string().regex(/^[A-Za-z0-9_]{1,64}$/),
+            maxItems: z.number().int().min(1).max(200).optional(),
+            seedDaysOld: z.number().int().min(1).max(3650).optional()
+          })
+          .strict()
+      }
+    },
+    async (req) => {
+      const auth = req.auth!;
+      const subtree = policy.subtree(req.body.nodeId, 5000);
+      const limit = req.body.maxItems ?? 50;
+      const mediaIdsToErase: string[] = [];
+
+      const result = await withTx(pools.consent, async (c) => {
+        let enrolled = 0;
+        if (req.body.seedDaysOld !== undefined) {
+          const insG = await c.query(
+            `INSERT INTO consent.retention_items (entity_kind, entity_id, node_id, due_at, owner_user_id)
+             SELECT 'GRIEVANCE', g.id, g.node_id, coalesce(g.resolved_at, g.created_at) + make_interval(days => $2::int), $3
+               FROM intake.grievances g
+              WHERE g.node_id = ANY($1::text[])
+                AND g.status IN ('RESOLVED', 'CLOSED', 'REJECTED', 'MERGED')
+                AND coalesce(g.resolved_at, g.created_at) <= now() - make_interval(days => $2::int)
+             ON CONFLICT (entity_kind, entity_id) DO NOTHING`,
+            [subtree, req.body.seedDaysOld, auth.userId]
+          );
+          const insD = await c.query(
+            `INSERT INTO consent.retention_items (entity_kind, entity_id, node_id, due_at, owner_user_id)
+             SELECT 'DSR', d.id, d.node_id, COALESCE(d.decided_at, d.requested_at) + make_interval(days => $2::int), $3
+               FROM consent.dsr_requests d
+              WHERE d.node_id = ANY($1::text[])
+                AND d.status IN ('DONE', 'REJECTED')
+                AND COALESCE(d.decided_at, d.requested_at) <= now() - make_interval(days => $2::int)
+             ON CONFLICT (entity_kind, entity_id) DO NOTHING`,
+            [subtree, req.body.seedDaysOld, auth.userId]
+          );
+          enrolled = (insG.rowCount ?? 0) + (insD.rowCount ?? 0);
+        }
+
+        // Legal holds and active PRESERVATION orders block automated disposal cleanly.
+        const preservedOrders = await c.query<{ target_ref: string }>(
+          `SELECT DISTINCT target_ref FROM consent.legal_orders WHERE kind = 'PRESERVATION' AND status = 'RECEIVED'`
+        );
+        const blockedRefs = new Set(preservedOrders.rows.map((r) => r.target_ref));
+
+        const due = await c.query<{ id: string; entity_kind: string; entity_id: string; node_id: string }>(
+          `SELECT id, entity_kind, entity_id, node_id
+             FROM consent.retention_items
+            WHERE node_id = ANY($1::text[])
+              AND shredded_at IS NULL
+              AND legal_hold = false
+              AND disposal_status <> 'LEGAL_HOLD'
+              AND due_at <= now()
+            ORDER BY due_at ASC
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED`,
+          [subtree, limit]
+        );
+
+        let shredded = 0;
+        let heldSkipped = 0;
+        for (const item of due.rows) {
+          if (blockedRefs.has(item.node_id) || blockedRefs.has(item.entity_id) || blockedRefs.has('ALL')) {
+            await c.query(
+              `UPDATE consent.retention_items SET legal_hold = true, legal_hold_reason = 'Active PRESERVATION legal order', disposal_status = 'LEGAL_HOLD' WHERE id = $1`,
+              [item.id]
+            );
+            heldSkipped++;
+            continue;
+          }
+          if (item.entity_kind === 'GRIEVANCE') {
+            const g = await c.query<{ subject: string }>('SELECT subject FROM intake.grievances WHERE id = $1', [item.entity_id]);
+            if (g.rows[0]) {
+              await c.query(
+                `UPDATE intake.grievances
+                    SET description = $2, subject = $3, summary_scrubbed = $2,
+                        business_profile = NULL, friction_report = NULL, location_lat = NULL, location_lng = NULL, created_by_ip = NULL, updated_at = now()
+                  WHERE id = $1`,
+                [item.entity_id, '[erased under retention schedule]', scrubPersonalData(g.rows[0].subject).scrubbed]
+              );
+              await c.query('UPDATE intake.sla_pauses SET citizen_response = NULL WHERE grievance_id = $1 AND citizen_response IS NOT NULL', [item.entity_id]);
+              await c.query('UPDATE "case".closure_confirmations SET dispute_note = NULL WHERE grievance_id = $1 AND dispute_note IS NOT NULL', [item.entity_id]);
+            }
+            const m = await c.query<{ id: string }>("SELECT id FROM media.objects WHERE grievance_id = $1 AND status <> 'ERASED'", [item.entity_id]);
+            for (const row of m.rows) mediaIdsToErase.push(row.id);
+          } else if (item.entity_kind === 'CITIZEN') {
+            await eraseCitizenInTx(c, item.entity_id, auth.userId, req.ip);
+          } else if (item.entity_kind === 'MEDIA') {
+            mediaIdsToErase.push(item.entity_id);
+          } else if (item.entity_kind === 'DSR') {
+            await c.query(
+              `UPDATE consent.dsr_requests SET detail = '[erased under retention schedule]', nominee_enc = NULL, receipt_hash = NULL WHERE id = $1`,
+              [item.entity_id]
+            );
+          }
+          const eventId = await writeAudit(c, 'consent', {
+            action: 'consent.retention.shredded',
+            actorId: auth.userId,
+            targetType: item.entity_kind.toLowerCase(),
+            targetId: item.entity_id,
+            ip: req.ip,
+            detail: { retentionItemId: item.id, nodeId: item.node_id }
+          });
+          await c.query(
+            `UPDATE consent.retention_items
+                SET shredded_at = now(), ledger_event_id = $2, disposal_status = 'DISPOSED'
+              WHERE id = $1`,
+            [item.id, eventId]
+          );
+          shredded++;
+        }
+        return { enrolled, shredded, heldSkipped };
+      });
+      // Erase physical media AFTER database transaction commits so rollbacks never destroy files.
+      if (mediaIdsToErase.length > 0) {
+        await eraseMedia(pools, cfg.MEDIA_DIR, ring, [...new Set(mediaIdsToErase)]);
+      }
+      return { ok: true, ...result, mediaErased: new Set(mediaIdsToErase).size };
+    }
+  );
+
   app.get(
     '/api/v1/public/compliance-report',
     { config: { access: { kind: 'public' } }, schema: { querystring: z.object({ month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/) }).strict() } },

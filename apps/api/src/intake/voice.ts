@@ -16,6 +16,7 @@ import { AppError } from '../core/errors.js';
 import { query, withTx } from '../db/pools.js';
 import { writeAudit } from '../audit/outbox.js';
 import type { App, AppDeps } from '../http/app.js';
+import { rolesOf } from '../http/app.js';
 import { resolveActor } from '../http/actor.js';
 import { citizenLookupKey, lookupHash } from '../security/crypto.js';
 import { scrubPersonalData } from './scrub.js';
@@ -154,8 +155,9 @@ export function registerVoiceRoutes(app: App, deps: AppDeps): void {
         if (!OPEN.includes(src.status) || !OPEN.includes(dst.status)) throw new AppError('NP-CASE-0006', { src: src.status, dst: dst.status });
         if (src.node_id !== dst.node_id) throw new AppError('NP-CASE-0007', {});
         const srcSupports = await c.query<{ n: number }>('SELECT count(*)::int AS n FROM intake.supports WHERE grievance_id = $1', [src.id]);
+        await c.query('UPDATE intake.sla_pauses SET resumed_at = now(), resumed_by = $2 WHERE grievance_id = $1 AND resumed_at IS NULL', [src.id, auth.userId]);
         await c.query(
-          `UPDATE intake.grievances SET status = 'MERGED', merged_into = $2, updated_at = now() WHERE id = $1`,
+          `UPDATE intake.grievances SET status = 'MERGED', merged_into = $2, sla_paused_at = NULL, updated_at = now() WHERE id = $1`,
           [src.id, dst.id]
         );
         // Supports carry over as a count (nullifiers are per complaint, so a person may have supported both).
@@ -175,7 +177,8 @@ export function registerVoiceRoutes(app: App, deps: AppDeps): void {
           [dst.id, src.id, dst.citizen_id]
         );
         await writeAudit(c, 'intake', {
-          action: 'intake.grievance.merged', actorId: auth.userId, featureCode: 'intake.grievances', scopePath: policy.pathOf(src.node_id).join('.'),
+          action: 'intake.grievance.merged', actorId: auth.userId, actorRoles: rolesOf(req), decision: req.decision?.decision ?? null,
+          featureCode: 'intake.grievances', scopePath: policy.pathOf(src.node_id).join('.'),
           targetType: 'grievance', targetId: src.id, ip: req.ip, detail: { into: dst.id }
         });
         return { mergedInto: dst.id, referenceCode: dst.reference_code };

@@ -131,8 +131,11 @@ export async function dispatchNotifications(pool: pg.Pool, ring: KeyRing, sms: S
       if (m.citizen_status !== 'ACTIVE') { await set(m.id, 'SUPPRESSED', 'citizen account not active'); out.suppressed++; continue; }
       if (m.sms_enabled === false) { await set(m.id, 'SUPPRESSED', 'citizen turned SMS off'); out.suppressed++; continue; }
       if (m.priority !== 'EMERGENCY' && m.grievance_id) {
-        // A newer update for the same complaint makes this one stale: send only the latest state.
-        const newer = await client.query("SELECT 1 FROM notify.outbox WHERE grievance_id = $1 AND status = 'QUEUED' AND id > $2 LIMIT 1", [m.grievance_id, m.id]);
+        // A newer update for the same complaint & recipient makes this one stale: send only the latest state.
+        const newer = await client.query(
+          "SELECT 1 FROM notify.outbox WHERE grievance_id = $1 AND recipient_id = $2 AND status = 'QUEUED' AND id > $3 LIMIT 1",
+          [m.grievance_id, m.recipient_id, m.id]
+        );
         if (newer.rowCount) { await set(m.id, 'SUPPRESSED', 'superseded by a newer update'); out.suppressed++; continue; }
       }
       if (m.priority !== 'EMERGENCY' && inQuietHours(now, opts.quietStartHour, opts.quietEndHour)) {

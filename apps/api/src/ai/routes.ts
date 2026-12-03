@@ -24,9 +24,11 @@ import { query, withTx } from '../db/pools.js';
 import { writeAudit } from '../audit/outbox.js';
 import { moduleRateLimit } from '../db/module-rate-limit.js';
 import { scrubPersonalData } from '../intake/scrub.js';
-import type { App, AppDeps } from '../http/app.js';
-import { AI_FEATURES, aiFeature } from './features.js';
-import { callProvider, type AiInput, type ProviderRow } from './providers.js';
+import { authOf, rolesOf, type App, type AppDeps } from '../http/app.js';
+import { sha256 } from '../security/crypto.js';
+import { AI_FEATURES, AI_FEATURE_CODES, aiFeature } from './features.js';
+import { callProvider, isApprovedLocalHost, type AiInput, type ProviderRow } from './providers.js';
+import { buildConversationalStep, detectWorkflow, extractSlotsFromSpeech, type VoiceCapturedState, type VoiceWorkflow } from './conversational.js';
 
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
 const nodeQuery = z.object({ nodeId: nodeIdField }).strict();
@@ -54,14 +56,46 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
     return r.rows[0] ?? null;
   }
   async function provider(code: string): Promise<ProviderRow | null> {
-    const r = await query<ProviderRow>(pools.ai, 'SELECT code, name, model_class, protocol, endpoint, model, hosted_in_india, key_env, enabled FROM ai.providers WHERE code = $1', [code]);
+    const r = await query<ProviderRow>(
+      pools.ai,
+      `SELECT code, name, model_class, protocol, endpoint, model, hosted_in_india, key_env, enabled,
+              is_local, runtime_kind, workload_tags, last_health_ok, last_health_at, last_latency_ms, description
+         FROM ai.providers WHERE code = $1`,
+      [code]
+    );
     return r.rows[0] ?? null;
   }
-  const providerOut = (p: ProviderRow) => ({
-    code: p.code, name: p.name, modelClass: p.model_class, protocol: p.protocol, endpoint: p.endpoint, model: p.model,
-    hostedInIndia: p.hosted_in_india, keyEnv: p.key_env, keyPresent: p.key_env ? Boolean(process.env[p.key_env]) : null, enabled: p.enabled,
-    hostAllowed: p.endpoint ? allowedHosts.includes(new URL(p.endpoint).host) : null
-  });
+  const safeHost = (url: string | null): string | null => {
+    if (!url) return null;
+    try {
+      return new URL(url).host;
+    } catch {
+      return null;
+    }
+  };
+  const providerOut = (p: ProviderRow) => {
+    const host = safeHost(p.endpoint);
+    let localApproved = false;
+    if (p.endpoint && p.is_local) {
+      try {
+        localApproved = isApprovedLocalHost(new URL(p.endpoint), allowedHosts);
+      } catch {
+        localApproved = false;
+      }
+    }
+    return {
+      code: p.code, name: p.name, modelClass: p.model_class, protocol: p.protocol, endpoint: p.endpoint, model: p.model,
+      hostedInIndia: p.hosted_in_india, keyEnv: p.key_env, keyPresent: p.key_env ? Boolean(process.env[p.key_env]) : null, enabled: p.enabled,
+      isLocal: Boolean(p.is_local),
+      runtimeKind: p.runtime_kind ?? (p.protocol === 'LOCAL_RULES' ? 'LOCAL_RULES' : 'HOSTED'),
+      workloadTags: Array.isArray(p.workload_tags) ? p.workload_tags : [],
+      lastHealthOk: p.last_health_ok ?? null,
+      lastHealthAt: p.last_health_at ?? null,
+      lastLatencyMs: p.last_latency_ms ?? null,
+      description: p.description ?? null,
+      hostAllowed: p.protocol === 'LOCAL_RULES' ? true : localApproved || (host ? allowedHosts.includes(host) : null)
+    };
+  };
 
   /**
    * Runs one feature: binding → provider (→ fallback) → log + audit. Returns the answer.
@@ -141,8 +175,193 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
     '/api/v1/ai/providers',
     { config: { access: { kind: 'feature', feature: 'ai.admin', action: 'view', node: (req) => (req.query as { nodeId: string }).nodeId } }, schema: { querystring: nodeQuery } },
     async () => {
-      const r = await query<ProviderRow>(pools.ai, 'SELECT code, name, model_class, protocol, endpoint, model, hosted_in_india, key_env, enabled FROM ai.providers ORDER BY code');
+      const r = await query<ProviderRow>(
+        pools.ai,
+        `SELECT code, name, model_class, protocol, endpoint, model, hosted_in_india, key_env, enabled,
+                is_local, runtime_kind, workload_tags, last_health_ok, last_health_at, last_latency_ms, description
+           FROM ai.providers ORDER BY is_local DESC, code`
+      );
       return { providers: r.rows.map(providerOut), allowedHosts };
+    }
+  );
+
+  /** Registers or updates a locally hosted SLM/LLM/ASR endpoint (Ollama, vLLM, llama.cpp, LM Studio, Whisper). */
+  app.post(
+    '/api/v1/ai/providers/local',
+    {
+      config: { access: { kind: 'feature', feature: 'ai.admin', action: 'create', node: (req) => (req.body as { nodeId: string }).nodeId } },
+      schema: {
+        body: z.object({
+          nodeId: nodeIdField,
+          code: z.string().regex(/^[a-z][a-z0-9_]{1,40}$/),
+          name: z.string().trim().min(2).max(200),
+          modelClass: z.enum(['LLM', 'SLM', 'ASR']),
+          runtimeKind: z.enum(['OLLAMA', 'VLLM', 'LLAMACPP', 'LMSTUDIO', 'WHISPER_LOCAL', 'HOSTED']).default('OLLAMA'),
+          endpoint: z.string().url().max(500).regex(/^https?:\/\//),
+          model: z.string().trim().min(1).max(200),
+          isLocal: z.boolean().default(true),
+          hostedInIndia: z.boolean().default(true),
+          keyEnv: z.string().regex(/^AI_KEY_[A-Z0-9_]{1,40}$/).nullable().optional(),
+          workloadTags: z.array(z.string().min(2).max(60)).max(20).default([]),
+          description: z.string().trim().max(400).optional(),
+          enabled: z.boolean().default(true)
+        }).strict()
+      }
+    },
+    async (req, reply) => {
+      const auth = authOf(req);
+      const b = req.body;
+      const u = new URL(b.endpoint);
+      if (b.isLocal && u.protocol === 'http:' && !isApprovedLocalHost(u, allowedHosts)) {
+        throw new AppError('NP-AI-0003', { reason: 'HTTP endpoint must target a local/private SLM host or be in AI_ALLOWED_HOSTS', host: u.host });
+      }
+      if (!b.isLocal && u.protocol !== 'https:') {
+        throw new AppError('NP-AI-0003', { reason: 'Remote hosted model endpoints must use HTTPS', host: u.host });
+      }
+      await withTx(pools.ai, async (c) => {
+        await c.query(
+          `INSERT INTO ai.providers
+             (code, name, model_class, protocol, endpoint, model, hosted_in_india, key_env, enabled, is_local, runtime_kind, workload_tags, description, updated_at)
+           VALUES ($1,$2,$3,'OPENAI_COMPATIBLE',$4,$5,$6,$7,$8,$9,$10,$11,$12,now())
+           ON CONFLICT (code) DO UPDATE
+             SET name = EXCLUDED.name,
+                 model_class = EXCLUDED.model_class,
+                 endpoint = EXCLUDED.endpoint,
+                 model = EXCLUDED.model,
+                 hosted_in_india = EXCLUDED.hosted_in_india,
+                 key_env = EXCLUDED.key_env,
+                 enabled = EXCLUDED.enabled,
+                 is_local = EXCLUDED.is_local,
+                 runtime_kind = EXCLUDED.runtime_kind,
+                 workload_tags = EXCLUDED.workload_tags,
+                 description = EXCLUDED.description,
+                 updated_at = now()`,
+          [
+            b.code, b.name, b.modelClass, b.endpoint, b.model, b.hostedInIndia,
+            b.keyEnv ?? null, b.enabled, b.isLocal, b.runtimeKind, JSON.stringify(b.workloadTags), b.description ?? null
+          ]
+        );
+        await writeAudit(c, 'ai', {
+          action: 'ai.local_provider.saved',
+          actorId: auth.userId,
+          actorRoles: rolesOf(req),
+          featureCode: 'ai.admin',
+          scopePath: policy.pathOf(b.nodeId).join('.'),
+          targetType: 'ai_provider',
+          targetId: b.code,
+          decision: req.decision?.decision ?? null,
+          ip: req.ip,
+          detail: { modelClass: b.modelClass, runtimeKind: b.runtimeKind, isLocal: b.isLocal, workloadTags: b.workloadTags }
+        });
+      });
+      void reply.status(201);
+      return { ok: true, provider: providerOut((await provider(b.code))!) };
+    }
+  );
+
+  /** Probes reachability and discovers available models on a registered local or hosted SLM/LLM server. */
+  app.post(
+    '/api/v1/ai/providers/:code/probe',
+    {
+      config: { access: { kind: 'feature', feature: 'ai.admin', action: 'view', node: (req) => (req.query as { nodeId?: string }).nodeId ?? policy.rootId() } },
+      schema: {
+        params: z.object({ code: z.string().regex(/^[a-z][a-z0-9_]{1,40}$/) }).strict(),
+        querystring: z.object({ nodeId: nodeIdField.optional() }).strict()
+      }
+    },
+    async (req) => {
+      const p = await provider(req.params.code);
+      if (!p) throw new AppError('NP-AI-0001', { provider: req.params.code });
+      if (p.protocol === 'LOCAL_RULES') {
+        return { code: p.code, reachable: true, latencyMs: 0, models: [p.model], note: 'Built-in deterministic engine active' };
+      }
+      const started = Date.now();
+      let reachable = false;
+      let models: string[] = [];
+      let detail = '';
+      try {
+        const base = (p.endpoint ?? '').replace(/\/+$/, '');
+        const headers: Record<string, string> = {};
+        if (p.key_env && process.env[p.key_env]) headers.authorization = `Bearer ${process.env[p.key_env]}`;
+        const probeUrls = p.runtime_kind === 'OLLAMA' ? [`${base}/models`, `${base.replace(/\/v1$/, '')}/api/tags`] : [`${base}/models`];
+        for (const u of probeUrls) {
+          const r = await fetch(u, { headers, signal: AbortSignal.timeout(3000) });
+          if (r.ok) {
+            const j = (await r.json().catch(() => null)) as { data?: { id: string }[]; models?: { name: string }[] } | null;
+            models = (j?.data?.map((m) => m.id) ?? j?.models?.map((m) => m.name) ?? []).slice(0, 30);
+            reachable = true;
+            break;
+          }
+          detail = `HTTP ${r.status}`;
+        }
+      } catch (e) {
+        detail = e instanceof Error ? e.message : 'connection failed';
+      }
+      const latencyMs = Date.now() - started;
+      await query(
+        pools.ai,
+        'UPDATE ai.providers SET last_health_ok = $2, last_health_at = now(), last_latency_ms = $3 WHERE code = $1',
+        [p.code, reachable, latencyMs]
+      );
+      return { code: p.code, reachable, latencyMs, models, detail: reachable ? 'OK' : detail || 'Endpoint offline; local_rules fallback ready' };
+    }
+  );
+
+  /** Directly binds a workload/feature at a governance node to an SLM/LLM/ASR model (for Super Admin / AI Admin). */
+  app.post(
+    '/api/v1/ai/workloads/assign',
+    {
+      config: { access: { kind: 'feature', feature: 'ai.admin', action: 'update', node: (req) => (req.body as { nodeId: string }).nodeId } },
+      schema: {
+        body: z.object({
+          nodeId: nodeIdField,
+          feature: z.enum(AI_FEATURE_CODES as [string, ...string[]]),
+          providerCode: z.string().regex(/^[a-z][a-z0-9_]{1,40}$/).nullable(),
+          fallbackCode: z.string().regex(/^[a-z][a-z0-9_]{1,40}$/).nullable().optional(),
+          maxOutputTokens: z.number().int().min(16).max(4000).default(500)
+        }).strict()
+      }
+    },
+    async (req) => {
+      const auth = authOf(req);
+      const b = req.body;
+      policy.node(b.nodeId);
+      const feat = aiFeature(b.feature)!;
+      if (b.providerCode) {
+        const p = await provider(b.providerCode);
+        if (!p) throw new AppError('NP-AI-0001', { provider: b.providerCode });
+        if (!feat.classes.includes(p.model_class)) throw new AppError('NP-AI-0004', { reason: `${p.model_class} cannot serve ${feat.code}` });
+      }
+      await withTx(pools.ai, async (c) => {
+        await c.query(
+          `INSERT INTO ai.bindings (node_id, feature, provider_code, fallback_code, max_output_tokens, updated_at)
+           VALUES ($1,$2,$3,$4,$5,now())
+           ON CONFLICT (node_id, feature) DO UPDATE
+             SET provider_code = EXCLUDED.provider_code,
+                 fallback_code = EXCLUDED.fallback_code,
+                 max_output_tokens = EXCLUDED.max_output_tokens,
+                 updated_at = now()`,
+          [b.nodeId, b.feature, b.providerCode, b.fallbackCode ?? 'local_rules', b.maxOutputTokens]
+        );
+        await c.query(
+          `INSERT INTO ai.bindings_history (node_id, feature, provider_code, fallback_code, max_output_tokens)
+           VALUES ($1,$2,$3,$4,$5)`,
+          [b.nodeId, b.feature, b.providerCode, b.fallbackCode ?? 'local_rules', b.maxOutputTokens]
+        );
+        await writeAudit(c, 'ai', {
+          action: 'ai.workload.assigned',
+          actorId: auth.userId,
+          actorRoles: rolesOf(req),
+          featureCode: 'ai.admin',
+          scopePath: policy.pathOf(b.nodeId).join('.'),
+          targetType: 'ai_binding',
+          targetId: `${b.nodeId}:${b.feature}`,
+          decision: req.decision?.decision ?? null,
+          ip: req.ip,
+          detail: { feature: b.feature, providerCode: b.providerCode, fallbackCode: b.fallbackCode ?? 'local_rules' }
+        });
+      });
+      return { ok: true, nodeId: b.nodeId, feature: b.feature, providerCode: b.providerCode, fallbackCode: b.fallbackCode ?? 'local_rules' };
     }
   );
 
@@ -232,7 +451,7 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
         scrubbed = s.found;
       }
       const auth = req.auth!;
-      return run(req, { id: auth.userId, roles: auth.assignments.map((a) => a.role) }, b.nodeId, b.feature, input, scrubbed);
+      return run(req, { id: auth.userId, roles: rolesOf(req) }, b.nodeId, b.feature, input, scrubbed);
     }
   );
 
@@ -249,10 +468,193 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
         throw new AppError('NP-AI-0004', { reason: 'send the voice note as the request body with an audio content type' });
       }
       const auth = req.auth!;
-      const out = await run(req, { id: auth.userId, roles: auth.assignments.map((a) => a.role) }, req.query.nodeId, 'voice.transcribe', { kind: 'AUDIO', bytes: req.body, mime }, []);
+      const out = await run(req, { id: auth.userId, roles: rolesOf(req) }, req.query.nodeId, 'voice.transcribe', { kind: 'AUDIO', bytes: req.body, mime }, []);
       // The transcript itself may contain personal details the speaker said; it goes back only to the caller and is scrubbed for display.
       const s = scrubPersonalData(out.answer);
       return { ...out, answer: s.scrubbed, scrubbed: s.found };
+    }
+  );
+
+  // ===== Public Conversational Speech Assistant across ALL Workflows =========
+  app.post(
+    '/api/v1/public/voice/transcribe',
+    {
+      config: { access: { kind: 'public' } },
+      bodyLimit: AUDIO_MAX,
+      schema: { querystring: z.object({ nodeId: nodeIdField }).strict() }
+    },
+    async (req) => {
+      await moduleRateLimit(pools.ai, 'ai', `pub-asr:${sha256(req.ip).toString('hex')}`, 30, 3600);
+      const mime = String(req.headers['content-type'] ?? '').split(';')[0]!.trim();
+      if (!(AUDIO_MIMES as readonly string[]).includes(mime) || !Buffer.isBuffer(req.body) || req.body.length < 100) {
+        throw new AppError('NP-AI-0004', { reason: 'send raw audio body with audio/* content type' });
+      }
+      const binding = await effectiveBinding(req.query.nodeId, 'voice.transcribe');
+      if (binding?.provider_code) {
+        const p = await provider(binding.provider_code);
+        if (p?.enabled && p.protocol === 'OPENAI_COMPATIBLE') {
+          try {
+            const answer = await callProvider(p, aiFeature('voice.transcribe')!, { kind: 'AUDIO', bytes: req.body, mime }, {
+              allowedHosts, timeoutMs: cfg.AI_TIMEOUT_MS, maxOutputTokens: 400, env: process.env
+            });
+            return { ok: true, transcript: scrubPersonalData(answer).scrubbed, providerCode: p.code, usedAsr: true };
+          } catch { /* fall through cleanly */ }
+        }
+      }
+      return {
+        ok: true,
+        transcript: '',
+        usedAsr: false,
+        note: 'Audio captured. No live Whisper ASR server reachable — use browser speech recognition or type/edit below.'
+      };
+    }
+  );
+
+  app.post(
+    '/api/v1/public/voice/converse',
+    {
+      config: { access: { kind: 'public' } },
+      schema: {
+        body: z.object({
+          sessionId: z.string().uuid().optional(),
+          nodeId: nodeIdField,
+          locale: z.enum(['hi', 'en']).default('hi'),
+          workflow: z.enum(['AUTO', 'GRIEVANCE', 'BUSINESS_CASE', 'CRIME_REPORT', 'JUDICIARY_REQUEST', 'HEARING_REQUEST', 'COMMUNITY_POLL', 'GROUND_AUDIT']).default('AUTO'),
+          utterance: z.string().trim().min(1).max(3000),
+          gps: z.object({
+            lat: z.number().min(-90).max(90).optional(),
+            lng: z.number().min(-180).max(180).optional(),
+            pinCode: z.string().regex(/^[1-9][0-9]{5}$/).optional(),
+            addressLine: z.string().max(400).optional()
+          }).strict().optional(),
+          reset: z.boolean().default(false)
+        }).strict()
+      }
+    },
+    async (req, reply) => {
+      await moduleRateLimit(pools.ai, 'ai', `pub-voice:${sha256(req.ip).toString('hex')}`, 120, 3600);
+      const b = req.body;
+      policy.node(b.nodeId);
+
+      let existing: {
+        id: string; workflow: VoiceWorkflow; captured: VoiceCapturedState; turns: { role: 'user' | 'assistant'; text: string }[];
+      } | null = null;
+      if (b.sessionId && !b.reset) {
+        const r = await query<{ id: string; workflow: VoiceWorkflow; captured: VoiceCapturedState; turns: { role: 'user' | 'assistant'; text: string }[] }>(
+          pools.ai,
+          'SELECT id, workflow, captured, turns FROM ai.voice_sessions WHERE id = $1',
+          [b.sessionId]
+        );
+        if (r.rows[0]) existing = r.rows[0];
+      }
+
+      const resolvedWorkflow: Exclude<VoiceWorkflow, 'AUTO'> =
+        b.workflow !== 'AUTO'
+          ? b.workflow
+          : existing && existing.workflow !== 'AUTO'
+            ? existing.workflow
+            : detectWorkflow(b.utterance);
+
+      const priorCaptured: VoiceCapturedState = { ...(existing?.captured ?? {}) };
+      if (b.gps?.lat !== undefined) priorCaptured.gpsLat = b.gps.lat;
+      if (b.gps?.lng !== undefined) priorCaptured.gpsLng = b.gps.lng;
+      if (b.gps?.pinCode) priorCaptured.pinCode = b.gps.pinCode;
+      if (b.gps?.addressLine) priorCaptured.addressLine = b.gps.addressLine;
+
+      const updatedCaptured = extractSlotsFromSpeech(b.utterance, resolvedWorkflow, priorCaptured);
+      const step = buildConversationalStep(resolvedWorkflow, updatedCaptured, b.locale);
+      let providerUsed = 'local_rules';
+
+      // Optional SLM/LLM refinement if a real model is bound to voice.conversation and reachable
+      const convBinding = await effectiveBinding(b.nodeId, 'voice.conversation');
+      if (convBinding?.provider_code) {
+        const cp = await provider(convBinding.provider_code);
+        if (cp?.enabled && cp.protocol === 'OPENAI_COMPATIBLE') {
+          try {
+            const scrubbedUtterance = scrubPersonalData(b.utterance).scrubbed;
+            const llmRaw = await callProvider(
+              cp,
+              aiFeature('voice.conversation')!,
+              {
+                kind: 'TEXT',
+                targetLang: b.locale,
+                text: JSON.stringify({
+                  workflow: resolvedWorkflow,
+                  utterance: scrubbedUtterance,
+                  capturedFields: Object.keys(updatedCaptured),
+                  missingFields: step.missingFields,
+                  fallbackQuestion: step.questionToAsk
+                })
+              },
+              { allowedHosts, timeoutMs: Math.min(cfg.AI_TIMEOUT_MS, 5000), maxOutputTokens: 220, env: process.env }
+            );
+            const parsed = JSON.parse(llmRaw) as { assistantReply?: string; questionToAsk?: string };
+            if (parsed.questionToAsk && typeof parsed.questionToAsk === 'string') step.questionToAsk = parsed.questionToAsk.slice(0, 400);
+            if (parsed.assistantReply && typeof parsed.assistantReply === 'string') step.assistantReply = parsed.assistantReply.slice(0, 500);
+            providerUsed = cp.code;
+          } catch { /* fall back gracefully to deterministic conversational guidance */ }
+        }
+      }
+
+      const scrubbedTurn = scrubPersonalData(b.utterance).scrubbed;
+      const nextTurns = [...(existing?.turns ?? []), { role: 'user' as const, text: scrubbedTurn }, { role: 'assistant' as const, text: step.assistantReply }].slice(-24);
+
+      let sessionId = existing?.id;
+      if (sessionId) {
+        await query(
+          pools.ai,
+          `UPDATE ai.voice_sessions
+              SET node_id = $2, locale = $3, workflow = $4, captured = $5, turns = $6, provider_used = $7, ready_to_submit = $8, updated_at = now()
+            WHERE id = $1`,
+          [sessionId, b.nodeId, b.locale, resolvedWorkflow, JSON.stringify(updatedCaptured), JSON.stringify(nextTurns), providerUsed, step.readyToSubmit]
+        );
+      } else {
+        const ins = await query<{ id: string }>(
+          pools.ai,
+          `INSERT INTO ai.voice_sessions (node_id, locale, workflow, captured, turns, provider_used, ready_to_submit)
+           VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+          [b.nodeId, b.locale, resolvedWorkflow, JSON.stringify(updatedCaptured), JSON.stringify(nextTurns), providerUsed, step.readyToSubmit]
+        );
+        sessionId = ins.rows[0]!.id;
+      }
+
+      void reply.status(existing ? 200 : 201);
+      return {
+        sessionId,
+        providerUsed,
+        turns: nextTurns,
+        ...step
+      };
+    }
+  );
+
+  app.get(
+    '/api/v1/public/voice/session/:id',
+    {
+      config: { access: { kind: 'public' } },
+      schema: { params: z.object({ id: z.string().uuid() }).strict() }
+    },
+    async (req) => {
+      const r = await query<{
+        id: string; node_id: string; locale: 'hi' | 'en'; workflow: VoiceWorkflow;
+        captured: VoiceCapturedState; turns: unknown; provider_used: string | null; ready_to_submit: boolean;
+      }>(
+        pools.ai,
+        'SELECT id, node_id, locale, workflow, captured, turns, provider_used, ready_to_submit FROM ai.voice_sessions WHERE id = $1',
+        [req.params.id]
+      );
+      if (!r.rows[0]) throw new AppError('NP-HTTP-0001', { sessionId: req.params.id });
+      const s = r.rows[0];
+      return {
+        sessionId: s.id,
+        nodeId: s.node_id,
+        locale: s.locale,
+        workflow: s.workflow,
+        captured: s.captured,
+        turns: Array.isArray(s.turns) ? s.turns : [],
+        providerUsed: s.provider_used,
+        readyToSubmit: s.ready_to_submit
+      };
     }
   );
 }

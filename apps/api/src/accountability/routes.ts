@@ -47,6 +47,126 @@ const reviewBody = z.object({ verdict: z.enum(['UPHELD', 'DISMISSED']), note: z.
 const appealBody = z.object({ appealNote: z.string().trim().min(1).max(2000) }).strict();
 const pullBody = z.object({ nodeId: nodeIdField, reasonCode: z.string().min(1).max(64), note: z.string().trim().max(1000).optional() }).strict();
 
+import type { PolicyService } from '../policy/service.js';
+import type { Pools } from '../db/pools.js';
+
+export interface TopIssueItem {
+  rank: number;
+  source: 'CITIZEN' | 'BUSINESS' | 'WORKS';
+  issueKey: string;
+  titleEn: string;
+  titleHi: string;
+  departmentEn: string;
+  departmentHi: string;
+  totalCount: number;
+  overdueCount: number;
+  resolvedCount: number;
+  avgResolutionHours: number | null;
+}
+
+export async function computeTopIssues(pools: Pools, policy: PolicyService, nodeId: string, days = 90): Promise<TopIssueItem[]> {
+  const subtree = policy.subtree(nodeId, 5000);
+  const [citRows, bizRows, worksRows] = await Promise.all([
+    query<{
+      issue_key: string; title_en: string; title_hi: string; dept_en: string; dept_hi: string;
+      total_n: string; overdue_n: string; resolved_n: string; avg_h: string | null;
+    }>(
+      pools.intake,
+      `SELECT COALESCE(s.code, e.canonical_code, 'GENERAL_CIVIC') AS issue_key,
+              COALESCE(s.name_en, e.name_en, 'General Civic Grievance') AS title_en,
+              COALESCE(s.name_hi, e.name_hi, 'सामान्य नागरिक शिकायत') AS title_hi,
+              COALESCE(s.department_en, e.name_en, 'District Administration') AS dept_en,
+              COALESCE(s.department_hi, e.name_hi, 'ज़िला प्रशासन') AS dept_hi,
+              COUNT(*)::text AS total_n,
+              COUNT(*) FILTER (WHERE g.status NOT IN ('RESOLVED','CLOSED','REJECTED','MERGED','TRANSFERRED') AND g.sla_due_at < now())::text AS overdue_n,
+              COUNT(*) FILTER (WHERE g.status IN ('RESOLVED','CLOSED'))::text AS resolved_n,
+              ROUND(AVG(EXTRACT(EPOCH FROM (g.resolved_at - g.created_at)) / 3600.0) FILTER (WHERE g.resolved_at IS NOT NULL), 1)::text AS avg_h
+         FROM intake.grievances g
+         LEFT JOIN registry.services s ON s.id = g.service_id
+         LEFT JOIN org.entities e ON e.id = g.entity_id
+        WHERE g.node_id = ANY($1::text[]) AND g.created_at >= now() - make_interval(days => $2)
+        GROUP BY 1, 2, 3, 4, 5
+        ORDER BY COUNT(*) DESC
+        LIMIT 10`,
+      [subtree, days]
+    ),
+    query<{
+      category: string; total_n: string; overdue_n: string; resolved_n: string; avg_h: string | null;
+    }>(
+      pools.business,
+      `SELECT category,
+              COUNT(*)::text AS total_n,
+              COUNT(*) FILTER (WHERE status NOT IN ('RESOLVED','CLOSED','REJECTED') AND sla_due_at < now())::text AS overdue_n,
+              COUNT(*) FILTER (WHERE status IN ('RESOLVED','CLOSED'))::text AS resolved_n,
+              ROUND(AVG(EXTRACT(EPOCH FROM (COALESCE(resolved_at, closed_at) - created_at)) / 3600.0)
+                    FILTER (WHERE COALESCE(resolved_at, closed_at) IS NOT NULL), 1)::text AS avg_h
+         FROM business.cases
+        WHERE node_id = ANY($1::text[]) AND created_at >= now() - make_interval(days => $2)
+        GROUP BY category
+        ORDER BY COUNT(*) DESC
+        LIMIT 5`,
+      [subtree, days]
+    ),
+    query<{
+      status: string; total_n: string; defects_n: string;
+    }>(
+      pools.works,
+      `SELECT w.status,
+              COUNT(DISTINCT w.id)::text AS total_n,
+              COUNT(d.grievance_id)::text AS defects_n
+         FROM works.contracts w
+         LEFT JOIN works.defect_links d ON d.contract_id = w.id
+        WHERE w.node_id = ANY($1::text[])
+        GROUP BY w.status`,
+      [subtree]
+    )
+  ]);
+
+  const combined: Array<Omit<TopIssueItem, 'rank'>> = [
+    ...citRows.rows.map((r) => ({
+      source: 'CITIZEN' as const,
+      issueKey: r.issue_key,
+      titleEn: r.title_en,
+      titleHi: r.title_hi,
+      departmentEn: r.dept_en,
+      departmentHi: r.dept_hi,
+      totalCount: Number(r.total_n),
+      overdueCount: Number(r.overdue_n),
+      resolvedCount: Number(r.resolved_n),
+      avgResolutionHours: toNum(r.avg_h)
+    })),
+    ...bizRows.rows.map((b) => ({
+      source: 'BUSINESS' as const,
+      issueKey: b.category,
+      titleEn: `MSME / Business: ${b.category.replace(/_/g, ' ')}`,
+      titleHi: `व्यापार / MSME: ${b.category}`,
+      departmentEn: 'Industry, Tax & Ease of Doing Business',
+      departmentHi: 'उद्योग, कर एवं व्यापार सुगमता',
+      totalCount: Number(b.total_n),
+      overdueCount: Number(b.overdue_n),
+      resolvedCount: Number(b.resolved_n),
+      avgResolutionHours: toNum(b.avg_h)
+    })),
+    ...worksRows.rows
+      .filter((w) => Number(w.defects_n) > 0 || w.status === 'TERMINATED')
+      .map((w) => ({
+        source: 'WORKS' as const,
+        issueKey: `WORKS_${w.status}`,
+        titleEn: `Public Works Quality / Defect Alerts (${w.status})`,
+        titleHi: `लोक निर्माण गुणवत्ता / त्रुटि (${w.status})`,
+        departmentEn: 'PWD, Municipal & Engineering Works',
+        departmentHi: 'लोक निर्माण व अभियांत्रिकी',
+        totalCount: Number(w.defects_n) + (w.status === 'TERMINATED' ? Number(w.total_n) : 0),
+        overdueCount: w.status === 'TERMINATED' ? Number(w.total_n) : 0,
+        resolvedCount: 0,
+        avgResolutionHours: null
+      }))
+  ];
+
+  combined.sort((a, b) => b.totalCount - a.totalCount || b.overdueCount - a.overdueCount);
+  return combined.slice(0, 10).map((item, idx) => ({ rank: idx + 1, ...item }));
+}
+
 export function registerAccountabilityRoutes(app: App, deps: AppDeps): void {
   const { pools, policy, cfg } = deps;
   const defaultReplyWindowDays = cfg.ACCOUNTABILITY_NOTICE_REPLY_WINDOW_DAYS;
@@ -217,18 +337,24 @@ export function registerAccountabilityRoutes(app: App, deps: AppDeps): void {
     },
     async (req) => {
       const auth = authOf(req);
-      const n = await noticeNode(req.params.id);
-      if (n.assigneeUserId !== auth.userId) throw new AppError('NP-ACC-0004', {});
-      if (n.reviewStatus !== 'PENDING_REPLY') throw new AppError('NP-ACC-0003', { reviewStatus: n.reviewStatus });
-      if (new Date(n.replyDueAt).getTime() < Date.now()) throw new AppError('NP-ACC-0005', {});
       await withTx(pools.accountability, async (c) => {
+        const cur = await c.query<{ node_id: string; assignee_user_id: string; review_status: string; reply_due_at: string }>(
+          'SELECT node_id, assignee_user_id, review_status, reply_due_at FROM accountability.notices WHERE id = $1 FOR UPDATE',
+          [req.params.id]
+        );
+        const n = cur.rows[0];
+        if (!n) throw new AppError('NP-ACC-0001', { id: req.params.id });
+        if (n.assignee_user_id !== auth.userId) throw new AppError('NP-ACC-0004', {});
+        if (n.review_status !== 'PENDING_REPLY') throw new AppError('NP-ACC-0003', { reviewStatus: n.review_status });
+        if (new Date(n.reply_due_at).getTime() < Date.now()) throw new AppError('NP-ACC-0005', {});
         await c.query(
           `UPDATE accountability.notices SET reply_text = $2, replied_at = now(), review_status = 'UNDER_REVIEW' WHERE id = $1`,
           [req.params.id, req.body.replyText]
         );
         await writeAudit(c, 'accountability', {
-          action: 'accountability.notice.replied', actorId: auth.userId, featureCode: 'accountability.notices', ip: req.ip,
-          scopePath: policy.pathOf(n.nodeId).join('.'), targetType: 'notice', targetId: req.params.id, detail: {}
+          action: 'accountability.notice.replied', actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'accountability.notices', ip: req.ip,
+          scopePath: policy.pathOf(n.node_id).join('.'), targetType: 'notice', targetId: req.params.id,
+          decision: req.decision?.decision ?? null, detail: {}
         });
       });
       return { ok: true };
@@ -244,16 +370,21 @@ export function registerAccountabilityRoutes(app: App, deps: AppDeps): void {
     },
     async (req) => {
       const auth = authOf(req);
-      const n = await noticeNode(req.params.id);
-      if (n.reviewStatus !== 'UNDER_REVIEW') throw new AppError('NP-ACC-0003', { reviewStatus: n.reviewStatus });
       await withTx(pools.accountability, async (c) => {
+        const cur = await c.query<{ node_id: string; review_status: string }>(
+          'SELECT node_id, review_status FROM accountability.notices WHERE id = $1 FOR UPDATE',
+          [req.params.id]
+        );
+        const n = cur.rows[0];
+        if (!n) throw new AppError('NP-ACC-0001', { id: req.params.id });
+        if (n.review_status !== 'UNDER_REVIEW') throw new AppError('NP-ACC-0003', { reviewStatus: n.review_status });
         await c.query(
           `UPDATE accountability.notices SET review_status = $2, reviewed_by = $3, reviewed_at = now(), review_note = $4 WHERE id = $1`,
           [req.params.id, req.body.verdict, auth.userId, req.body.note ?? null]
         );
         await writeAudit(c, 'accountability', {
           action: 'accountability.notice.reviewed', actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'accountability.notices', ip: req.ip,
-          scopePath: policy.pathOf(n.nodeId).join('.'), targetType: 'notice', targetId: req.params.id,
+          scopePath: policy.pathOf(n.node_id).join('.'), targetType: 'notice', targetId: req.params.id,
           decision: req.decision?.decision ?? null, detail: { verdict: req.body.verdict }
         });
       });
@@ -270,16 +401,22 @@ export function registerAccountabilityRoutes(app: App, deps: AppDeps): void {
     },
     async (req) => {
       const auth = authOf(req);
-      const n = await noticeNode(req.params.id);
-      if (n.assigneeUserId !== auth.userId) throw new AppError('NP-ACC-0004', {});
-      if (n.reviewStatus !== 'UPHELD') throw new AppError('NP-ACC-0003', { reviewStatus: n.reviewStatus });
       await withTx(pools.accountability, async (c) => {
+        const cur = await c.query<{ node_id: string; assignee_user_id: string; review_status: string }>(
+          'SELECT node_id, assignee_user_id, review_status FROM accountability.notices WHERE id = $1 FOR UPDATE',
+          [req.params.id]
+        );
+        const n = cur.rows[0];
+        if (!n) throw new AppError('NP-ACC-0001', { id: req.params.id });
+        if (n.assignee_user_id !== auth.userId) throw new AppError('NP-ACC-0004', {});
+        if (n.review_status !== 'UPHELD') throw new AppError('NP-ACC-0003', { reviewStatus: n.review_status });
         await c.query(`UPDATE accountability.notices SET review_status = 'APPEALED', appeal_note = $2, appealed_at = now() WHERE id = $1`, [
           req.params.id, req.body.appealNote
         ]);
         await writeAudit(c, 'accountability', {
-          action: 'accountability.notice.appealed', actorId: auth.userId, featureCode: 'accountability.notices', ip: req.ip,
-          scopePath: policy.pathOf(n.nodeId).join('.'), targetType: 'notice', targetId: req.params.id, detail: {}
+          action: 'accountability.notice.appealed', actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'accountability.notices', ip: req.ip,
+          scopePath: policy.pathOf(n.node_id).join('.'), targetType: 'notice', targetId: req.params.id,
+          decision: req.decision?.decision ?? null, detail: {}
         });
       });
       return { ok: true };
@@ -322,6 +459,19 @@ export function registerAccountabilityRoutes(app: App, deps: AppDeps): void {
       });
       void reply.status(201);
       return { id };
+    }
+  );
+
+  // ===== GET /accountability/top-issues (Top 10 Reported Issues & Employee Workflow) =====
+  app.get(
+    '/api/v1/accountability/top-issues',
+    {
+      config: { access: { kind: 'feature', feature: 'accountability.dashboard', action: 'view', node: (req) => (req.query as { nodeId: string }).nodeId } },
+      schema: { querystring: z.object({ nodeId: nodeIdField, days: z.coerce.number().int().min(1).max(366).optional() }).strict() }
+    },
+    async (req) => {
+      const issues = await computeTopIssues(pools, policy, req.query.nodeId, req.query.days ?? 90);
+      return { nodeId: req.query.nodeId, issues };
     }
   );
 

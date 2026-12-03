@@ -81,4 +81,22 @@ describe.skipIf(!ADMIN_URL)('migrations and database guarantees', () => {
                 VALUES ('works', 'D144', 'database overload in works', gen_random_uuid(), now() + interval '25 hours')`)
     ).rejects.toThrow();
   });
+
+  it('enforces Phase 6-10 cross-schema role grants and CHECK constraints cleanly', async () => {
+    // 1. Cross-group CRs require >= 2 approvals
+    await expect(
+      db.query(`INSERT INTO platform.change_requests (node_id, kind, payload, reason, impact, required_approvals, proposed_by, expires_at, quorum_kind)
+                VALUES ('D144', 'GOV_DECISION_ENFORCE', '{}'::jsonb, 'bad quorum test', '{}'::jsonb, 1, gen_random_uuid(), now() + interval '7 days', 'CROSS_GROUP')`)
+    ).rejects.toThrow();
+
+    // 2. Verify 0036 least-privilege grants exist for critical cross-schema operations
+    const g = await db.query<{ grantee: string; table_schema: string; table_name: string; privilege_type: string }>(
+      `SELECT grantee, table_schema, table_name, privilege_type
+         FROM information_schema.role_table_grants
+        WHERE (grantee = 'np_agg_rw' AND table_schema = 'agg' AND table_name = 'cells' AND privilege_type = 'DELETE')
+           OR (grantee = 'np_platform_rw' AND table_schema = 'gov' AND table_name = 'appointments' AND privilege_type = 'SELECT')
+           OR (grantee = 'np_audit_ground_rw' AND table_schema = 'works' AND table_name = 'inspections' AND privilege_type = 'SELECT')`
+    );
+    expect(g.rows.length).toBeGreaterThanOrEqual(2);
+  });
 });

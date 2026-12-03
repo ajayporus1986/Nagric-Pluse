@@ -210,8 +210,8 @@ function AppealDetailView({ id, canDecide, onBack }: { id: string; canDecide: bo
   const order = useAction(async (e: FormEvent) => {
     e.preventDefault();
     const entries = [
-      ...(o.penalty ? [{ kind: 'PENALTY', amountPaise: Math.round(Number(o.penalty) * 100), officerPostId: o.penaltyPost }] : []),
-      ...(o.compensation ? [{ kind: 'COMPENSATION', amountPaise: Math.round(Number(o.compensation) * 100) }] : [])
+      ...(o.penalty && Number(o.penalty) > 0 ? [{ kind: 'PENALTY', amountPaise: Math.round(Number(o.penalty) * 100), ...(o.penaltyPost ? { officerPostId: o.penaltyPost } : {}) }] : []),
+      ...(o.compensation && Number(o.compensation) > 0 ? [{ kind: 'COMPENSATION', amountPaise: Math.round(Number(o.compensation) * 100) }] : [])
     ];
     await post(`/api/v1/appeals/${id}/order`, { decision: o.decision, textEn: o.textEn, textHi: o.textHi, orderReference: o.orderReference, orderedOn: o.orderedOn, entries });
     d.reload();
@@ -652,7 +652,7 @@ export function CoveragePage({ nodeId, caps }: { nodeId: string; caps: Capabilit
 // ===========================================================================
 // F35 delegations and F73 passkeys (account page)
 // ===========================================================================
-export function AccountExtras({ myRoles }: { myRoles: { role: string; nodeId: string }[] }) {
+export function AccountExtras({ myRoles }: { myRoles: { role: string; nodeId: string; actingFor?: string }[] }) {
   const { L, locale } = useL();
   const dl = useAsync(() => get<{ delegations: { id: string; direction: string; fromName: string; toName: string; role: string; nodeId: string; startsAt: string; endsAt: string; reason: string; active: boolean; revokedAt: string | null }[] }>('/api/v1/iam/delegations'), []);
   const pk = useAsync(() => get<{ passkeys: { id: string; name: string; createdAt: string; lastUsedAt: string | null; revokedAt: string | null; revokeReason: string | null }[] }>('/api/v1/auth/passkeys'), []);
@@ -673,7 +673,7 @@ export function AccountExtras({ myRoles }: { myRoles: { role: string; nodeId: st
     pk.reload();
   });
   const removePk = useAction(async (id: string) => { await del(`/api/v1/auth/passkeys/${id}`); pk.reload(); });
-  const own = myRoles.filter((r) => !r.role.includes('@'));
+  const own = myRoles.filter((r) => !r.actingFor);
   return (
     <>
       <Card title={L('Acting charge (delegation)', 'कार्यभार सौंपना')}>

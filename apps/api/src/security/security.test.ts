@@ -1,8 +1,19 @@
 /** Unit tests for password hashing, field encryption and TOTP. */
-import { randomBytes } from 'node:crypto';
+import { createHash, createHmac, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { buildKeyRing, citizenLookupKey, decryptField, encryptField, hashPassword, lookupHash, passwordProblems, sha256, verifyPassword } from './crypto.js';
-import { base32Decode, base32Encode, totpAt, verifyTotp } from './totp.js';
+import {
+  buildKeyRing, citizenLookupKey, decryptField, encryptField, generateNumericOtp, generateOneTimePassword,
+  hashPassword, lookupHash, passwordProblems, safeEqual, sha256, verifyPassword
+} from './crypto.js';
+import { base32Decode, base32Encode, generateTotpSecret, otpauthUri, totpAt, verifyTotp } from './totp.js';
+import { K_THRESHOLD, privatizeCount, publishCell, sampleLaplace } from '../agg/privacy.js';
+import { aggCellLeafHash, batchSignMessage, merkleRoot } from '../agg/merkle.js';
+import { decryptEnvelopePayload, encryptEnvelope, verifyEnvelopeSignature } from '../mover/envelope.js';
+import { mccBundleMessage } from '../mcc/routes.js';
+import { verifyLotDraw } from '../gov/routes.js';
+import { computeVaultItemHash } from '../vault/routes.js';
+import { haversineMeters } from '../works/routes.js';
+import { verifyWebhookHmac } from '../integ/routes.js';
 
 const key = () => randomBytes(32).toString('base64');
 
@@ -95,5 +106,80 @@ describe('citizen lookup hashes', () => {
   it('derives a stable key from the field key, and rejects an explicit key of the wrong size', () => {
     expect(citizenLookupKey(undefined, ring).equals(citizenLookupKey(undefined, ring))).toBe(true);
     expect(() => citizenLookupKey(randomBytes(16).toString('base64'), ring)).toThrow();
+  });
+
+  it('safeEqual, OTP/password generators & otpauth URI satisfy security invariants', () => {
+    expect(safeEqual(Buffer.from('abc'), Buffer.from('ab'))).toBe(false);
+    expect(safeEqual(Buffer.from('abc'), Buffer.from('abc'))).toBe(true);
+    const otp = generateOneTimePassword();
+    expect(otp).toHaveLength(20);
+    expect(generateNumericOtp(6)).toMatch(/^\d{6}$/);
+    const sec = generateTotpSecret();
+    expect(base32Decode(sec).length).toBe(20);
+    expect(otpauthUri(sec, 'officer@np')).toContain('otpauth://totp/');
+  });
+});
+
+describe('Phase 6–10 cryptography, differential privacy, and canonical hashing', () => {
+  it('enforces k=20 threshold on counts and avgResolutionHours in publishCell', () => {
+    expect(K_THRESHOLD).toBe(20);
+    expect(publishCell({ filed: 19, resolved: 10, overdue: 2, escalated: 1, avgResolutionHours: 12.5 })).toEqual({
+      suppressed: true, filedPublished: null, resolvedPublished: null, overduePublished: null, escalatedPublished: null, avgResolutionHours: null
+    });
+    const belowResolved = publishCell({ filed: 25, resolved: 1, overdue: 0, escalated: 0, avgResolutionHours: 1.25 });
+    expect(belowResolved.suppressed).toBe(false);
+    expect(belowResolved.avgResolutionHours).toBeNull();
+    const above = publishCell({ filed: 30, resolved: 25, overdue: 2, escalated: 1, avgResolutionHours: 14.5 });
+    expect(above.suppressed).toBe(false);
+    expect(above.filedPublished).toBeGreaterThanOrEqual(0);
+    expect(above.avgResolutionHours).not.toBeNull();
+    expect(sampleLaplace(0)).toBe(0);
+    expect(privatizeCount(0, 1.0)).toBeGreaterThanOrEqual(0);
+  });
+
+  it('commits Merkle leaves with domain separation and verifies Ed25519 Mover envelopes with AAD', () => {
+    const empty = merkleRoot([]);
+    expect(empty.equals(createHash('sha256').update('np-empty-merkle-v1').digest())).toBe(true);
+    const leafA = aggCellLeafHash({
+      periodStart: '2026-11-01T00:00:00.000Z', periodKind: 'DAILY', nodeId: 'D144', entityCode: 'PWD',
+      category: 'STANDARD', filedPublished: 25, resolvedPublished: 20, overduePublished: 1, escalatedPublished: 0, suppressed: false
+    });
+    const leafB = aggCellLeafHash({
+      periodStart: '2026-11-01T00:00:00.000Z', periodKind: 'DAILY', nodeId: 'D144', entityCode: 'PHED',
+      category: 'STANDARD', filedPublished: 22, resolvedPublished: 18, overduePublished: 0, escalatedPublished: 0, suppressed: false
+    });
+    const r1 = merkleRoot([leafA, leafB]);
+    const r2 = merkleRoot([leafB, leafA]);
+    expect(r1.equals(r2)).toBe(false);
+    expect(batchSignMessage('pod-1', '2026-11-01T00:00:00.000Z', 'DAILY', r1).toString()).toContain('np-agg-batch|v1|pod-1|');
+
+    const ring = buildKeyRing([`v1:${key()}`], 'v1');
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const sealed = encryptEnvelope(ring, 'M4', 'k-001', { secret: 'transfer' }, privateKey);
+    expect(decryptEnvelopePayload(ring, 'M4', 'k-001', sealed.payloadEnc)).toEqual({ secret: 'transfer' });
+    expect(() => decryptEnvelopePayload(ring, 'M3', 'k-001', sealed.payloadEnc)).toThrow();
+    expect(verifyEnvelopeSignature(pubPem, 'M4', 'k-001', sealed.payloadHash, sealed.signature!)).toBe(true);
+    expect(verifyEnvelopeSignature(pubPem, 'M4', 'k-002', sealed.payloadHash, sealed.signature!)).toBe(false);
+  });
+
+  it('validates canonical vault hashes, VRF lot draws, MCC bundles, Haversine & HMAC webhooks', () => {
+    const genesis = sha256('np-vault-genesis-v1');
+    const oid = 'a'.repeat(32);
+    const h1 = computeVaultItemHash(genesis, oid, 1, 'POSTING', { b: 2, a: { z: 9, c: 3 } }, 'summary');
+    const h2 = computeVaultItemHash(genesis, oid, 1, 'POSTING', { a: { c: 3, z: 9 }, b: 2 }, 'summary');
+    expect(h1.equals(h2)).toBe(true);
+    expect(h1.equals(computeVaultItemHash(genesis, oid, 2, 'POSTING', { a: { c: 3, z: 9 }, b: 2 }, 'summary'))).toBe(false);
+
+    expect(mccBundleMessage(1, 'D144', 'ORD-1', '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z', '00'.repeat(32)).toString()).toContain('np-mcc-bundle|v1|1|D144|');
+    expect(verifyLotDraw('seed-123', ['a', 'b', 'c'], 'z')).toBe(false);
+    expect(haversineMeters(28.5355, 77.3910, 28.5355, 77.3910)).toBe(0);
+
+    const payload = JSON.stringify({ externalId: 'CPG-1', eventType: 'SYNC', payload: { ok: true } });
+    const sig = createHmac('sha256', 'wh-secret').update(payload, 'utf8').digest('hex');
+    expect(verifyWebhookHmac('wh-secret', payload, sig)).toBe(true);
+    expect(verifyWebhookHmac('wh-secret', payload, `sha256=${sig.toUpperCase()}`)).toBe(true);
+    expect(verifyWebhookHmac('wh-secret', payload, 'bad')).toBe(false);
+    expect(verifyWebhookHmac('wrong-secret', payload, sig)).toBe(false);
   });
 });

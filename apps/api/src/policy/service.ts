@@ -12,8 +12,20 @@
  */
 import pg from 'pg';
 import type { Logger } from 'pino';
-import { buildSnapshot, decide, featureAvailability, type PolicyResult, type PolicySnapshot, type Principal, type SnapshotRows, type Toggle } from '@np/policy';
-import type { Action, ModuleManifest, Realm, ScopeLevel } from '@np/shared';
+import {
+  buildSnapshot,
+  decide,
+  detectHierarchyConflicts,
+  featureAvailability,
+  type DataClassification,
+  type HierarchyConflict,
+  type PolicyResult,
+  type PolicySnapshot,
+  type Principal,
+  type SnapshotRows,
+  type Toggle
+} from '@np/policy';
+import { getRole, type Action, type ModuleManifest, type Realm, type RoleDefinition, type ScopeLevel } from '@np/shared';
 import { AppError } from '../core/errors.js';
 import type { AuthContext } from '../iam/sessions.js';
 
@@ -46,12 +58,20 @@ export class PolicyService {
   private intervalTimer: NodeJS.Timeout | undefined;
   private stopped = false;
   private reloading: Promise<void> | undefined;
+  private reloadPending = false;
+  private listeners = new Set<(table: string) => void>();
 
   constructor(
     private readonly pool: pg.Pool,
     private readonly listenUrl: string,
     private readonly log: Logger
   ) {}
+
+  /** Subscribes to real-time policy change notifications (used by F77 SSE). */
+  subscribe(fn: (table: string) => void): () => void {
+    this.listeners.add(fn);
+    return () => { this.listeners.delete(fn); };
+  }
 
   /** Loads the first snapshot and starts LISTEN + periodic refresh. */
   async start(): Promise<void> {
@@ -79,14 +99,25 @@ export class PolicyService {
   private async listen(attempt = 0): Promise<void> {
     if (this.stopped) return;
     const client = new pg.Client({ connectionString: this.listenUrl, application_name: 'np-api-policy-listen' });
-    client.on('notification', () => this.scheduleReload());
+    client.on('notification', (msg) => {
+      this.scheduleReload();
+      for (const fn of this.listeners) fn(msg.payload ?? 'policy_changed');
+    });
     client.on('error', (err) => {
       this.log.error({ err, errCode: 'NP-POL-0003' }, 'policy listener connection error; reconnecting');
       void client.end().catch(() => undefined);
       this.listener = undefined;
+      if (this.stopped) return;
       // Exponential backoff capped at 30 s; reload after reconnecting to catch missed changes.
       const delay = Math.min(30_000, 500 * 2 ** attempt);
-      setTimeout(() => void this.listen(attempt + 1).then(() => this.reload('reconnect')), delay).unref();
+      setTimeout(() => void this.listen(attempt + 1).then(() => { if (!this.stopped) return this.reload('reconnect'); }), delay).unref();
+    });
+    client.on('end', () => {
+      if (this.stopped || this.listener !== client) return;
+      this.listener = undefined;
+      this.log.warn({ errCode: 'NP-POL-0003' }, 'policy listener connection closed; reconnecting');
+      const delay = Math.min(30_000, 500 * 2 ** attempt);
+      setTimeout(() => void this.listen(attempt + 1).then(() => { if (!this.stopped) return this.reload('reconnect'); }), delay).unref();
     });
     try {
       await client.connect();
@@ -96,8 +127,9 @@ export class PolicyService {
     } catch (err) {
       this.log.error({ err, errCode: 'NP-POL-0003', attempt }, 'policy listener could not connect');
       await client.end().catch(() => undefined);
+      if (this.stopped) return;
       const delay = Math.min(30_000, 500 * 2 ** attempt);
-      setTimeout(() => void this.listen(attempt + 1), delay).unref();
+      setTimeout(() => void this.listen(attempt + 1).then(() => { if (!this.stopped) return this.reload('reconnect'); }), delay).unref();
     }
   }
 
@@ -105,25 +137,44 @@ export class PolicyService {
   private scheduleReload(): void {
     clearTimeout(this.reloadTimer);
     this.reloadTimer = setTimeout(() => void this.reload('notify'), 100);
+    this.reloadTimer.unref();
   }
 
   /**
    * Reloads everything in a single REPEATABLE READ transaction so the snapshot
-   * is internally consistent. Concurrent calls share one in-flight reload.
+   * is internally consistent. If a reload is already in flight, schedules one
+   * trailing reload so callers always observe writes committed before calling.
    */
   async reload(reason: string): Promise<void> {
-    if (this.reloading) return this.reloading;
+    if (this.reloading) {
+      this.reloadPending = true;
+      await this.reloading;
+      if (this.reloading) return this.reloading;
+      if (this.reloadPending) {
+        this.reloadPending = false;
+        return this.reload(reason);
+      }
+      return;
+    }
     this.reloading = (async () => {
       const started = Date.now();
-      const client = await this.pool.connect();
+      let client: pg.PoolClient | undefined;
       try {
+        client = await this.pool.connect();
         await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
         const mods = await client.query<{ manifest: ModuleManifest }>('SELECT manifest FROM platform.modules');
-        const ms = await client.query<{ node_id: string; module_id: string; state: Toggle }>('SELECT node_id, module_id, state FROM platform.module_settings');
-        const fs = await client.query<{ node_id: string; feature_code: string; state: Toggle }>('SELECT node_id, feature_code, state FROM platform.feature_settings');
+        const ms = await client.query<{ node_id: string; module_id: string; state: Toggle; mandated: boolean; override_parent: boolean }>(
+          'SELECT node_id, module_id, state, mandated, override_parent FROM platform.module_settings'
+        );
+        const fs = await client.query<{ node_id: string; feature_code: string; state: Toggle; mandated: boolean; override_parent: boolean }>(
+          'SELECT node_id, feature_code, state, mandated, override_parent FROM platform.feature_settings'
+        );
         const rs = await client.query<{ node_id: string; realm: Realm; state: Toggle }>('SELECT node_id, realm, state FROM platform.realm_settings');
         const ps = await client.query<{ node_id: string; feature_code: string; role: string; actions: Action[] }>(
           'SELECT node_id, feature_code, role, actions FROM platform.permissions'
+        );
+        const cr = await client.query<{ code: string; realm: Realm; sensitive: boolean; levels: ScopeLevel[]; active: boolean }>(
+          'SELECT code, realm, sensitive, levels, active FROM platform.custom_roles WHERE active = true'
         );
         const ks = await client.query<{ module_id: string; path: string; expires_at: Date }>(
           `SELECT k.module_id, n.path::text AS path, k.expires_at
@@ -137,11 +188,12 @@ export class PolicyService {
 
         const rows: SnapshotRows = {
           manifests: mods.rows.map((r) => r.manifest),
-          moduleSettings: ms.rows.map((r) => ({ nodeId: r.node_id, moduleId: r.module_id, state: r.state })),
-          featureSettings: fs.rows.map((r) => ({ nodeId: r.node_id, featureCode: r.feature_code, state: r.state })),
+          moduleSettings: ms.rows.map((r) => ({ nodeId: r.node_id, moduleId: r.module_id, state: r.state, mandated: r.mandated, overrideParent: r.override_parent })),
+          featureSettings: fs.rows.map((r) => ({ nodeId: r.node_id, featureCode: r.feature_code, state: r.state, mandated: r.mandated, overrideParent: r.override_parent })),
           realmSettings: rs.rows.map((r) => ({ nodeId: r.node_id, realm: r.realm, state: r.state })),
           permissions: ps.rows.map((r) => ({ nodeId: r.node_id, featureCode: r.feature_code, role: r.role, actions: r.actions })),
-          killSwitches: ks.rows.map((r) => ({ moduleId: r.module_id, path: r.path.split('.'), expiresAt: r.expires_at }))
+          killSwitches: ks.rows.map((r) => ({ moduleId: r.module_id, path: r.path.split('.'), expiresAt: r.expires_at })),
+          customRoles: cr.rows.map((r) => ({ code: r.code, realm: r.realm, staff: r.realm !== 'CITIZEN', sensitive: r.sensitive, levels: r.levels, active: r.active }))
         };
         const nodes = new Map<string, CachedNode>();
         const children = new Map<string, string[]>();
@@ -158,12 +210,12 @@ export class PolicyService {
         this.state = { rows, snapshot: buildSnapshot(rows), nodes, children, loadedAt: new Date() };
         this.log.debug({ reason, ms: Date.now() - started, nodes: nodes.size, modules: rows.manifests.length }, 'policy snapshot loaded');
       } catch (err) {
-        await client.query('ROLLBACK').catch(() => undefined);
+        await client?.query('ROLLBACK').catch(() => undefined);
         // Keep serving the previous snapshot; log loudly. Startup failure propagates.
         this.log.error({ err, reason, errCode: 'NP-POL-0003' }, 'policy snapshot reload failed');
         if (!this.state) throw new AppError('NP-POL-0003', { reason: 'initial load failed' }, { cause: err });
       } finally {
-        client.release();
+        client?.release();
         this.reloading = undefined;
       }
     })();
@@ -177,18 +229,35 @@ export class PolicyService {
     return n.path;
   }
 
-  /** Converts a session into a resolver principal. */
+  /** Converts a session into a resolver principal including ABAC attributes. */
   principalOf(auth: AuthContext): Principal {
     return {
       userId: auth.userId,
       mfaVerified: auth.mfaVerified,
-      assignments: auth.assignments.map((a) => ({ role: a.role, path: a.path }))
+      assignments: auth.assignments.map((a) => ({ role: a.role, path: a.path })),
+      attributes: auth.attributes
     };
   }
 
-  /** Full decision for a session at a node. */
-  decide(auth: AuthContext, featureCode: string, action: Action, nodeId: string): PolicyResult {
-    return decide(this.principalOf(auth), featureCode, action, this.pathOf(nodeId), this.current().snapshot);
+  /** Full RBAC+ABAC decision for a session at a node. */
+  decide(
+    auth: AuthContext,
+    featureCode: string,
+    action: Action,
+    nodeId: string,
+    opts?: { requiredEntityId?: string; requiredClassification?: DataClassification }
+  ): PolicyResult {
+    return decide(this.principalOf(auth), featureCode, action, this.pathOf(nodeId), this.current().snapshot, opts);
+  }
+
+  /** Looks up a built-in OR dynamic custom role definition from the live snapshot. */
+  roleOf(roleCode: string): RoleDefinition | undefined {
+    return getRole(roleCode) ?? this.current().snapshot.customRoles?.get(roleCode);
+  }
+
+  /** Returns hierarchical mandate vs child override / dependency conflicts at `nodeId`. */
+  conflicts(nodeId: string): HierarchyConflict[] {
+    return detectHierarchyConflicts(this.current().snapshot, this.pathOf(nodeId));
   }
 
   /**

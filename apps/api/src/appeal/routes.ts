@@ -19,6 +19,7 @@ import { AppError } from '../core/errors.js';
 import { query, withTx } from '../db/pools.js';
 import { writeAudit } from '../audit/outbox.js';
 import type { App, AppDeps } from '../http/app.js';
+import { rolesOf } from '../http/app.js';
 import { resolveActor, staffMay } from '../http/actor.js';
 
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
@@ -107,8 +108,8 @@ export function registerAppealRoutes(app: App, deps: AppDeps): void {
       if (actor.kind !== 'CITIZEN') throw new AppError('NP-APPEAL-0005', {});
       const me = actor.citizen.citizenId;
       const b = req.body;
-      const g = await query<{ id: string; citizen_id: string | null; service_id: string | null; node_id: string; status: string; sla_due_at: string | null; reference_code: string }>(
-        pools.appeal, 'SELECT id, citizen_id, service_id, node_id, status, sla_due_at, reference_code FROM intake.grievances WHERE id = $1', [b.grievanceId]
+      const g = await query<{ id: string; citizen_id: string | null; service_id: string | null; node_id: string; status: string; sla_due_at: string | null; sla_paused_at: string | null; reference_code: string }>(
+        pools.appeal, 'SELECT id, citizen_id, service_id, node_id, status, sla_due_at, sla_paused_at, reference_code FROM intake.grievances WHERE id = $1', [b.grievanceId]
       );
       const gr = g.rows[0];
       if (!gr) throw new AppError('NP-INTAKE-0001', {});
@@ -122,9 +123,9 @@ export function registerAppealRoutes(app: App, deps: AppDeps): void {
       let windowDays: number;
       let decisionDays: number;
       if (b.level === 1) {
-        // The right arises when the application is rejected, or the statutory time limit passes without disposal.
+        // The right arises when the application is rejected, or the statutory time limit passes without disposal (and without an active citizen-info pause).
         const rej = await query<{ at: string }>(pools.appeal, "SELECT max(created_at) AS at FROM intake.grievance_events WHERE grievance_id = $1 AND to_status = 'REJECTED'", [gr.id]);
-        const overdue = gr.sla_due_at && new Date(gr.sla_due_at).getTime() < now && ['NEW', 'ACKNOWLEDGED', 'IN_PROGRESS'].includes(gr.status);
+        const overdue = gr.sla_due_at && !gr.sla_paused_at && new Date(gr.sla_due_at).getTime() < now && ['NEW', 'ACKNOWLEDGED', 'IN_PROGRESS'].includes(gr.status);
         if (rej.rows[0]?.at) windowStart = new Date(rej.rows[0].at).getTime();
         else if (overdue) windowStart = new Date(gr.sla_due_at!).getTime();
         else throw new AppError('NP-APPEAL-0003', { status: gr.status });
@@ -252,9 +253,11 @@ export function registerAppealRoutes(app: App, deps: AppDeps): void {
       assertDecider(a, auth.userId);
       if (a.status === 'DECIDED') throw new AppError('NP-APPEAL-0007', {});
       const id = await withTx(pools.appeal, async (c) => {
+        const locked = await c.query<{ status: string }>('SELECT status FROM appeal.appeals WHERE id = $1 FOR UPDATE', [a.id]);
+        if (!locked.rows[0] || locked.rows[0].status === 'DECIDED') throw new AppError('NP-APPEAL-0007', {});
         const r = await c.query<{ id: string }>('INSERT INTO appeal.hearings (appeal_id, scheduled_at, mode, place_or_note, created_by) VALUES ($1,$2,$3,$4,$5) RETURNING id', [a.id, req.body.scheduledAt, req.body.mode, req.body.placeOrNote ?? null, auth.userId]);
         await c.query("UPDATE appeal.appeals SET status = 'HEARING' WHERE id = $1", [a.id]);
-        await writeAudit(c, 'appeal', { action: 'appeal.hearing.scheduled', actorId: auth.userId, featureCode: 'appeal.appeals', scopePath: policy.pathOf(a.routed_node_id).join('.'), targetType: 'appeal', targetId: a.id, ip: req.ip, detail: { mode: req.body.mode } });
+        await writeAudit(c, 'appeal', { action: 'appeal.hearing.scheduled', actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'appeal.appeals', scopePath: policy.pathOf(a.routed_node_id).join('.'), targetType: 'appeal', targetId: a.id, decision: req.decision?.decision ?? null, ip: req.ip, detail: { mode: req.body.mode } });
         return r.rows[0]!.id;
       });
       void reply.status(201);
@@ -294,8 +297,8 @@ export function registerAppealRoutes(app: App, deps: AppDeps): void {
         }
         await c.query("UPDATE appeal.appeals SET status = 'DECIDED', decided_at = now() WHERE id = $1", [a.id]);
         await writeAudit(c, 'appeal', {
-          action: 'appeal.order.recorded', actorId: auth.userId, featureCode: 'appeal.appeals', scopePath: policy.pathOf(a.routed_node_id).join('.'),
-          targetType: 'appeal', targetId: a.id, ip: req.ip, detail: { decision: b.decision, orderReference: b.orderReference, entries: b.entries.length }
+          action: 'appeal.order.recorded', actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'appeal.appeals', scopePath: policy.pathOf(a.routed_node_id).join('.'),
+          targetType: 'appeal', targetId: a.id, decision: req.decision?.decision ?? null, ip: req.ip, detail: { decision: b.decision, orderReference: b.orderReference, entries: b.entries.length }
         });
       });
       void reply.status(201);

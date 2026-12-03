@@ -31,7 +31,8 @@ import { ClamdScanner, NoScanner, type Scanner } from './scanner.js';
 import { MediaStore } from './store.js';
 
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
-const ANON_MIMES: MediaMime[] = ['image/jpeg', 'image/png'];
+const ANON_EVIDENCE_MIMES: MediaMime[] = ['image/jpeg', 'image/png'];
+const ANON_GROUND_OR_TIP_MIMES: MediaMime[] = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf', 'video/mp4', 'video/webm'];
 
 type Row = {
   id: string; owner_kind: 'CITIZEN' | 'ANONYMOUS' | 'STAFF'; owner_id: string | null; upload_token_hash: Buffer | null; purpose: string;
@@ -45,7 +46,7 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
   const linkKey = Buffer.from(hkdfSync('sha256', ring.keys.get(ring.active)!, Buffer.alloc(0), 'np.media.link.v1', 32));
   const MB = 1024 * 1024;
   const capOf = (m: MediaMime): number =>
-    (m.startsWith('image/') ? cfg.MEDIA_MAX_IMAGE_MB : m === 'application/pdf' ? cfg.MEDIA_MAX_DOCUMENT_MB : m === 'video/mp4' ? cfg.MEDIA_MAX_VIDEO_MB : cfg.MEDIA_MAX_AUDIO_MB) * MB;
+    (m.startsWith('image/') ? cfg.MEDIA_MAX_IMAGE_MB : m === 'application/pdf' ? cfg.MEDIA_MAX_DOCUMENT_MB : m.startsWith('video/') ? cfg.MEDIA_MAX_VIDEO_MB : cfg.MEDIA_MAX_AUDIO_MB) * MB;
   const maxCap = Math.max(...MEDIA_MIMES.map(capOf));
   const sign = (id: string, exp: number) => createHmac('sha256', linkKey).update(`${id}|${exp}`).digest('base64url');
 
@@ -78,7 +79,7 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
       schema: {
         body: z.object({
           mime: z.string().max(100), size: z.number().int().min(1),
-          purpose: z.enum(['EVIDENCE', 'CLOSURE_PROOF']).default('EVIDENCE'),
+          purpose: z.enum(['EVIDENCE', 'CLOSURE_PROOF', 'GROUND_AUDIT', 'OFFICIAL_TIP']).default('EVIDENCE'),
           anonymous: z.boolean().default(false),
           // F34: where a closure proof was taken, as reported by the officer's device (EXIF GPS, if present, takes precedence).
           location: z.object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180) }).strict().optional()
@@ -99,7 +100,8 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
       if (actor.kind === 'STAFF') { ownerKind = 'STAFF'; ownerId = actor.auth.userId; }
       else if (actor.kind === 'CITIZEN' && !b.anonymous) { ownerKind = 'CITIZEN'; ownerId = actor.citizen.citizenId; }
       else {
-        if (!ANON_MIMES.includes(mime)) throw new AppError('NP-MEDIA-0009', {});
+        const allowed = b.purpose === 'GROUND_AUDIT' || b.purpose === 'OFFICIAL_TIP' ? ANON_GROUND_OR_TIP_MIMES : ANON_EVIDENCE_MIMES;
+        if (!allowed.includes(mime)) throw new AppError('NP-MEDIA-0009', {});
         ownerKind = 'ANONYMOUS';
         token = randomBytes(32).toString('base64url');
       }
@@ -158,18 +160,25 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
       const { bytes, stripped } = clean!;
       const digest = createHash('sha256').update(bytes).digest();
       const keyEnc = await store.put(o.id, bytes);
-      await withTx(pools.media, async (c) => {
-        await c.query('INSERT INTO media.scans (object_id, scanner, result) VALUES ($1,$2,$3)', [o.id, scan.scanner, scan.result]);
-        await c.query(
-          `UPDATE media.objects SET status = 'READY', size = $2, sha256 = $3, key_enc = $4, metadata_stripped = $5, uploaded_at = now(), ready_at = now() WHERE id = $1`,
-          [o.id, bytes.length, digest, keyEnc, stripped]
-        );
-        if (gps) await c.query(`UPDATE media.objects SET capture_lat = $2, capture_lng = $3, capture_source = 'EXIF' WHERE id = $1`, [o.id, gps.lat, gps.lng]);
-        await writeAudit(c, 'media', {
-          action: 'media.ready', actorId: o.owner_id, targetType: 'media', targetId: o.id, ip: o.owner_kind === 'ANONYMOUS' ? null : req.ip,
-          detail: { mime: o.mime, size: bytes.length, scanner: scan.scanner, scan: scan.result, metadataStripped: stripped }
+      try {
+        await withTx(pools.media, async (c) => {
+          const cur = await c.query<{ status: string }>('SELECT status FROM media.objects WHERE id = $1 FOR UPDATE', [o.id]);
+          if (!cur.rows[0] || cur.rows[0].status !== 'PENDING') throw new AppError('NP-MEDIA-0007', { status: cur.rows[0]?.status ?? 'UNKNOWN' });
+          await c.query('INSERT INTO media.scans (object_id, scanner, result) VALUES ($1,$2,$3)', [o.id, scan.scanner, scan.result]);
+          await c.query(
+            `UPDATE media.objects SET status = 'READY', size = $2, sha256 = $3, key_enc = $4, metadata_stripped = $5, uploaded_at = now(), ready_at = now() WHERE id = $1`,
+            [o.id, bytes.length, digest, keyEnc, stripped]
+          );
+          if (gps) await c.query(`UPDATE media.objects SET capture_lat = $2, capture_lng = $3, capture_source = 'EXIF' WHERE id = $1`, [o.id, gps.lat, gps.lng]);
+          await writeAudit(c, 'media', {
+            action: 'media.ready', actorId: o.owner_id, targetType: 'media', targetId: o.id, ip: o.owner_kind === 'ANONYMOUS' ? null : req.ip,
+            detail: { mime: o.mime, size: bytes.length, scanner: scan.scanner, scan: scan.result, metadataStripped: stripped }
+          });
         });
-      });
+      } catch (e) {
+        await store.remove(o.id).catch(() => undefined);
+        throw e;
+      }
       return { id: o.id, status: 'READY', size: bytes.length, sha256: digest.toString('hex'), metadataStripped: stripped };
     }
   );
@@ -201,7 +210,8 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
       await withTx(pools.media, async (c) => {
         const n = await c.query<{ n: number }>("SELECT count(*)::int AS n FROM media.objects WHERE grievance_id = $1 AND status = 'READY'", [gr.id]);
         if (n.rows[0]!.n >= cfg.MEDIA_MAX_PER_GRIEVANCE) throw new AppError('NP-MEDIA-0011', {});
-        await c.query('UPDATE media.objects SET grievance_id = $2, node_id = $3, linked_at = now() WHERE id = $1 AND grievance_id IS NULL', [o.id, gr.id, gr.node_id]);
+        const upd = await c.query('UPDATE media.objects SET grievance_id = $2, node_id = $3, linked_at = now() WHERE id = $1 AND grievance_id IS NULL', [o.id, gr.id, gr.node_id]);
+        if (!upd.rowCount) throw new AppError('NP-MEDIA-0007', { status: 'ALREADY_LINKED' });
         if (o.purpose === 'CLOSURE_PROOF') {
           // F34: distance from the complaint; flagged off-site beyond the service radius, or when either location is missing.
           const geo = await c.query<{ glat: string | null; glng: string | null; clat: string | null; clng: string | null; radius: number | null }>(

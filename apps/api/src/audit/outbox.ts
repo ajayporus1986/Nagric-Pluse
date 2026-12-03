@@ -5,12 +5,13 @@
  * audit insert fails, the transaction rolls back and the action does not
  * happen (NP-AUDIT-0002): there is no such thing as an unaudited change.
  */
+import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import type { Decision } from '@np/shared';
 import { AppError } from '../core/errors.js';
 
 /** Schemas that own an audit_outbox table. */
-export type OutboxSchema = 'platform' | 'iam' | 'registry' | 'citizen' | 'org' | 'intake' | 'case' | 'accountability' | 'media' | 'notify' | 'consent' | 'appeal' | 'ai' | 'integ';
+export type OutboxSchema = 'platform' | 'iam' | 'registry' | 'citizen' | 'org' | 'intake' | 'case' | 'accountability' | 'media' | 'notify' | 'consent' | 'appeal' | 'ai' | 'integ' | 'agg' | 'mover' | 'hub' | 'bridge' | 'geo' | 'party' | 'mcc' | 'gov' | 'forum' | 'learn' | 'works' | 'audit_ground' | 'integrity' | 'emergency' | 'dropbox' | 'files' | 'vault' | 'poll' | 'pub' | 'channel' | 'intel' | 'crisis' | 'business' | 'crime' | 'judiciary';
 
 /** One audit event. Never put secrets or raw personal data in `detail`. */
 export interface AuditEvent {
@@ -28,8 +29,12 @@ export interface AuditEvent {
   detail?: Record<string, unknown>;
 }
 
-/** Inserts the event into <schema>.audit_outbox using the caller's transaction. */
-export async function writeAudit(client: pg.PoolClient, schema: OutboxSchema, ev: AuditEvent): Promise<void> {
+/**
+ * Inserts an immutable audit event into `<schema>.audit_outbox` inside the
+ * caller's transaction and returns the generated `event_id` UUID for downstream
+ * traceability (e.g., retention disposal ledger linkage).
+ */
+export async function writeAudit(client: pg.PoolClient, schema: OutboxSchema, ev: AuditEvent): Promise<string> {
   // The schema name comes from a closed union, never from user input, so the
   // identifier interpolation below cannot be injected.
   const table =
@@ -46,12 +51,39 @@ export async function writeAudit(client: pg.PoolClient, schema: OutboxSchema, ev
     : schema === 'appeal' ? 'appeal.audit_outbox'
     : schema === 'ai' ? 'ai.audit_outbox'
     : schema === 'integ' ? 'integ.audit_outbox'
+    : schema === 'agg' ? 'agg.audit_outbox'
+    : schema === 'mover' ? 'mover.audit_outbox'
+    : schema === 'hub' ? 'hub.audit_outbox'
+    : schema === 'bridge' ? 'bridge.audit_outbox'
+    : schema === 'geo' ? 'geo.audit_outbox'
+    : schema === 'party' ? 'party.audit_outbox'
+    : schema === 'mcc' ? 'mcc.audit_outbox'
+    : schema === 'gov' ? 'gov.audit_outbox'
+    : schema === 'forum' ? 'forum.audit_outbox'
+    : schema === 'learn' ? 'learn.audit_outbox'
+    : schema === 'works' ? 'works.audit_outbox'
+    : schema === 'audit_ground' ? 'audit_ground.audit_outbox'
+    : schema === 'integrity' ? 'integrity.audit_outbox'
+    : schema === 'emergency' ? 'emergency.audit_outbox'
+    : schema === 'dropbox' ? 'dropbox.audit_outbox'
+    : schema === 'files' ? 'files.audit_outbox'
+    : schema === 'vault' ? 'vault.audit_outbox'
+    : schema === 'poll' ? 'poll.audit_outbox'
+    : schema === 'pub' ? 'pub.audit_outbox'
+    : schema === 'channel' ? 'channel.audit_outbox'
+    : schema === 'intel' ? 'intel.audit_outbox'
+    : schema === 'crisis' ? 'crisis.audit_outbox'
+    : schema === 'business' ? 'business.audit_outbox'
+    : schema === 'crime' ? 'crime.audit_outbox'
+    : schema === 'judiciary' ? 'judiciary.audit_outbox'
     : 'citizen.audit_outbox';
+  const eventId = randomUUID();
   try {
     await client.query(
-      `INSERT INTO ${table} (actor_id, actor_roles, action, feature_code, scope_path, target_type, target_id, decision, ip, detail)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      `INSERT INTO ${table} (event_id, actor_id, actor_roles, action, feature_code, scope_path, target_type, target_id, decision, ip, detail)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
       [
+        eventId,
         ev.actorId ?? null,
         ev.actorRoles ?? [],
         ev.action,
@@ -64,6 +96,7 @@ export async function writeAudit(client: pg.PoolClient, schema: OutboxSchema, ev
         ev.detail ?? {}
       ]
     );
+    return eventId;
   } catch (e) {
     // Re-throw as a specific code so the log shows that auditing, not the action, failed.
     throw new AppError('NP-AUDIT-0002', { action: ev.action, reason: (e as Error).message }, { cause: e });

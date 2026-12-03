@@ -9,8 +9,8 @@
  *   - a built-in check for the EICAR test signature, so the rejection path can
  *     be exercised without a virus scanner; real scanning is clamd (scanner.ts).
  */
-export type MediaMime = 'image/jpeg' | 'image/png' | 'application/pdf' | 'video/mp4' | 'audio/mp4' | 'audio/ogg';
-export const MEDIA_MIMES: readonly MediaMime[] = ['image/jpeg', 'image/png', 'application/pdf', 'video/mp4', 'audio/mp4', 'audio/ogg'];
+export type MediaMime = 'image/jpeg' | 'image/png' | 'image/webp' | 'application/pdf' | 'video/mp4' | 'video/webm' | 'audio/mp4' | 'audio/ogg';
+export const MEDIA_MIMES: readonly MediaMime[] = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf', 'video/mp4', 'video/webm', 'audio/mp4', 'audio/ogg'];
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -21,11 +21,15 @@ export function contentMatches(mime: MediaMime, b: Buffer): boolean {
       return b.length > 4 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
     case 'image/png':
       return b.length > 8 && b.subarray(0, 8).equals(PNG_SIG);
+    case 'image/webp':
+      return b.length > 12 && b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP';
     case 'application/pdf':
       return b.subarray(0, 5).toString('latin1') === '%PDF-';
     case 'video/mp4':
     case 'audio/mp4':
       return b.length > 12 && b.subarray(4, 8).toString('latin1') === 'ftyp';
+    case 'video/webm':
+      return b.length >= 4 && b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3;
     case 'audio/ogg':
       return b.subarray(0, 4).toString('latin1') === 'OggS';
   }
@@ -102,18 +106,23 @@ export function hasEicar(b: Buffer): boolean {
 export function jpegGps(b: Buffer): { lat: number; lng: number } | null {
   if (b[0] !== 0xff || b[1] !== 0xd8) return null;
   let i = 2;
-  while (i + 4 <= b.length && b[i] === 0xff) {
-    const marker = b[i + 1]!;
+  while (i < b.length) {
+    while (i < b.length && b[i] === 0xff) i++;
+    if (i >= b.length) return null;
+    const marker = b[i++]!;
     if (marker === 0xda || marker === 0xd9) return null;
-    const len = b.readUInt16BE(i + 2);
-    if (marker === 0xe1 && b.subarray(i + 4, i + 10).toString('latin1') === 'Exif\0\0') {
+    if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (i + 2 > b.length) return null;
+    const len = b.readUInt16BE(i);
+    if (len < 2 || i + len > b.length) return null;
+    if (marker === 0xe1 && b.subarray(i + 2, i + 8).toString('latin1') === 'Exif\0\0') {
       try {
-        return parseTiffGps(b.subarray(i + 10, i + 2 + len));
+        return parseTiffGps(b.subarray(i + 8, i + len));
       } catch {
         return null;
       }
     }
-    i += 2 + len;
+    i += len;
   }
   return null;
 }
@@ -139,7 +148,12 @@ function parseTiffGps(t: Buffer): { lat: number; lng: number } | null {
   const lat = dms(2);
   const lng = dms(4);
   if (lat === null || lng === null) return null;
-  return { lat: ref(1) === 'S' ? -lat : lat, lng: ref(3) === 'W' ? -lng : lng };
+  const signedLat = ref(1) === 'S' ? -lat : lat;
+  const signedLng = ref(3) === 'W' ? -lng : lng;
+  if (!Number.isFinite(signedLat) || !Number.isFinite(signedLng) || signedLat < -90 || signedLat > 90 || signedLng < -180 || signedLng > 180) {
+    return null;
+  }
+  return { lat: signedLat, lng: signedLng };
 }
 
 /** Great-circle distance in metres. */

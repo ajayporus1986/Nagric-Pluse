@@ -37,6 +37,9 @@ export function LoginForm({ onNext }: { onNext: (n: NextStep) => void }) {
       <button type="submit" disabled={action.busy}>
         {action.busy ? t('signingIn') : t('signIn')}
       </button>
+      <p className="help">
+        <a href="/">← {locale === 'hi' ? 'सार्वजनिक नागरिक पोर्टल पर जाएँ' : 'Public Citizen Portal'}</a>
+      </p>
     </form>
   );
 }
@@ -115,7 +118,7 @@ export function MfaEnrollForm({ onNext }: { onNext: (n: NextStep) => void }) {
             {t('mfaManual')} <code data-testid="totp-secret">{setup.secret}</code>
           </p>
           <Field label={t('code')}>
-            <input name="code" inputMode="numeric" autoComplete="one-time-code" pattern="\d{6}" maxLength={6} required value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))} />
+            <input name="code" inputMode="numeric" autoComplete="one-time-code" pattern="\d{6}" maxLength={6} required value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))} />
           </Field>
           <ErrorBox error={confirm.error} />
           <button type="submit" disabled={confirm.busy}>
@@ -150,7 +153,7 @@ export function MfaVerifyForm({ onNext, onSignOut }: { onNext: (n: NextStep) => 
       <h1>{t('mfaVerifyTitle')}</h1>
       <p className="help">{t('mfaVerifyHelp')}</p>
       <Field label={t('code')}>
-        <input name="code" inputMode="numeric" autoComplete="one-time-code" pattern="\d{6}" maxLength={6} required autoFocus value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))} />
+        <input name="code" inputMode="numeric" autoComplete="one-time-code" pattern="\d{6}" maxLength={6} required autoFocus value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))} />
       </Field>
       <ErrorBox error={action.error ?? passkey.error} />
       <button type="submit" disabled={action.busy}>

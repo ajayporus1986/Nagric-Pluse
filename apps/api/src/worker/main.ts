@@ -13,10 +13,13 @@ import { z } from 'zod';
 import { createLogger } from '../core/logger.js';
 import { keyIdOf } from '../audit/checkpoint.js';
 import {
-  cleanupCitizen, cleanupIam, escalateOverdueCases, expireRecords, fireSlaAlerts, pushMonthlyRollup, relayAudit,
-  rollupPersonMetrics, rollupProcessMetrics, signCheckpointIfDue, sweepClosureConfirmations, type SigningKey
+  checkCaseloadAlerts, cleanupCitizen, cleanupIam, cleanupModuleRateLimits, deliverOutboundMovements,
+  escalateOverdueCases, expireInterimCouncils, expireJitAccess, expireRecords, fireSlaAlerts, pushMonthlyRollup, relayAudit,
+  rollupAggregates, rollupPersonMetrics, rollupProcessMetrics, signCheckpointIfDue, sweepBridgeUnanswered,
+  sweepClosureConfirmations, sweepDueRetentionItems, sweepExpiredCrises, sweepExpiredDebarments, sweepExpiredPolls,
+  sweepOverduePromises, sweepQuestionDeadlines, type SigningKey
 } from './jobs.js';
-import { buildKeyRing } from '../security/crypto.js';
+import { buildKeyRing, type KeyRing } from '../security/crypto.js';
 import { dispatchNotifications, enqueueNotifications } from '../notify/jobs.js';
 import { ConsoleSms, WebhookSms, type SmsSender } from '../notify/sms.js';
 
@@ -33,7 +36,45 @@ const env = z
     DATABASE_URL_ACCOUNTABILITY: z.string().url().optional(),
     DATABASE_URL_NOTIFY: z.string().url().optional(),
     DATABASE_URL_INTEG: z.string().url().optional(),
+    DATABASE_URL_AGG: z.string().url().optional(),
+    DATABASE_URL_MOVER: z.string().url().optional(),
+    DATABASE_URL_BRIDGE: z.string().url().optional(),
+    DATABASE_URL_GOV: z.string().url().optional(),
+    DATABASE_URL_FORUM: z.string().url().optional(),
+    DATABASE_URL_INTAKE: z.string().url().optional(),
+    DATABASE_URL_MEDIA: z.string().url().optional(),
+    DATABASE_URL_CONSENT: z.string().url().optional(),
+    DATABASE_URL_APPEAL: z.string().url().optional(),
+    DATABASE_URL_AI: z.string().url().optional(),
+    DATABASE_URL_HUB: z.string().url().optional(),
+    DATABASE_URL_GEO: z.string().url().optional(),
+    DATABASE_URL_PARTY: z.string().url().optional(),
+    DATABASE_URL_MCC: z.string().url().optional(),
+    DATABASE_URL_LEARN: z.string().url().optional(),
+    DATABASE_URL_WORKS: z.string().url().optional(),
+    DATABASE_URL_AUDIT_GROUND: z.string().url().optional(),
+    DATABASE_URL_INTEGRITY: z.string().url().optional(),
+    DATABASE_URL_EMERGENCY: z.string().url().optional(),
+    DATABASE_URL_DROPBOX: z.string().url().optional(),
+    DATABASE_URL_FILES: z.string().url().optional(),
+    DATABASE_URL_VAULT: z.string().url().optional(),
+    DATABASE_URL_POLL: z.string().url().optional(),
+    DATABASE_URL_PUB: z.string().url().optional(),
+    DATABASE_URL_CHANNEL: z.string().url().optional(),
+    DATABASE_URL_INTEL: z.string().url().optional(),
+    DATABASE_URL_CRISIS: z.string().url().optional(),
+    DATABASE_URL_BUSINESS: z.string().url().optional(),
+    DATABASE_URL_CRIME: z.string().url().optional(),
+    DATABASE_URL_JUDICIARY: z.string().url().optional(),
     INTEG_ALLOWED_HOSTS: z.string().default(''),
+    FEDERATION_POD_ID: z.string().regex(/^[A-Za-z0-9_-]{2,64}$/).default('local-pod'),
+    FEDERATION_ALLOWED_HOSTS: z.string().default(''),
+    FEDERATION_SIGNING_KEY_FILE: z.string().optional(),
+    FEDERATION_HUB_POD_ID: z.string().optional(),
+    FEDERATION_HUB_URL: z.string().url().optional(),
+    AGG_ROLLUP_INTERVAL_MS: z.coerce.number().int().min(60_000).max(3_600_000).default(900_000),
+    MOVER_DELIVER_INTERVAL_MS: z.coerce.number().int().min(5_000).max(300_000).default(15_000),
+    CASELOAD_ALERT_THRESHOLD: z.coerce.number().int().min(1).max(1000).default(25),
     // Notifications (F09): the worker decrypts the citizen's mobile number to send template SMS.
     FIELD_ENCRYPTION_KEYS: z.string().optional(),
     FIELD_ENCRYPTION_ACTIVE_KEY: z.string().optional(),
@@ -59,7 +100,7 @@ const env = z
     ACCOUNTABILITY_ALERT_INTERVAL_MS: z.coerce.number().int().min(10_000).max(3_600_000).default(300_000),
     ACCOUNTABILITY_PUSH_INTERVAL_MS: z.coerce.number().int().min(60_000).max(21_600_000).default(3_600_000)
   })
-  .parse(process.env);
+  .parse(Object.fromEntries(Object.entries(process.env).filter(([, v]) => v !== ''))); // empty = not set
 
 const log = createLogger('worker', env.LOG_LEVEL);
 
@@ -71,6 +112,13 @@ function url(specific: string | undefined, name: string): string {
   process.exit(1);
 }
 
+/** Creates a worker pool only when a dedicated URL (or non-production fallback) is available. */
+function optionalPool(specific: string | undefined, name: string): pg.Pool | undefined {
+  const conn = specific ?? (env.NODE_ENV !== 'production' ? env.DATABASE_URL : undefined);
+  if (!conn) return undefined;
+  return new pg.Pool({ connectionString: conn, max: 1, application_name: `np-worker-${name}` });
+}
+
 const pools = {
   relay: new pg.Pool({ connectionString: url(env.DATABASE_URL_AUDIT_RELAY, 'DATABASE_URL_AUDIT_RELAY'), max: 2, application_name: 'np-worker-relay' }),
   platform: new pg.Pool({ connectionString: url(env.DATABASE_URL_PLATFORM, 'DATABASE_URL_PLATFORM'), max: 2, application_name: 'np-worker-platform' }),
@@ -79,9 +127,44 @@ const pools = {
   case: new pg.Pool({ connectionString: url(env.DATABASE_URL_CASE, 'DATABASE_URL_CASE'), max: 2, application_name: 'np-worker-case' }),
   accountability: new pg.Pool({ connectionString: url(env.DATABASE_URL_ACCOUNTABILITY, 'DATABASE_URL_ACCOUNTABILITY'), max: 2, application_name: 'np-worker-accountability' }),
   notify: new pg.Pool({ connectionString: url(env.DATABASE_URL_NOTIFY, 'DATABASE_URL_NOTIFY'), max: 2, application_name: 'np-worker-notify' }),
-  integ: new pg.Pool({ connectionString: url(env.DATABASE_URL_INTEG, 'DATABASE_URL_INTEG'), max: 2, application_name: 'np-worker-integ' })
+  integ: new pg.Pool({ connectionString: url(env.DATABASE_URL_INTEG, 'DATABASE_URL_INTEG'), max: 2, application_name: 'np-worker-integ' }),
+  agg: new pg.Pool({ connectionString: url(env.DATABASE_URL_AGG, 'DATABASE_URL_AGG'), max: 3, application_name: 'np-worker-agg' }),
+  mover: new pg.Pool({ connectionString: url(env.DATABASE_URL_MOVER, 'DATABASE_URL_MOVER'), max: 2, application_name: 'np-worker-mover' }),
+  bridge: new pg.Pool({ connectionString: url(env.DATABASE_URL_BRIDGE, 'DATABASE_URL_BRIDGE'), max: 2, application_name: 'np-worker-bridge' }),
+  gov: new pg.Pool({ connectionString: url(env.DATABASE_URL_GOV, 'DATABASE_URL_GOV'), max: 2, application_name: 'np-worker-gov' }),
+  forum: new pg.Pool({ connectionString: url(env.DATABASE_URL_FORUM, 'DATABASE_URL_FORUM'), max: 2, application_name: 'np_worker_forum' })
 };
-for (const [name, p] of Object.entries(pools)) p.on('error', (err) => log.error({ err, pool: name, errCode: 'NP-DB-0001' }, 'idle client error'));
+const optPools = {
+  intake: optionalPool(env.DATABASE_URL_INTAKE, 'intake'),
+  media: optionalPool(env.DATABASE_URL_MEDIA, 'media'),
+  consent: optionalPool(env.DATABASE_URL_CONSENT, 'consent'),
+  appeal: optionalPool(env.DATABASE_URL_APPEAL, 'appeal'),
+  ai: optionalPool(env.DATABASE_URL_AI, 'ai'),
+  hub: optionalPool(env.DATABASE_URL_HUB, 'hub'),
+  geo: optionalPool(env.DATABASE_URL_GEO, 'geo'),
+  party: optionalPool(env.DATABASE_URL_PARTY, 'party'),
+  mcc: optionalPool(env.DATABASE_URL_MCC, 'mcc'),
+  learn: optionalPool(env.DATABASE_URL_LEARN, 'learn'),
+  works: optionalPool(env.DATABASE_URL_WORKS, 'works'),
+  audit_ground: optionalPool(env.DATABASE_URL_AUDIT_GROUND, 'audit-ground'),
+  integrity: optionalPool(env.DATABASE_URL_INTEGRITY, 'integrity'),
+  emergency: optionalPool(env.DATABASE_URL_EMERGENCY, 'emergency'),
+  dropbox: optionalPool(env.DATABASE_URL_DROPBOX, 'dropbox'),
+  files: optionalPool(env.DATABASE_URL_FILES, 'files'),
+  vault: optionalPool(env.DATABASE_URL_VAULT, 'vault'),
+  poll: optionalPool(env.DATABASE_URL_POLL, 'poll'),
+  pub: optionalPool(env.DATABASE_URL_PUB, 'pub'),
+  channel: optionalPool(env.DATABASE_URL_CHANNEL, 'channel'),
+  intel: optionalPool(env.DATABASE_URL_INTEL, 'intel'),
+  crisis: optionalPool(env.DATABASE_URL_CRISIS, 'crisis'),
+  business: optionalPool(env.DATABASE_URL_BUSINESS, 'business'),
+  crime: optionalPool(env.DATABASE_URL_CRIME, 'crime'),
+  judiciary: optionalPool(env.DATABASE_URL_JUDICIARY, 'judiciary')
+};
+const allPools: Record<string, pg.Pool | undefined> = { ...pools, ...optPools };
+for (const [name, p] of Object.entries(allPools)) {
+  p?.on('error', (err) => log.error({ err, pool: name, errCode: 'NP-DB-0001' }, 'idle client error'));
+}
 
 /** Loads the Ed25519 signing key, if configured. Without it checkpoints are disabled (warned every start). */
 async function loadKey(): Promise<SigningKey | null> {
@@ -94,6 +177,9 @@ async function loadKey(): Promise<SigningKey | null> {
   return { privateKey, keyId: keyIdOf(createPublicKey(privateKey)) };
 }
 
+/** Tracks currently running job ticks so shutdown waits for them before closing DB pools. */
+const inFlight = new Set<Promise<unknown>>();
+
 /** Schedules a job; overlapping ticks are skipped, errors are logged with the job's code. */
 function every(name: string, ms: number, errCode: string, fn: () => Promise<unknown>): NodeJS.Timeout {
   let running = false;
@@ -101,7 +187,7 @@ function every(name: string, ms: number, errCode: string, fn: () => Promise<unkn
     if (running) return;
     running = true;
     const started = Date.now();
-    fn()
+    const p = fn()
       .then((result) => {
         // Log only ticks that did something, to keep logs useful.
         const did = typeof result === 'number' ? result > 0 : result && typeof result === 'object' ? Object.values(result).some((v) => v) : Boolean(result);
@@ -110,7 +196,9 @@ function every(name: string, ms: number, errCode: string, fn: () => Promise<unkn
       .catch((err) => log.error({ err, job: name, errCode }, 'job failed'))
       .finally(() => {
         running = false;
+        inFlight.delete(p);
       });
+    inFlight.add(p);
   }, ms);
 }
 
@@ -128,33 +216,65 @@ async function main(): Promise<void> {
     every('rollupPersonMetrics', env.ACCOUNTABILITY_ROLLUP_INTERVAL_MS, 'NP-WORK-0001', () =>
       rollupPersonMetrics(pools.accountability, env.ACCOUNTABILITY_PERSON_WINDOW_DAYS, env.ACCOUNTABILITY_MIN_RESOLVED_CASES, env.ACCOUNTABILITY_MIN_DISTINCT_CITIZENS)),
     every('fireSlaAlerts', env.ACCOUNTABILITY_ALERT_INTERVAL_MS, 'NP-WORK-0001', () => fireSlaAlerts(pools.accountability)),
-    every('pushMonthlyRollup', env.ACCOUNTABILITY_PUSH_INTERVAL_MS, 'NP-WORK-0001', () => pushMonthlyRollup(pools.accountability))
+    every('pushMonthlyRollup', env.ACCOUNTABILITY_PUSH_INTERVAL_MS, 'NP-WORK-0001', () => pushMonthlyRollup(pools.accountability)),
+    every('checkCaseloadAlerts', 3_600_000, 'NP-WORK-0001', () => checkCaseloadAlerts(pools.case, env.CASELOAD_ALERT_THRESHOLD)),
+    every('sweepBridgeUnanswered', 3_600_000, 'NP-WORK-0001', () => sweepBridgeUnanswered(pools.bridge))
   ];
+  let workerRing: KeyRing | undefined;
   // Notifications need the field keys (to read the mobile number) and an SMS transport.
   if (env.FIELD_ENCRYPTION_KEYS && env.FIELD_ENCRYPTION_ACTIVE_KEY) {
     if (env.NODE_ENV === 'production' && env.SMS_PROVIDER === 'console') {
       log.fatal({ errCode: 'NP-CFG-0001' }, 'SMS_PROVIDER=console cannot be used in production');
       process.exit(1);
     }
-    const ring = buildKeyRing(env.FIELD_ENCRYPTION_KEYS.split(','), env.FIELD_ENCRYPTION_ACTIVE_KEY);
-    const sms: SmsSender = env.SMS_PROVIDER === 'webhook' && env.SMS_WEBHOOK_URL && env.SMS_WEBHOOK_SECRET ? new WebhookSms(env.SMS_WEBHOOK_URL, env.SMS_WEBHOOK_SECRET) : new ConsoleSms(log);
+    if (env.SMS_PROVIDER === 'webhook' && (!env.SMS_WEBHOOK_URL || !env.SMS_WEBHOOK_SECRET || (env.NODE_ENV === 'production' && !env.SMS_WEBHOOK_URL.startsWith('https://')))) {
+      log.fatal({ errCode: 'NP-CFG-0001' }, 'SMS_PROVIDER=webhook requires SMS_WEBHOOK_URL (https in production) and SMS_WEBHOOK_SECRET');
+      process.exit(1);
+    }
+    workerRing = buildKeyRing(env.FIELD_ENCRYPTION_KEYS.split(','), env.FIELD_ENCRYPTION_ACTIVE_KEY);
+    const sms: SmsSender = env.SMS_PROVIDER === 'webhook' ? new WebhookSms(env.SMS_WEBHOOK_URL!, env.SMS_WEBHOOK_SECRET!) : new ConsoleSms(log);
     timers.push(every('enqueueNotifications', env.NOTIFY_INTERVAL_MS, 'NP-WORK-0001', () => enqueueNotifications(pools.notify)));
     timers.push(every('dispatchNotifications', env.NOTIFY_INTERVAL_MS, 'NP-WORK-0001', () =>
-      dispatchNotifications(pools.notify, ring, sms, { quietStartHour: env.NOTIFY_QUIET_START_HOUR, quietEndHour: env.NOTIFY_QUIET_END_HOUR, maxAttempts: env.NOTIFY_MAX_ATTEMPTS })));
+      dispatchNotifications(pools.notify, workerRing!, sms, { quietStartHour: env.NOTIFY_QUIET_START_HOUR, quietEndHour: env.NOTIFY_QUIET_END_HOUR, maxAttempts: env.NOTIFY_MAX_ATTEMPTS })));
   } else {
     log.warn({ errCode: 'NP-WORK-0001' }, 'FIELD_ENCRYPTION_KEYS not set: citizen notifications are NOT being sent');
   }
+  const fedHosts = (env.FEDERATION_ALLOWED_HOSTS ?? '').split(',').map((h) => h.trim()).filter(Boolean);
+  const fedKeyFile = env.FEDERATION_SIGNING_KEY_FILE ?? env.AUDIT_SIGNING_KEY_FILE;
+  timers.push(every('rollupAggregates', env.AGG_ROLLUP_INTERVAL_MS, 'NP-WORK-0001', () =>
+    rollupAggregates(pools.agg, {
+      podId: env.FEDERATION_POD_ID,
+      signingKeyFile: fedKeyFile,
+      hubPodId: env.FEDERATION_HUB_POD_ID,
+      hubUrl: env.FEDERATION_HUB_URL,
+      ring: workerRing
+    })));
+  timers.push(every('deliverOutboundMovements', env.MOVER_DELIVER_INTERVAL_MS, 'NP-WORK-0001', () =>
+    deliverOutboundMovements(pools.mover, workerRing, { allowedHosts: fedHosts, log })));
+  timers.push(every('sweepQuestionDeadlines', 3_600_000, 'NP-WORK-0001', () => sweepQuestionDeadlines(pools.forum)));
+  timers.push(every('sweepOverduePromises', 3_600_000, 'NP-WORK-0001', () => sweepOverduePromises(pools.forum)));
+  timers.push(every('expireInterimCouncils', 3_600_000, 'NP-WORK-0001', () => expireInterimCouncils(pools.gov)));
+  if (optPools.works) timers.push(every('sweepExpiredDebarments', 3_600_000, 'NP-WORK-0001', () => sweepExpiredDebarments(optPools.works!)));
+  if (optPools.poll) timers.push(every('sweepExpiredPolls', 300_000, 'NP-WORK-0001', () => sweepExpiredPolls(optPools.poll!)));
+  if (optPools.crisis) timers.push(every('sweepExpiredCrises', 300_000, 'NP-WORK-0001', () => sweepExpiredCrises(optPools.crisis!)));
+  timers.push(every('expireJitAccess', 60_000, 'NP-WORK-0001', () => expireJitAccess(pools.iam)));
+  if (optPools.consent) timers.push(every('sweepDueRetentionItems', 3_600_000, 'NP-WORK-0001', () => sweepDueRetentionItems(optPools.consent!)));
+  timers.push(every('cleanupModuleRateLimits', 3_600_000, 'NP-WORK-0001', () => cleanupModuleRateLimits(allPools)));
   // Connectors switched on by CONNECTOR_SET run on their own interval.
   const integHosts = (env.INTEG_ALLOWED_HOSTS ?? '').split(',').map((h) => h.trim()).filter(Boolean);
   timers.push(every('runDueConnectors', 60_000, 'NP-WORK-0001', () => runDueConnectors(pools.integ, connectors(), { allowedHosts: integHosts, env: process.env, log })));
   if (key) timers.push(every('signCheckpoint', env.CHECKPOINT_TICK_MS, 'NP-WORK-0003', () => signCheckpointIfDue(pools.relay, key, env.CHECKPOINT_MIN_ROWS, env.CHECKPOINT_MAX_AGE_MS, log)));
 
+  let stopping = false;
   const shutdown = async (signal: string) => {
+    if (stopping) return;
+    stopping = true;
     log.info({ signal }, 'worker stopping');
     timers.forEach(clearInterval);
+    await Promise.allSettled([...inFlight]);
     // One last relay so events written just before shutdown reach the ledger promptly.
     await relayAudit(pools.relay).catch((err) => log.error({ err, errCode: 'NP-WORK-0002' }, 'final relay failed'));
-    await Promise.allSettled(Object.values(pools).map((p) => p.end()));
+    await Promise.allSettled(Object.values(allPools).filter((p): p is pg.Pool => Boolean(p)).map((p) => p.end()));
     process.exit(0);
   };
   process.on('SIGTERM', () => void shutdown('SIGTERM'));

@@ -17,6 +17,7 @@ import { AppError } from '../core/errors.js';
 import { query, withTx } from '../db/pools.js';
 import { writeAudit } from '../audit/outbox.js';
 import type { App, AppDeps } from '../http/app.js';
+import { rolesOf } from '../http/app.js';
 import { resolveActor } from '../http/actor.js';
 import { mobileAad } from '../citizen/routes.js';
 import { decryptField } from '../security/crypto.js';
@@ -61,7 +62,7 @@ export function registerIntakePhase5cRoutes(app: App, deps: AppDeps): void {
         if (row.sla_paused_at || !row.citizen_id || !['ACKNOWLEDGED', 'IN_PROGRESS'].includes(row.status)) throw new AppError('NP-INTAKE-0014', { status: row.status });
         await c.query('INSERT INTO intake.sla_pauses (grievance_id, documents, paused_by) VALUES ($1,$2,$3)', [req.params.id, req.body.documents, auth.userId]);
         await c.query('UPDATE intake.grievances SET sla_paused_at = now(), updated_at = now() WHERE id = $1', [req.params.id]);
-        await writeAudit(c, 'intake', { action: 'intake.sla.paused', actorId: auth.userId, featureCode: 'intake.grievances', scopePath: policy.pathOf(row.node_id).join('.'), targetType: 'grievance', targetId: req.params.id, ip: req.ip });
+        await writeAudit(c, 'intake', { action: 'intake.sla.paused', actorId: auth.userId, actorRoles: rolesOf(req), decision: req.decision?.decision ?? null, featureCode: 'intake.grievances', scopePath: policy.pathOf(row.node_id).join('.'), targetType: 'grievance', targetId: req.params.id, ip: req.ip });
       });
       return { ok: true };
     }
@@ -69,6 +70,8 @@ export function registerIntakePhase5cRoutes(app: App, deps: AppDeps): void {
 
   /** Ends the open pause and moves the due date forward by exactly the paused time. */
   async function resume(c: import('pg').PoolClient, grievanceId: string, by: { staff?: string; response?: string }): Promise<void> {
+    // Lock grievance first (same lock order as PATCH /status) to prevent cross-table deadlocks.
+    await c.query('SELECT 1 FROM intake.grievances WHERE id = $1 FOR UPDATE', [grievanceId]);
     const p = await c.query<{ id: string }>('SELECT id FROM intake.sla_pauses WHERE grievance_id = $1 AND resumed_at IS NULL FOR UPDATE', [grievanceId]);
     if (!p.rows[0]) throw new AppError('NP-INTAKE-0014', {});
     await c.query('UPDATE intake.sla_pauses SET resumed_at = now(), resumed_by = $2, citizen_response = $3 WHERE id = $1', [p.rows[0].id, by.staff ?? null, by.response ?? null]);
@@ -87,7 +90,7 @@ export function registerIntakePhase5cRoutes(app: App, deps: AppDeps): void {
       const node = await nodeOfGrievance(req);
       await withTx(pools.intake, async (c) => {
         await resume(c, req.params.id, { staff: auth.userId });
-        await writeAudit(c, 'intake', { action: 'intake.sla.resumed', actorId: auth.userId, featureCode: 'intake.grievances', scopePath: policy.pathOf(node).join('.'), targetType: 'grievance', targetId: req.params.id, ip: req.ip });
+        await writeAudit(c, 'intake', { action: 'intake.sla.resumed', actorId: auth.userId, actorRoles: rolesOf(req), decision: req.decision?.decision ?? null, featureCode: 'intake.grievances', scopePath: policy.pathOf(node).join('.'), targetType: 'grievance', targetId: req.params.id, ip: req.ip });
       });
       return { ok: true };
     }
@@ -100,7 +103,7 @@ export function registerIntakePhase5cRoutes(app: App, deps: AppDeps): void {
       const g = await ownGrievance(req, req.params.id);
       await withTx(pools.intake, async (c) => {
         await resume(c, g.id, { response: req.body.response });
-        await writeAudit(c, 'intake', { action: 'intake.sla.citizen_responded', actorId: g.citizen_id, targetType: 'grievance', targetId: g.id, ip: req.ip });
+        await writeAudit(c, 'intake', { action: 'intake.sla.citizen_responded', actorId: g.citizen_id, scopePath: policy.pathOf(g.node_id).join('.'), targetType: 'grievance', targetId: g.id, ip: req.ip });
       });
       return { ok: true };
     }
@@ -115,20 +118,23 @@ export function registerIntakePhase5cRoutes(app: App, deps: AppDeps): void {
     },
     async (req) => {
       const auth = req.auth!;
-      const g = await query<{ citizen_id: string | null; node_id: string }>(pools.intake, 'SELECT citizen_id, node_id FROM intake.grievances WHERE id = $1', [req.params.id]);
-      const row = g.rows[0]!;
-      if (!row.citizen_id) throw new AppError('NP-INTAKE-0001', { reason: 'no filer identity' });
-      const consent = await query<{ granted: boolean }>(pools.intake, `SELECT granted FROM consent.records WHERE citizen_id = $1 AND purpose = 'GOVT_FOLLOWUP' ORDER BY id DESC LIMIT 1`, [row.citizen_id]);
-      if (consent.rows[0]?.granted === false) throw new AppError('NP-INTAKE-0015', {});
-      const c = await query<{ mobile_number_enc: string; status: string }>(pools.intake, 'SELECT mobile_number_enc, status FROM citizen.citizens WHERE id = $1', [row.citizen_id]);
-      if (c.rows[0]?.status !== 'ACTIVE') throw new AppError('NP-INTAKE-0015', { reason: 'account not active' });
-      const mobile = decryptField(ring, c.rows[0].mobile_number_enc, mobileAad(row.citizen_id));
-      await withTx(pools.intake, async (t) => {
-        await t.query(`INSERT INTO intake.access_log (grievance_id, user_id, roles, kind, reason) VALUES ($1,$2,$3,'CONTACT_UNSEALED',$4)`, [req.params.id, auth.userId, auth.assignments.map((a) => a.role), req.body.reason]);
+      const mobile = await withTx(pools.intake, async (t) => {
+        const g = await t.query<{ citizen_id: string | null; node_id: string }>('SELECT citizen_id, node_id FROM intake.grievances WHERE id = $1 FOR UPDATE', [req.params.id]);
+        const row = g.rows[0]!;
+        if (!row.citizen_id) throw new AppError('NP-INTAKE-0001', { reason: 'no filer identity' });
+        const consent = await t.query<{ granted: boolean }>(`SELECT granted FROM consent.records WHERE citizen_id = $1 AND purpose = 'GOVT_FOLLOWUP' ORDER BY id DESC LIMIT 1`, [row.citizen_id]);
+        if (consent.rows[0]?.granted === false) throw new AppError('NP-INTAKE-0015', {});
+        const c = await t.query<{ mobile_number_enc: string; status: string }>('SELECT mobile_number_enc, status FROM citizen.citizens WHERE id = $1', [row.citizen_id]);
+        if (c.rows[0]?.status !== 'ACTIVE') throw new AppError('NP-INTAKE-0015', { reason: 'account not active' });
+        const dec = decryptField(ring, c.rows[0].mobile_number_enc, mobileAad(row.citizen_id));
+        const roles = rolesOf(req);
+        await t.query(`INSERT INTO intake.access_log (grievance_id, user_id, roles, kind, reason) VALUES ($1,$2,$3,'CONTACT_UNSEALED',$4)`, [req.params.id, auth.userId, roles, req.body.reason]);
         await writeAudit(t, 'intake', {
-          action: 'intake.contact.unsealed', actorId: auth.userId, featureCode: 'intake.grievances', scopePath: policy.pathOf(row.node_id).join('.'),
+          action: 'intake.contact.unsealed', actorId: auth.userId, actorRoles: roles, decision: req.decision?.decision ?? null,
+          featureCode: 'intake.grievances', scopePath: policy.pathOf(row.node_id).join('.'),
           targetType: 'grievance', targetId: req.params.id, ip: req.ip, detail: { reason: req.body.reason }
         });
+        return dec;
       });
       return { mobile };
     }

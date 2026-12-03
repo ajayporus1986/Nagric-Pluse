@@ -56,6 +56,28 @@ Migrations create NOLOGIN group roles with least-privilege grants. `db-roles.js`
 | `np_appeal` | `np_appeal_rw` | statutory appeals (`appeal.*`): orders and the penalty register are insert-only for this role, so a recorded order cannot be edited; reads services, posts and post holders to route appeals |
 | `np_ai` | `np_ai_rw` | AI gateway (`ai.*`): reads providers and bindings (changed only by quorum change requests, applied by the platform role), writes call logs that hold **no prompt or output text**; reads scrubbed complaint summaries only (`intake.grievances.summary_scrubbed`), never names, numbers or descriptions. API keys live only in `AI_KEY_*` environment variables, never in the database |
 | `np_integ` | `np_integ_rw` | Integrations (`integ.*`): reads the source catalogue and connector settings (changed only by CONNECTOR_SET change requests, applied by the platform role); writes runs, cursors and fetched raw records. Domain modules read `integ.raw_records` and map them into their own tables. Keys live only in `INTEG_KEY_*` environment variables |
+| `np_agg` | `np_agg_rw` | Privacy-preserving aggregator (`agg.*`): computes `k >= 20` suppressed and Laplace-noised aggregate cells and Merkle-signed batches from anonymized grievance metadata (never PII/text) |
+| `np_mover` | `np_mover_rw` | Data Mover (`mover.*`): manages Ed25519-signed and AES-256-GCM encrypted inter-tier movement envelopes (`M2–M10`), sagas, idempotency receipts, and dual-control dead-letter replays |
+| `np_hub` | `np_hub_rw` | State/National Hub (`hub.*`): verifies pod roster & Merkle/checkpoint signatures, ingests de-identified aggregate cells, tracks checkpoint anchors (`transparency_log`), and executes logged leadership drill-downs |
+| `np_bridge` | `np_bridge_rw` | Civic Bridge (`bridge.*`): maintains cited official channels, consent-bound citizen-carried submission packs, official reference tracking, and the public unanswered ledger |
+| `np_geo` | `np_geo_rw` | Constituency overlay (`geo.*`): ECI/SEC election areas, node overlap shares, and elected representatives directory |
+| `np_party` | `np_party_rw` | Party realm & Rep Desk (`party.*`): party units, cadence/assisted agents, area views, consent-gated citizen contact requests, and representative escalations |
+| `np_mcc` | `np_mcc_rw` | Election MCC enforcement (`mcc.*`): Ed25519-signed election order bundles, runtime enforcement rules, and publication hold queues |
+| `np_gov` | `np_gov_rw` | Civic Oversight Councils (`gov.*`): councils, citizen-majority seats, VRF lot draws, meetings, cross-group decisions, appointments, appeals, and charters |
+| `np_forum` | `np_forum_rw` | Public forum (`forum.*`): work/ward threads, formal questions with statutory deadlines, community needs, dual-moderator appeals, Jan Sunwai hearings, and promises |
+| `np_learn` | `np_learn_rw` | Bilingual training (`learn.*`): role certification courses and completion records |
+| `np_works` | `np_works_rw` | Public works (`works.*`): contractors, dedup flags, contracts, milestones, geo-tagged inspections, defect links, and dual-control penalties/debarment |
+| `np_audit_ground` | `np_audit_ground_rw` | Ground audits (`audit_ground.*`): community verification tasks, nullifier verdicts, reality scores, social audits, and village scheme checks |
+| `np_integrity` | `np_integrity_rw` | Integrity & anti-retaliation (`integrity.*`): campaign clusters, quarantine, labels/appeals, sanctions, harassment/retaliation protection, and neutrality reports |
+| `np_emergency` | `np_emergency_rw` | Emergency lane (`emergency.*`): invariant 112/108 dispatch with consented location capture and response latency tracking |
+| `np_dropbox` | `np_dropbox_rw` | Whistleblower dropbox (`dropbox.*`): isolated AES-256-GCM reports and two-way anonymous receipt messaging |
+| `np_files` | `np_files_rw` | Application file tracker (`files.*`): application tracking, desk transit visits, and statutory desk rules |
+| `np_vault` | `np_vault_rw` | Official Career Vault (`vault.*`): OID-keyed hash-chained officer record, access log, M4 transfer packages, and HRMS feed |
+| `np_poll` | `np_poll_rw` | Civic Polls (`poll.*`): decoupled poll responses & nullifiers, neutrality reviews, opt-ins, and `k=20` public results |
+| `np_pub` | `np_pub_rw` | Public Outputs (`pub.*`): "You said, we did" action records, public commendations, lagged snapshots, and signed dossiers |
+| `np_channel` | `np_channel_rw` | Omnichannel (`channel.*`): IVR / SMS / WhatsApp sessions and scrubbed dialogue transcripts |
+| `np_intel` | `np_intel_rw` | Intelligence (`intel.*`): advisory NLP categorization, entity extraction, and semantic clustering |
+| `np_crisis` | `np_crisis_rw` | Crisis Mode (`crisis.*`): emergency activations and hierarchical relief resource transfers |
 
 No service role can UPDATE or DELETE the audit ledger; triggers refuse it even for the owner.
 

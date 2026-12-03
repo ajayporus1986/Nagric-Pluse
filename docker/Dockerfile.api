@@ -21,6 +21,7 @@ WORKDIR /app
 COPY --from=build --chown=root:root /out /app
 COPY --chown=root:root db/migrations /app/db/migrations
 COPY --chown=root:root districts /app/districts
+RUN mkdir -p /var/lib/nagrik-pulse/media && chown node:node /var/lib/nagrik-pulse/media
 # Application files are owned by root and read-only to the runtime user.
 USER node
 EXPOSE 8080

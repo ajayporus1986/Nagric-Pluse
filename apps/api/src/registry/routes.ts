@@ -50,10 +50,10 @@ const officeCreateBody = z
     phone
   })
   .strict();
-const officeUpdateBody = officeCreateBody.omit({ nodeId: true }).partial().extend({ active: z.boolean().optional() }).strict();
+const officeUpdateBody = officeCreateBody.omit({ nodeId: true }).partial().strict();
 
 const postCreateBody = z.object({ officeId: z.string().uuid(), titleEn: localizedName(200), titleHi: localizedName(200) }).strict();
-const postUpdateBody = z.object({ titleEn: localizedName(200).optional(), titleHi: localizedName(200).optional(), active: z.boolean().optional() }).strict();
+const postUpdateBody = z.object({ titleEn: localizedName(200).optional(), titleHi: localizedName(200).optional() }).strict();
 const holderAssignBody = z.object({ userId: z.string().uuid(), assignedFrom: z.string().date().optional() }).strict();
 
 const serviceCreateBody = z
@@ -78,7 +78,7 @@ const serviceCreateBody = z
   })
   .strict();
 // Everything a direct edit may touch, except sla_days (see module comment).
-const serviceUpdateBody = serviceCreateBody.omit({ nodeId: true, code: true, slaDays: true }).partial().extend({ active: z.boolean().optional() }).strict();
+const serviceUpdateBody = serviceCreateBody.omit({ nodeId: true, code: true, slaDays: true }).partial().strict();
 
 export function registerRegistryRoutes(app: App, deps: AppDeps): void {
   const { pools, policy } = deps;
@@ -183,9 +183,9 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
              name_en = coalesce($2, name_en), name_hi = coalesce($3, name_hi),
              department_en = coalesce($4, department_en), department_hi = coalesce($5, department_hi),
              address_en = coalesce($6, address_en), address_hi = coalesce($7, address_hi), phone = coalesce($8, phone),
-             active = coalesce($9, active), updated_at = now()
+             updated_at = now()
            WHERE id = $1 AND active RETURNING node_id`,
-          [req.params.id, b.nameEn, b.nameHi, b.departmentEn, b.departmentHi, b.addressEn, b.addressHi, b.phone, b.active]
+          [req.params.id, b.nameEn, b.nameHi, b.departmentEn, b.departmentHi, b.addressEn, b.addressHi, b.phone]
         );
         if (!r.rows[0]) throw new AppError('NP-REG-0001', { id: req.params.id });
         await writeAudit(c, 'registry', {
@@ -277,8 +277,8 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
       const b = req.body;
       await withTx(pools.registry, async (c) => {
         const r = await c.query(
-          'UPDATE registry.posts SET title_en = coalesce($2, title_en), title_hi = coalesce($3, title_hi), active = coalesce($4, active), updated_at = now() WHERE id = $1 AND active RETURNING id',
-          [req.params.id, b.titleEn, b.titleHi, b.active]
+          'UPDATE registry.posts SET title_en = coalesce($2, title_en), title_hi = coalesce($3, title_hi), updated_at = now() WHERE id = $1 AND active RETURNING id',
+          [req.params.id, b.titleEn, b.titleHi]
         );
         if (!r.rows[0]) throw new AppError('NP-REG-0002', { id: req.params.id });
         await writeAudit(c, 'registry', {
@@ -319,10 +319,12 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
       const auth = authOf(req);
       const b = req.body;
       const id = await withTx(pools.registry, async (c) => {
+        const post = await c.query('SELECT 1 FROM registry.posts WHERE id = $1 AND active FOR UPDATE', [req.params.id]);
+        if (!post.rowCount) throw new AppError('NP-REG-0002', { id: req.params.id });
         const open = await c.query('SELECT 1 FROM registry.post_holders WHERE post_id = $1 AND assigned_to IS NULL', [req.params.id]);
         if (open.rowCount) throw new AppError('NP-REG-0006', { postId: req.params.id });
-        const u = await c.query('SELECT 1 FROM iam.users WHERE id = $1', [b.userId]);
-        if (!u.rowCount) throw new AppError('NP-USER-0002', { userId: b.userId });
+        const u = await c.query<{ status: string }>('SELECT status FROM iam.users WHERE id = $1', [b.userId]);
+        if (!u.rows[0] || u.rows[0].status !== 'ACTIVE') throw new AppError('NP-USER-0002', { userId: b.userId });
         const r = await c.query<{ id: string }>(
           'INSERT INTO registry.post_holders (post_id, user_id, assigned_from, created_by) VALUES ($1, $2, coalesce($3, CURRENT_DATE), $4) RETURNING id',
           [req.params.id, b.userId, b.assignedFrom ?? null, auth.userId]
@@ -345,7 +347,7 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
     async (req) => {
       const auth = authOf(req);
       await withTx(pools.registry, async (c) => {
-        const r = await c.query('UPDATE registry.post_holders SET assigned_to = CURRENT_DATE WHERE post_id = $1 AND assigned_to IS NULL RETURNING id', [req.params.id]);
+        const r = await c.query('UPDATE registry.post_holders SET assigned_to = GREATEST(assigned_from, CURRENT_DATE) WHERE post_id = $1 AND assigned_to IS NULL RETURNING id', [req.params.id]);
         if (!r.rows[0]) throw new AppError('NP-REG-0002', { reason: 'post has no current holder', id: req.params.id });
         await writeAudit(c, 'registry', {
           action: 'registry.post.holder_ended', actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'registry.posts', ip: req.ip,
@@ -402,6 +404,11 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
           const e = await c.query('SELECT 1 FROM org.entities WHERE id = $1 AND active', [b.entityId]);
           if (!e.rowCount) throw new AppError('NP-ORG-0001', { id: b.entityId });
         }
+        for (const postId of [b.designatedOfficerPostId, b.firstAppealOfficerPostId]) {
+          if (!postId) continue;
+          const p = await c.query('SELECT 1 FROM registry.posts WHERE id = $1 AND active', [postId]);
+          if (!p.rowCount) throw new AppError('NP-REG-0002', { id: postId });
+        }
         const r = await c.query<{ id: string }>(
           `INSERT INTO registry.services (node_id, code, name_en, name_hi, department_en, department_hi, designated_officer_post_id,
                                            first_appeal_officer_post_id, second_appellate_authority_en, second_appellate_authority_hi, sla_days, is_notified, entity_id, created_by)
@@ -436,17 +443,22 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
           const e = await c.query('SELECT 1 FROM org.entities WHERE id = $1 AND active', [b.entityId]);
           if (!e.rowCount) throw new AppError('NP-ORG-0001', { id: b.entityId });
         }
+        for (const postId of [b.designatedOfficerPostId, b.firstAppealOfficerPostId]) {
+          if (!postId) continue;
+          const p = await c.query('SELECT 1 FROM registry.posts WHERE id = $1 AND active', [postId]);
+          if (!p.rowCount) throw new AppError('NP-REG-0002', { id: postId });
+        }
         const r = await c.query(
           `UPDATE registry.services SET
              name_en = coalesce($2, name_en), name_hi = coalesce($3, name_hi),
              department_en = coalesce($4, department_en), department_hi = coalesce($5, department_hi),
              designated_officer_post_id = coalesce($6, designated_officer_post_id), first_appeal_officer_post_id = coalesce($7, first_appeal_officer_post_id),
              second_appellate_authority_en = coalesce($8, second_appellate_authority_en), second_appellate_authority_hi = coalesce($9, second_appellate_authority_hi),
-             is_notified = coalesce($10, is_notified), active = coalesce($11, active), entity_id = coalesce($12, entity_id), updated_at = now()
+             is_notified = coalesce($10, is_notified), entity_id = coalesce($11, entity_id), updated_at = now()
            WHERE id = $1 AND active RETURNING node_id`,
           [
             req.params.id, b.nameEn, b.nameHi, b.departmentEn, b.departmentHi, b.designatedOfficerPostId, b.firstAppealOfficerPostId,
-            b.secondAppellateAuthorityEn, b.secondAppellateAuthorityHi, b.isNotified, b.active, b.entityId
+            b.secondAppellateAuthorityEn, b.secondAppellateAuthorityHi, b.isNotified, b.entityId
           ]
         );
         if (!r.rows[0]) throw new AppError('NP-REG-0003', { id: req.params.id });

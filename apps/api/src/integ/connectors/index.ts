@@ -4,6 +4,7 @@
  * per deployment by a CONNECTOR_SET change request.
  */
 import type { Connector } from '../connector.js';
+import { GOV_CONNECTORS } from './gov_adapters.js';
 
 const registry = new Map<string, Connector>();
 
@@ -14,4 +15,4 @@ export function registerConnector(c: Connector): void {
 export const connectors = (): Connector[] => [...registry.values()];
 export const connector = (code: string): Connector | undefined => registry.get(code);
 
-// ---- built-in connectors (each module adds its own import below) ----
+for (const c of GOV_CONNECTORS) registerConnector(c);

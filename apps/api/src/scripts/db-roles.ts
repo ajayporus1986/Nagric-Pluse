@@ -35,7 +35,32 @@ const ROLES = [
   { login: 'np_consent', group: 'np_consent_rw', env: 'NP_DB_PASSWORD_CONSENT' },
   { login: 'np_appeal', group: 'np_appeal_rw', env: 'NP_DB_PASSWORD_APPEAL' },
   { login: 'np_ai', group: 'np_ai_rw', env: 'NP_DB_PASSWORD_AI' },
-  { login: 'np_integ', group: 'np_integ_rw', env: 'NP_DB_PASSWORD_INTEG' }
+  { login: 'np_integ', group: 'np_integ_rw', env: 'NP_DB_PASSWORD_INTEG' },
+  { login: 'np_agg', group: 'np_agg_rw', env: 'NP_DB_PASSWORD_AGG' },
+  { login: 'np_mover', group: 'np_mover_rw', env: 'NP_DB_PASSWORD_MOVER' },
+  { login: 'np_hub', group: 'np_hub_rw', env: 'NP_DB_PASSWORD_HUB' },
+  { login: 'np_bridge', group: 'np_bridge_rw', env: 'NP_DB_PASSWORD_BRIDGE' },
+  { login: 'np_geo', group: 'np_geo_rw', env: 'NP_DB_PASSWORD_GEO' },
+  { login: 'np_party', group: 'np_party_rw', env: 'NP_DB_PASSWORD_PARTY' },
+  { login: 'np_mcc', group: 'np_mcc_rw', env: 'NP_DB_PASSWORD_MCC' },
+  { login: 'np_gov', group: 'np_gov_rw', env: 'NP_DB_PASSWORD_GOV' },
+  { login: 'np_forum', group: 'np_forum_rw', env: 'NP_DB_PASSWORD_FORUM' },
+  { login: 'np_learn', group: 'np_learn_rw', env: 'NP_DB_PASSWORD_LEARN' },
+  { login: 'np_works', group: 'np_works_rw', env: 'NP_DB_PASSWORD_WORKS' },
+  { login: 'np_audit_ground', group: 'np_audit_ground_rw', env: 'NP_DB_PASSWORD_AUDIT_GROUND' },
+  { login: 'np_integrity', group: 'np_integrity_rw', env: 'NP_DB_PASSWORD_INTEGRITY' },
+  { login: 'np_emergency', group: 'np_emergency_rw', env: 'NP_DB_PASSWORD_EMERGENCY' },
+  { login: 'np_dropbox', group: 'np_dropbox_rw', env: 'NP_DB_PASSWORD_DROPBOX' },
+  { login: 'np_files', group: 'np_files_rw', env: 'NP_DB_PASSWORD_FILES' },
+  { login: 'np_vault', group: 'np_vault_rw', env: 'NP_DB_PASSWORD_VAULT' },
+  { login: 'np_poll', group: 'np_poll_rw', env: 'NP_DB_PASSWORD_POLL' },
+  { login: 'np_pub', group: 'np_pub_rw', env: 'NP_DB_PASSWORD_PUB' },
+  { login: 'np_channel', group: 'np_channel_rw', env: 'NP_DB_PASSWORD_CHANNEL' },
+  { login: 'np_intel', group: 'np_intel_rw', env: 'NP_DB_PASSWORD_INTEL' },
+  { login: 'np_crisis', group: 'np_crisis_rw', env: 'NP_DB_PASSWORD_CRISIS' },
+  { login: 'np_business', group: 'np_business_rw', env: 'NP_DB_PASSWORD_BUSINESS' },
+  { login: 'np_crime', group: 'np_crime_rw', env: 'NP_DB_PASSWORD_CRIME' },
+  { login: 'np_judiciary', group: 'np_judiciary_rw', env: 'NP_DB_PASSWORD_JUDICIARY' }
 ] as const;
 
 async function main(): Promise<void> {

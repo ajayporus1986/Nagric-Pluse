@@ -42,6 +42,35 @@ const schema = z
     DATABASE_URL_APPEAL: z.string().url().optional(),
     DATABASE_URL_AI: z.string().url().optional(),
     DATABASE_URL_INTEG: z.string().url().optional(),
+    DATABASE_URL_AGG: z.string().url().optional(),
+    DATABASE_URL_MOVER: z.string().url().optional(),
+    DATABASE_URL_HUB: z.string().url().optional(),
+    DATABASE_URL_BRIDGE: z.string().url().optional(),
+    DATABASE_URL_GEO: z.string().url().optional(),
+    DATABASE_URL_PARTY: z.string().url().optional(),
+    DATABASE_URL_MCC: z.string().url().optional(),
+    DATABASE_URL_GOV: z.string().url().optional(),
+    DATABASE_URL_FORUM: z.string().url().optional(),
+    DATABASE_URL_LEARN: z.string().url().optional(),
+    DATABASE_URL_WORKS: z.string().url().optional(),
+    DATABASE_URL_AUDIT_GROUND: z.string().url().optional(),
+    DATABASE_URL_INTEGRITY: z.string().url().optional(),
+    DATABASE_URL_EMERGENCY: z.string().url().optional(),
+    DATABASE_URL_DROPBOX: z.string().url().optional(),
+    DATABASE_URL_FILES: z.string().url().optional(),
+    DATABASE_URL_VAULT: z.string().url().optional(),
+    DATABASE_URL_POLL: z.string().url().optional(),
+    DATABASE_URL_PUB: z.string().url().optional(),
+    DATABASE_URL_CHANNEL: z.string().url().optional(),
+    DATABASE_URL_INTEL: z.string().url().optional(),
+    DATABASE_URL_CRISIS: z.string().url().optional(),
+    DATABASE_URL_BUSINESS: z.string().url().optional(),
+    DATABASE_URL_CRIME: z.string().url().optional(),
+    DATABASE_URL_JUDICIARY: z.string().url().optional(),
+    // Federation identity & allowlisted peer/hub hosts for outbound Data Mover delivery.
+    FEDERATION_POD_ID: z.string().regex(/^[A-Za-z0-9_-]{2,64}$/).default('UP-144'),
+    FEDERATION_ALLOWED_HOSTS: z.string().default(''),
+    FEDERATION_SIGNING_KEY_FILE: z.string().optional(),
     // Hosts connectors may call (comma-separated). A connector whose host is not listed is skipped.
     INTEG_ALLOWED_HOSTS: z.string().default(''),
     // Hosts the AI gateway may call (comma-separated). Empty = only the built-in rules provider.
@@ -55,7 +84,7 @@ const schema = z
     FIELD_ENCRYPTION_ACTIVE_KEY: z.string().regex(/^[a-z0-9]{1,16}$/),
 
     // Web security.
-    PUBLIC_ORIGIN: z.string().url(), // exact origin of the admin console, used for Origin checks
+    PUBLIC_ORIGIN: z.string().url().transform((u) => new URL(u).origin), // exact origin of the admin console, used for Origin checks
     // prefault: the default string is parsed (and transformed to a boolean) like a real value.
     COOKIE_SECURE: bool.prefault('true'),
     TRUST_PROXY: z.coerce.number().int().min(0).max(5).default(0), // number of reverse-proxy hops to trust
@@ -125,7 +154,16 @@ const schema = z
   .superRefine((c, ctx) => {
     // Production must use one database role per module, never a shared URL.
     if (c.NODE_ENV === 'production') {
-      for (const k of ['DATABASE_URL_PLATFORM', 'DATABASE_URL_IAM', 'DATABASE_URL_AUDIT', 'DATABASE_URL_REGISTRY', 'DATABASE_URL_CITIZEN', 'DATABASE_URL_ORG', 'DATABASE_URL_INTAKE', 'DATABASE_URL_CASE', 'DATABASE_URL_ACCOUNTABILITY'] as const) {
+      for (const k of [
+        'DATABASE_URL_PLATFORM', 'DATABASE_URL_IAM', 'DATABASE_URL_AUDIT', 'DATABASE_URL_REGISTRY',
+        'DATABASE_URL_CITIZEN', 'DATABASE_URL_ORG', 'DATABASE_URL_INTAKE', 'DATABASE_URL_CASE',
+        'DATABASE_URL_ACCOUNTABILITY', 'DATABASE_URL_MEDIA', 'DATABASE_URL_NOTIFY', 'DATABASE_URL_CONSENT',
+        'DATABASE_URL_APPEAL', 'DATABASE_URL_AI', 'DATABASE_URL_INTEG',
+        'DATABASE_URL_AGG', 'DATABASE_URL_MOVER', 'DATABASE_URL_HUB', 'DATABASE_URL_BRIDGE',
+        'DATABASE_URL_GEO', 'DATABASE_URL_PARTY', 'DATABASE_URL_MCC', 'DATABASE_URL_GOV', 'DATABASE_URL_FORUM', 'DATABASE_URL_LEARN',
+        'DATABASE_URL_WORKS', 'DATABASE_URL_AUDIT_GROUND', 'DATABASE_URL_INTEGRITY', 'DATABASE_URL_EMERGENCY', 'DATABASE_URL_DROPBOX', 'DATABASE_URL_FILES',
+        'DATABASE_URL_VAULT', 'DATABASE_URL_POLL', 'DATABASE_URL_PUB', 'DATABASE_URL_CHANNEL', 'DATABASE_URL_INTEL', 'DATABASE_URL_CRISIS', 'DATABASE_URL_BUSINESS', 'DATABASE_URL_CRIME', 'DATABASE_URL_JUDICIARY'
+      ] as const) {
         if (!c[k]) ctx.addIssue({ code: 'custom', path: [k], message: 'required in production' });
       }
       if (!c.COOKIE_SECURE) ctx.addIssue({ code: 'custom', path: ['COOKIE_SECURE'], message: 'must be true in production' });
@@ -135,9 +173,12 @@ const schema = z
       // The console OTP sender only logs the code: never acceptable once real citizens use it.
       if (c.MEDIA_SCANNER !== 'clamd') ctx.addIssue({ code: 'custom', path: ['MEDIA_SCANNER'], message: 'clamd is required in production: files must be virus-scanned' });
       if (c.SMS_PROVIDER === 'console') ctx.addIssue({ code: 'custom', path: ['SMS_PROVIDER'], message: 'console stub cannot be used in production; set webhook' });
+      if (c.SMS_PROVIDER === 'webhook' && c.SMS_WEBHOOK_URL && !c.SMS_WEBHOOK_URL.startsWith('https://')) {
+        ctx.addIssue({ code: 'custom', path: ['SMS_WEBHOOK_URL'], message: 'must be https in production' });
+      }
     } else if (
       !c.DATABASE_URL &&
-      !(c.DATABASE_URL_PLATFORM && c.DATABASE_URL_IAM && c.DATABASE_URL_AUDIT && c.DATABASE_URL_REGISTRY && c.DATABASE_URL_CITIZEN && c.DATABASE_URL_ORG && c.DATABASE_URL_INTAKE && c.DATABASE_URL_CASE && c.DATABASE_URL_ACCOUNTABILITY && c.DATABASE_URL_MEDIA && c.DATABASE_URL_NOTIFY && c.DATABASE_URL_CONSENT && c.DATABASE_URL_APPEAL && c.DATABASE_URL_AI && c.DATABASE_URL_INTEG)
+      !(c.DATABASE_URL_PLATFORM && c.DATABASE_URL_IAM && c.DATABASE_URL_AUDIT && c.DATABASE_URL_REGISTRY && c.DATABASE_URL_CITIZEN && c.DATABASE_URL_ORG && c.DATABASE_URL_INTAKE && c.DATABASE_URL_CASE && c.DATABASE_URL_ACCOUNTABILITY && c.DATABASE_URL_MEDIA && c.DATABASE_URL_NOTIFY && c.DATABASE_URL_CONSENT && c.DATABASE_URL_APPEAL && c.DATABASE_URL_AI && c.DATABASE_URL_INTEG && c.DATABASE_URL_AGG && c.DATABASE_URL_MOVER && c.DATABASE_URL_HUB && c.DATABASE_URL_BRIDGE && c.DATABASE_URL_GEO && c.DATABASE_URL_PARTY && c.DATABASE_URL_MCC && c.DATABASE_URL_GOV && c.DATABASE_URL_FORUM && c.DATABASE_URL_LEARN && c.DATABASE_URL_WORKS && c.DATABASE_URL_AUDIT_GROUND && c.DATABASE_URL_INTEGRITY && c.DATABASE_URL_EMERGENCY && c.DATABASE_URL_DROPBOX && c.DATABASE_URL_FILES && c.DATABASE_URL_VAULT && c.DATABASE_URL_POLL && c.DATABASE_URL_PUB && c.DATABASE_URL_CHANNEL && c.DATABASE_URL_INTEL && c.DATABASE_URL_CRISIS && c.DATABASE_URL_BUSINESS && c.DATABASE_URL_CRIME && c.DATABASE_URL_JUDICIARY)
     ) {
       ctx.addIssue({ code: 'custom', path: ['DATABASE_URL'], message: 'set DATABASE_URL or all per-module URLs' });
     }
@@ -154,7 +195,7 @@ const schema = z
 /** Validated configuration object. */
 export type Config = z.output<typeof schema> & {
   /** Resolved connection string per module (falls back to DATABASE_URL in dev/test). */
-  db: { platform: string; iam: string; audit: string; registry: string; citizen: string; org: string; intake: string; case: string; accountability: string; media: string; notify: string; consent: string; appeal: string; ai: string; integ: string };
+  db: { platform: string; iam: string; audit: string; registry: string; citizen: string; org: string; intake: string; case: string; accountability: string; media: string; notify: string; consent: string; appeal: string; ai: string; integ: string; agg: string; mover: string; hub: string; bridge: string; geo: string; party: string; mcc: string; gov: string; forum: string; learn: string; works: string; audit_ground: string; integrity: string; emergency: string; dropbox: string; files: string; vault: string; poll: string; pub: string; channel: string; intel: string; crisis: string; business: string; crime: string; judiciary: string };
 };
 
 /**
@@ -162,7 +203,8 @@ export type Config = z.output<typeof schema> & {
  * offending variable names (never their values).
  */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-  const parsed = schema.safeParse(env);
+  // An empty variable (e.g. "${X:-}" in compose) means "not set".
+  const parsed = schema.safeParse(Object.fromEntries(Object.entries(env).filter(([, v]) => v !== '')));
   if (!parsed.success) {
     // Only variable names and reasons are reported; values may be secrets.
     const problems = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`);
@@ -187,7 +229,32 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       consent: c.DATABASE_URL_CONSENT ?? fallback,
       appeal: c.DATABASE_URL_APPEAL ?? fallback,
       ai: c.DATABASE_URL_AI ?? fallback,
-      integ: c.DATABASE_URL_INTEG ?? fallback
+      integ: c.DATABASE_URL_INTEG ?? fallback,
+      agg: c.DATABASE_URL_AGG ?? fallback,
+      mover: c.DATABASE_URL_MOVER ?? fallback,
+      hub: c.DATABASE_URL_HUB ?? fallback,
+      bridge: c.DATABASE_URL_BRIDGE ?? fallback,
+      geo: c.DATABASE_URL_GEO ?? fallback,
+      party: c.DATABASE_URL_PARTY ?? fallback,
+      mcc: c.DATABASE_URL_MCC ?? fallback,
+      gov: c.DATABASE_URL_GOV ?? fallback,
+      forum: c.DATABASE_URL_FORUM ?? fallback,
+      learn: c.DATABASE_URL_LEARN ?? fallback,
+      works: c.DATABASE_URL_WORKS ?? fallback,
+      audit_ground: c.DATABASE_URL_AUDIT_GROUND ?? fallback,
+      integrity: c.DATABASE_URL_INTEGRITY ?? fallback,
+      emergency: c.DATABASE_URL_EMERGENCY ?? fallback,
+      dropbox: c.DATABASE_URL_DROPBOX ?? fallback,
+      files: c.DATABASE_URL_FILES ?? fallback,
+      vault: c.DATABASE_URL_VAULT ?? fallback,
+      poll: c.DATABASE_URL_POLL ?? fallback,
+      pub: c.DATABASE_URL_PUB ?? fallback,
+      channel: c.DATABASE_URL_CHANNEL ?? fallback,
+      intel: c.DATABASE_URL_INTEL ?? fallback,
+      crisis: c.DATABASE_URL_CRISIS ?? fallback,
+      business: c.DATABASE_URL_BUSINESS ?? fallback,
+      crime: c.DATABASE_URL_CRIME ?? fallback,
+      judiciary: c.DATABASE_URL_JUDICIARY ?? fallback
     }
   };
 }
@@ -211,7 +278,7 @@ export function describeConfig(c: Config): Record<string, unknown> {
     trustProxy: c.TRUST_PROXY,
     db: {
       platform: host(c.db.platform), iam: host(c.db.iam), audit: host(c.db.audit), registry: host(c.db.registry),
-      citizen: host(c.db.citizen), org: host(c.db.org), intake: host(c.db.intake), case: host(c.db.case), accountability: host(c.db.accountability), media: host(c.db.media), notify: host(c.db.notify), consent: host(c.db.consent), appeal: host(c.db.appeal), ai: host(c.db.ai), integ: host(c.db.integ)
+      citizen: host(c.db.citizen), org: host(c.db.org), intake: host(c.db.intake), case: host(c.db.case), accountability: host(c.db.accountability), media: host(c.db.media), notify: host(c.db.notify), consent: host(c.db.consent), appeal: host(c.db.appeal), ai: host(c.db.ai), integ: host(c.db.integ), agg: host(c.db.agg), mover: host(c.db.mover), hub: host(c.db.hub), bridge: host(c.db.bridge), geo: host(c.db.geo), party: host(c.db.party), mcc: host(c.db.mcc), gov: host(c.db.gov), forum: host(c.db.forum), learn: host(c.db.learn), works: host(c.db.works), audit_ground: host(c.db.audit_ground), integrity: host(c.db.integrity), emergency: host(c.db.emergency), dropbox: host(c.db.dropbox), files: host(c.db.files), vault: host(c.db.vault), poll: host(c.db.poll), pub: host(c.db.pub), channel: host(c.db.channel), intel: host(c.db.intel), crisis: host(c.db.crisis), business: host(c.db.business), crime: host(c.db.crime), judiciary: host(c.db.judiciary)
     },
     smsProvider: c.SMS_PROVIDER,
     sharedDbUrl: !c.DATABASE_URL_PLATFORM,

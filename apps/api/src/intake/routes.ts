@@ -69,6 +69,9 @@ const grievanceCreateBody = z
     // F34: where the problem is (optional; the citizen app offers the phone's location). F96: locality within the area.
     location: z.object({ lat: z.number().min(6).max(38), lng: z.number().min(68).max(98) }).strict().optional(),
     localityId: z.string().uuid().optional(),
+    pinCode: z.string().regex(/^[1-9][0-9]{5}$/).optional(),
+    postOffice: z.string().trim().max(120).optional(),
+    addressLine: z.string().trim().max(500).optional(),
     complainant: complainantSchema
   })
   .strict();
@@ -208,8 +211,8 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
         const r = await c.query<{ id: string }>(
           `INSERT INTO intake.grievances
              (reference_code, node_id, service_id, entity_id, citizen_id, complainant_type, business_profile, friction_report,
-              subject, description, locale, subtype, sla_days, sla_due_at, created_by_ip, receipt_hash, summary_scrubbed, area_unsure, shareable, location_lat, location_lng, locality_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, CASE WHEN $13::int IS NULL THEN NULL ELSE now() + make_interval(days => $13) END, $14, $15, $16, $17, $18, $19, $20, $21)
+              subject, description, locale, subtype, sla_days, sla_due_at, created_by_ip, receipt_hash, summary_scrubbed, area_unsure, shareable, location_lat, location_lng, locality_id, pin_code, post_office, address_line)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, CASE WHEN $13::int IS NULL THEN NULL ELSE now() + make_interval(days => $13) END, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
            RETURNING id`,
           [
             refCode, b.nodeId, b.serviceId ?? null, b.entityId ?? null, citizenId, b.complainant.type,
@@ -218,7 +221,8 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
             b.subject, b.description, b.locale, b.subtype, slaDays,
             anonymous ? null : req.ip, // F03: no IP kept for an anonymous filing
             receiptSecret ? sha256(receiptSecret) : null, scrub.scrubbed, b.areaUnsure, shareable,
-            b.location?.lat ?? null, b.location?.lng ?? null, b.localityId ?? null
+            b.location?.lat ?? null, b.location?.lng ?? null, b.localityId ?? null,
+            b.pinCode ?? null, b.postOffice ?? null, b.addressLine ?? null
           ]
         );
         const newId = r.rows[0]!.id;
@@ -228,7 +232,7 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
           await c.query('INSERT INTO intake.grievance_departments (grievance_id, entity_id, is_primary) VALUES ($1,$2,false)', [newId, eid]);
         }
         await writeAudit(c, 'intake', {
-          action: 'intake.grievance.filed', actorId: citizenId, featureCode: 'intake.grievances', ip: req.ip,
+          action: 'intake.grievance.filed', actorId: citizenId, featureCode: 'intake.grievances', ip: anonymous ? null : req.ip,
           scopePath: policy.pathOf(b.nodeId).join('.'), targetType: 'grievance', targetId: newId,
           detail: {
             complainantType: b.complainant.type, hasService: Boolean(b.serviceId), hasEntity: Boolean(b.entityId),
@@ -267,7 +271,7 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
       );
       if (!r.rows[0]) throw new AppError('NP-INTAKE-0001', {});
       const g = r.rows[0];
-      return { referenceCode: g.reference_code, status: g.status, subject: g.subject, createdAt: g.created_at, slaDueAt: g.sla_due_at };
+      return { referenceCode: g.reference_code, status: g.status, subject: scrubPersonalData(g.subject).scrubbed, createdAt: g.created_at, slaDueAt: g.sla_due_at };
     }
   );
 
@@ -391,6 +395,7 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
     },
     async (req) => {
       const subtree = policy.subtree(req.query.nodeId, 5000);
+      const callerRoles = rolesOf(req);
       const status = req.query.status;
       const subtype = req.query.subtype;
       const { rows } = await query<{
@@ -398,10 +403,19 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
         friction_report: { occurred?: boolean } | null; sla_due_at: string | null; created_at: string;
       }>(
         pools.intake,
-        `SELECT id, reference_code, node_id, subject, status, complainant_type, subtype, friction_report, sla_due_at, created_at
-           FROM intake.grievances WHERE node_id = ANY($1::text[]) AND ($2::text IS NULL OR status = $2) AND ($3::text IS NULL OR subtype = $3)
-           ORDER BY created_at DESC LIMIT 2000`,
-        [subtree, status ?? null, subtype ?? null]
+        `SELECT g.id, g.reference_code, g.node_id, g.subject, g.status, g.complainant_type, g.subtype, g.friction_report, g.sla_due_at, g.created_at
+           FROM intake.grievances g
+          WHERE g.node_id = ANY($1::text[]) AND ($2::text IS NULL OR g.status = $2) AND ($3::text IS NULL OR g.subtype = $3)
+            AND (
+              NOT EXISTS (SELECT 1 FROM "case".sensitive_flags sf WHERE sf.grievance_id = g.id)
+              OR EXISTS (
+                SELECT 1 FROM "case".sensitive_flags sf
+                 WHERE sf.grievance_id = g.id
+                   AND (sf.routed_to_role = ANY($4::text[]) OR $4::text[] && ARRAY['DISTRICT_MAGISTRATE','DATA_PROTECTION_OFFICER','REALM_GOVERNOR']::text[])
+              )
+            )
+           ORDER BY g.created_at DESC LIMIT 2000`,
+        [subtree, status ?? null, subtype ?? null, callerRoles]
       );
       return {
         grievances: rows.map((r) => ({
@@ -435,6 +449,13 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
         [req.params.id]
       );
       if (!g.rows[0]) throw new AppError('NP-INTAKE-0001', { id: req.params.id });
+      const sf = await query<{ routed_to_role: string }>(pools.intake, 'SELECT routed_to_role FROM "case".sensitive_flags WHERE grievance_id = $1', [req.params.id]);
+      if (sf.rows[0]) {
+        const myRoles = rolesOf(req);
+        if (!myRoles.includes(sf.rows[0].routed_to_role) && !myRoles.some((r) => ['DISTRICT_MAGISTRATE', 'DATA_PROTECTION_OFFICER', 'REALM_GOVERNOR'].includes(r))) {
+          throw new AppError('NP-POL-0001', { id: req.params.id });
+        }
+      }
       // F102: every look-up is logged and shown to the person who filed it.
       await query(pools.intake, `INSERT INTO intake.access_log (grievance_id, user_id, roles, kind) VALUES ($1, $2, $3, 'VIEWED')`, [req.params.id, authOf(req).userId, rolesOf(req)]);
       const pause = await query<{ documents: string; paused_at: string; citizen_response: string | null; resumed_at: string | null }>(
@@ -480,6 +501,13 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
       await withTx(pools.intake, async (c) => {
         const g = await c.query<{ status: string; node_id: string }>('SELECT status, node_id FROM intake.grievances WHERE id = $1 FOR UPDATE', [req.params.id]);
         if (!g.rows[0]) throw new AppError('NP-INTAKE-0001', { id: req.params.id });
+      const sf = await query<{ routed_to_role: string }>(pools.intake, 'SELECT routed_to_role FROM "case".sensitive_flags WHERE grievance_id = $1', [req.params.id]);
+      if (sf.rows[0]) {
+        const myRoles = rolesOf(req);
+        if (!myRoles.includes(sf.rows[0].routed_to_role) && !myRoles.some((r) => ['DISTRICT_MAGISTRATE', 'DATA_PROTECTION_OFFICER', 'REALM_GOVERNOR'].includes(r))) {
+          throw new AppError('NP-POL-0001', { id: req.params.id });
+        }
+      }
         const from = g.rows[0].status;
         if (!TRANSITIONS[from]?.includes(b.toStatus)) throw new AppError('NP-INTAKE-0003', { from, to: b.toStatus });
         if (b.toStatus === 'RESOLVED') {
@@ -493,12 +521,21 @@ export function registerIntakeRoutes(app: App, deps: AppDeps): void {
           if (need.rows[0]?.r && !need.rows[0].proofs) throw new AppError('NP-INTAKE-0013', {});
         }
         if (['RESOLVED', 'REJECTED'].includes(b.toStatus)) {
-          // A decision ends any document wait.
+          // A decision ends any document wait and extends sla_due_at by the paused duration.
           await c.query('UPDATE intake.sla_pauses SET resumed_at = now(), resumed_by = $2 WHERE grievance_id = $1 AND resumed_at IS NULL', [req.params.id, auth.userId]);
-          await c.query('UPDATE intake.grievances SET sla_paused_at = NULL WHERE id = $1', [req.params.id]);
+          await c.query(
+            `UPDATE intake.grievances
+                SET sla_due_at = CASE WHEN sla_paused_at IS NOT NULL AND sla_due_at IS NOT NULL THEN sla_due_at + (now() - sla_paused_at) ELSE sla_due_at END,
+                    sla_paused_at = NULL
+              WHERE id = $1`,
+            [req.params.id]
+          );
         }
         await c.query(
-          `UPDATE intake.grievances SET status = $2, updated_at = now(), resolved_at = CASE WHEN $2 = 'RESOLVED' THEN now() ELSE resolved_at END WHERE id = $1`,
+          `UPDATE intake.grievances
+              SET status = $2, updated_at = now(),
+                  resolved_at = CASE WHEN $2 = 'RESOLVED' THEN now() WHEN $2 = 'IN_PROGRESS' THEN NULL ELSE resolved_at END
+            WHERE id = $1`,
           [req.params.id, b.toStatus]
         );
         await c.query('INSERT INTO intake.grievance_events (grievance_id, from_status, to_status, note, actor_user_id) VALUES ($1,$2,$3,$4,$5)', [

@@ -17,8 +17,8 @@ import { AI_FEATURE_CODES } from '../ai/features.js';
 import { connector } from '../integ/connectors/index.js';
 import { z } from 'zod';
 import type pg from 'pg';
-import { buildSnapshot, featureAvailability, grantedActions, type SnapshotRows } from '@np/policy';
-import { ACTIONS, SCOPE_LEVELS, getRole, isAncestorOrSelf, type Action } from '@np/shared';
+import { buildSnapshot, detectHierarchyConflicts, featureAvailability, grantedActions, type SnapshotRows } from '@np/policy';
+import { ACTIONS, SCOPE_LEVELS, getRole, isAncestorOrSelf, type Action, type ScopeLevel } from '@np/shared';
 import { AppError } from '../core/errors.js';
 import type { PolicyState } from '../policy/service.js';
 import { writeAudit } from '../audit/outbox.js';
@@ -80,8 +80,117 @@ export const PAYLOADS = {
     fallbackCode: z.string().regex(/^[a-z][a-z0-9_]{1,40}$/).nullable().optional(), maxOutputTokens: z.number().int().min(16).max(4000).optional()
   }).strict(),
   SCOPE_NODE_ADD: z.object({
-    id: z.string().regex(/^[A-Za-z0-9_]{1,64}$/), level: z.enum(['SUBDISTRICT', 'BLOCK', 'URBAN_BODY', 'AUTHORITY', 'WARD', 'VILLAGE']),
+    id: z.string().regex(/^[A-Za-z0-9_]{1,64}$/),
+    level: z.enum(SCOPE_LEVELS).exclude(['NATION']),
     lgdCode: z.string().regex(/^[0-9]{1,12}$/).nullable(), nameEn: z.string().trim().min(1).max(200), nameHi: z.string().trim().min(1).max(200)
+  }).strict(),
+  // F72 custom role definition (cannot override built-in ROLES codes).
+  CUSTOM_ROLE_SET: z.object({
+    code: z.string().regex(/^[A-Z][A-Z0-9_]{2,40}$/),
+    realm: z.enum(['CITIZEN', 'GOVERNMENT', 'PARTY', 'OBSERVER', 'ELECTION_AUTHORITY', 'PLATFORM', 'GOVERNANCE', 'OPERATIONS']),
+    nameEn: z.string().trim().min(1).max(120),
+    nameHi: z.string().trim().min(1).max(120),
+    levels: z.array(z.enum(SCOPE_LEVELS)).min(1),
+    sensitive: z.boolean().default(true),
+    active: z.boolean().default(true)
+  }).strict(),
+  // F81 pod root registration & active status.
+  POD_ROOT_SET: z.object({
+    podId: z.string().regex(/^[A-Za-z0-9_-]{2,64}$/),
+    nodeId: z.string().regex(/^[A-Za-z0-9_]{1,64}$/),
+    publicKey: z.string().trim().max(2000).nullable().optional(),
+    endpointUrl: z.string().url().max(500).nullable().optional(),
+    status: z.enum(['ACTIVE', 'SUSPENDED', 'RETIRED']).default('ACTIVE')
+  }).strict(),
+  // F109/F111 official channel directory entry for civic bridge.
+  BRIDGE_CHANNEL_SET: z.object({
+    id: z.string().uuid().optional(),
+    officeId: z.string().uuid().nullable().optional(),
+    entityCode: z.string().max(60).nullable().optional(),
+    channelKind: z.enum(['CPGRAMS', 'STATE_PORTAL', 'EMAIL', 'POST', 'RTI']),
+    addressOrUrl: z.string().trim().min(3).max(500),
+    sourceCitation: z.string().trim().min(3).max(500),
+    active: z.boolean().default(true)
+  }).strict(),
+  // State/National Hub pod roster admission.
+  HUB_POD_SET: z.object({
+    podId: z.string().regex(/^[A-Za-z0-9_-]{2,64}$/),
+    rootNodeId: z.string().regex(/^[A-Za-z0-9_]{1,64}$/),
+    publicKey: z.string().trim().min(30).max(2000),
+    keyId: z.string().trim().min(4).max(64),
+    status: z.enum(['ACTIVE', 'SUSPENDED', 'QUARANTINED']).default('ACTIVE')
+  }).strict(),
+  // Phase 7: Geo constituencies & representatives, party units, MCC keys, councils & forum rules.
+  GEO_AREA_SET: z.object({
+    id: z.string().regex(/^[A-Za-z0-9_-]{2,64}$/),
+    kind: z.enum(['PC', 'AC', 'PS_CLUSTER', 'ULB_WARD', 'PANCHAYAT_WARD']),
+    code: z.string().trim().min(1).max(60),
+    nameEn: z.string().trim().min(1).max(300),
+    nameHi: z.string().trim().min(1).max(300),
+    stateNodeId: z.string().regex(/^[A-Za-z0-9_]{1,64}$/),
+    constituencyId: z.string().optional(),
+    sourceRef: z.string().trim().min(2).max(300),
+    active: z.boolean().default(true),
+    nodes: z.array(z.object({ nodeId: z.string().regex(/^[A-Za-z0-9_]{1,64}$/), overlapShare: z.number().gt(0).lte(1).default(1) }).strict()).max(500).default([])
+  }).strict(),
+  GEO_REP_SET: z.object({
+    id: z.string().uuid().optional(),
+    areaId: z.string().regex(/^[A-Za-z0-9_-]{2,64}$/),
+    nameEn: z.string().trim().min(1).max(200),
+    nameHi: z.string().trim().min(1).max(200),
+    officeTitle: z.string().trim().min(2).max(120),
+    partyCode: z.string().trim().max(40).nullable().optional(),
+    termFrom: z.string().date(),
+    termTo: z.string().date().nullable().optional(),
+    officeAddress: z.string().trim().max(500).nullable().optional(),
+    officePhone: z.string().trim().max(40).nullable().optional(),
+    userId: z.string().uuid().nullable().optional(),
+    sourceRef: z.string().trim().min(2).max(300),
+    active: z.boolean().default(true)
+  }).strict(),
+  PARTY_UNIT_SET: z.object({
+    partyCode: z.string().regex(/^[A-Z0-9_-]{2,40}$/),
+    nameEn: z.string().trim().min(1).max(200),
+    nameHi: z.string().trim().min(1).max(200),
+    status: z.enum(['ACTIVE', 'SUSPENDED']).default('ACTIVE')
+  }).strict(),
+  MCC_KEY_SET: z.object({
+    keyId: z.string().trim().min(4).max(64),
+    authorityName: z.string().trim().min(2).max(200),
+    publicKey: z.string().trim().min(30).max(2000),
+    active: z.boolean().default(true)
+  }).strict(),
+  GOV_COUNCIL_SET: z.object({
+    id: z.string().uuid().optional(),
+    level: z.enum(['DISTRICT', 'STATE', 'NATIONAL', 'WARD_COMMITTEE']),
+    status: z.enum(['ACTIVE', 'INTERIM', 'DISSOLVED']).default('ACTIVE'),
+    interim: z.boolean().default(false),
+    interimExpiresAt: z.string().datetime().nullable().optional(),
+    charterVersion: z.number().int().min(1).default(1)
+  }).strict(),
+  GOV_DECISION_ENFORCE: z.object({
+    decisionId: z.string().uuid(),
+    action: z.enum(['APPOINT_ROLE', 'REVOKE_ROLE', 'CHARTER_ADOPT']),
+    userId: z.string().uuid().optional(),
+    role: z.enum(['MODERATOR', 'RETALIATION_CELL', 'NEUTRALITY_PANEL', 'NAGRIK_MITRA']).optional(),
+    termEnd: z.string().date().optional()
+  }).strict(),
+  FORUM_RULE_SET: z.object({
+    code: z.string().regex(/^[A-Z][A-Z0-9_]{2,40}$/),
+    textEn: z.string().trim().min(5).max(1000),
+    textHi: z.string().trim().min(5).max(1000),
+    version: z.number().int().min(1).default(1),
+    active: z.boolean().default(true)
+  }).strict(),
+  DESK_RULE_SET: z.object({
+    officeId: z.string().uuid(),
+    step: z.string().trim().min(2).max(80),
+    maxDays: z.number().int().min(1).max(365),
+    sourceRef: z.string().trim().min(2).max(200)
+  }).strict(),
+  CRISIS_RATIFY: z.object({
+    activationId: z.string().uuid(),
+    status: z.enum(['ACTIVE', 'ENDED']).default('ACTIVE')
   }).strict()
 } as const;
 
@@ -159,7 +268,10 @@ export async function validateChange(db: pg.PoolClient, state: PolicyState, kind
       if (!f) throw new AppError('NP-CR-0007', { featureCode: p.featureCode });
       // Governance permissions are fixed in code so nobody can vote the governors out of governing.
       if (f.module.invariant && f.module.realm === 'GOVERNANCE') throw new AppError('NP-CR-0006', { featureCode: p.featureCode });
-      if (!getRole(p.role)) throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'payload.role', message: 'unknown role' }] });
+      if (!getRole(p.role)) {
+        const crRole = await db.query('SELECT 1 FROM platform.custom_roles WHERE code = $1 AND active', [p.role]);
+        if (!crRole.rowCount) throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'payload.role', message: 'unknown role' }] });
+      }
       if (p.actions) {
         for (const a of p.actions) {
           if (!f.feature.actions.includes(a)) {
@@ -182,7 +294,16 @@ export async function validateChange(db: pg.PoolClient, state: PolicyState, kind
           throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'payload.expiresAt', message: 'must be in the future and within a year' }] });
         }
       }
-      const role = getRole(p.role);
+      let role = getRole(p.role);
+      if (!role) {
+        const crRole = await db.query<{ realm: string; levels: ScopeLevel[] }>(
+          'SELECT realm, levels FROM platform.custom_roles WHERE code = $1 AND active',
+          [p.role]
+        );
+        if (crRole.rows[0]) {
+          role = { code: p.role, realm: crRole.rows[0].realm as never, nameEn: p.role, nameHi: p.role, staff: crRole.rows[0].realm !== 'CITIZEN', sensitive: true, levels: crRole.rows[0].levels };
+        }
+      }
       if (!role || !role.staff) throw new AppError('NP-SCOPE-0002', { role: p.role, reason: 'unknown or not a staff role' });
       if (!role.levels.includes(node.level)) throw new AppError('NP-SCOPE-0002', { role: p.role, level: node.level });
       const u = await db.query('SELECT 1 FROM iam.users WHERE id = $1', [p.userId]);
@@ -334,11 +455,98 @@ export async function validateChange(db: pg.PoolClient, state: PolicyState, kind
     case 'SCOPE_NODE_ADD': {
       const p = payload as z.infer<typeof PAYLOADS.SCOPE_NODE_ADD>;
       if (state.nodes.has(p.id)) throw new AppError('NP-CR-0005', { id: p.id });
-      const ORDER = ['NATION', 'STATE', 'DISTRICT', 'SUBDISTRICT', 'BLOCK', 'URBAN_BODY', 'AUTHORITY', 'WARD', 'VILLAGE'];
+      const ORDER: readonly string[] = SCOPE_LEVELS;
       if (ORDER.indexOf(p.level) <= ORDER.indexOf(node.level)) {
         throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'payload.level', message: `${p.level} cannot sit under ${node.level}` }] });
       }
       targetKey = `SCOPE_NODE_ADD:${p.id}`;
+      break;
+    }
+    case 'CUSTOM_ROLE_SET': {
+      if (!['NATION', 'STATE', 'UNION_TERRITORY'].includes(node.level)) {
+        throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'nodeId', message: 'CUSTOM_ROLE_SET must be raised at NATION, STATE, or UNION_TERRITORY level' }] });
+      }
+      const p = payload as z.infer<typeof PAYLOADS.CUSTOM_ROLE_SET>;
+      if (getRole(p.code)) throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'payload.code', message: 'cannot override built-in role' }] });
+      targetKey = `CUSTOM_ROLE_SET:${p.code}`;
+      break;
+    }
+    case 'POD_ROOT_SET': {
+      if (!['NATION', 'STATE', 'UNION_TERRITORY'].includes(node.level)) {
+        throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'nodeId', message: 'POD_ROOT_SET must be raised at NATION, STATE, or UNION_TERRITORY level' }] });
+      }
+      const p = payload as z.infer<typeof PAYLOADS.POD_ROOT_SET>;
+      if (!state.nodes.has(p.nodeId)) throw new AppError('NP-SCOPE-0001', { nodeId: p.nodeId });
+      targetKey = `POD_ROOT_SET:${p.podId}`;
+      break;
+    }
+    case 'BRIDGE_CHANNEL_SET': {
+      const p = payload as z.infer<typeof PAYLOADS.BRIDGE_CHANNEL_SET>;
+      targetKey = `BRIDGE_CHANNEL_SET:${nodeId}:${p.channelKind}:${p.addressOrUrl.slice(0, 80)}`;
+      break;
+    }
+    case 'HUB_POD_SET': {
+      if (!['NATION', 'STATE', 'UNION_TERRITORY'].includes(node.level)) {
+        throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'nodeId', message: 'HUB_POD_SET must be raised at NATION, STATE, or UNION_TERRITORY level' }] });
+      }
+      const p = payload as z.infer<typeof PAYLOADS.HUB_POD_SET>;
+      if (!state.nodes.has(p.rootNodeId)) throw new AppError('NP-SCOPE-0001', { nodeId: p.rootNodeId });
+      targetKey = `HUB_POD_SET:${p.podId}`;
+      break;
+    }
+    case 'GEO_AREA_SET': {
+      const p = payload as z.infer<typeof PAYLOADS.GEO_AREA_SET>;
+      if (!state.nodes.has(p.stateNodeId)) throw new AppError('NP-SCOPE-0001', { nodeId: p.stateNodeId });
+      for (const n of p.nodes) if (!state.nodes.has(n.nodeId)) throw new AppError('NP-SCOPE-0001', { nodeId: n.nodeId });
+      targetKey = `GEO_AREA_SET:${p.id}`;
+      break;
+    }
+    case 'GEO_REP_SET': {
+      const p = payload as z.infer<typeof PAYLOADS.GEO_REP_SET>;
+      const area = await db.query('SELECT 1 FROM geo.election_areas WHERE id = $1 AND active', [p.areaId]);
+      if (!area.rowCount) throw new AppError('NP-GEO-0001', { areaId: p.areaId });
+      subjectUserId = p.userId ?? null;
+      targetKey = `GEO_REP_SET:${p.id ?? `${p.areaId}:${p.officeTitle}`}`;
+      break;
+    }
+    case 'PARTY_UNIT_SET': {
+      const p = payload as z.infer<typeof PAYLOADS.PARTY_UNIT_SET>;
+      targetKey = `PARTY_UNIT_SET:${nodeId}:${p.partyCode}`;
+      break;
+    }
+    case 'MCC_KEY_SET': {
+      const p = payload as z.infer<typeof PAYLOADS.MCC_KEY_SET>;
+      targetKey = `MCC_KEY_SET:${p.keyId}`;
+      break;
+    }
+    case 'GOV_COUNCIL_SET': {
+      const p = payload as z.infer<typeof PAYLOADS.GOV_COUNCIL_SET>;
+      targetKey = `GOV_COUNCIL_SET:${p.id ?? `${nodeId}:${p.level}`}`;
+      break;
+    }
+    case 'GOV_DECISION_ENFORCE': {
+      const p = payload as z.infer<typeof PAYLOADS.GOV_DECISION_ENFORCE>;
+      const dec = await db.query('SELECT 1 FROM gov.decisions WHERE id = $1', [p.decisionId]);
+      if (!dec.rowCount) throw new AppError('NP-GOV-0001', { decisionId: p.decisionId });
+      subjectUserId = p.userId ?? null;
+      targetKey = `GOV_DECISION_ENFORCE:${p.decisionId}`;
+      break;
+    }
+    case 'FORUM_RULE_SET': {
+      const p = payload as z.infer<typeof PAYLOADS.FORUM_RULE_SET>;
+      targetKey = `FORUM_RULE_SET:${p.code}`;
+      break;
+    }
+    case 'DESK_RULE_SET': {
+      const p = payload as z.infer<typeof PAYLOADS.DESK_RULE_SET>;
+      targetKey = `DESK_RULE_SET:${p.officeId}:${p.step}`;
+      break;
+    }
+    case 'CRISIS_RATIFY': {
+      const p = payload as z.infer<typeof PAYLOADS.CRISIS_RATIFY>;
+      const act = await db.query('SELECT 1 FROM crisis.activations WHERE id = $1', [p.activationId]);
+      if (!act.rowCount) throw new AppError('NP-CRISIS-0001', { activationId: p.activationId });
+      targetKey = `CRISIS_RATIFY:${p.activationId}`;
       break;
     }
   }
@@ -418,7 +626,13 @@ export function computeImpact(state: PolicyState, ch: ValidatedChange, subtree: 
       lines.set(key, line);
     }
   }
-  return { type: 'availability', lines: [...lines.values()], nodesChecked: subtree.length, truncated };
+  return {
+    type: 'availability',
+    lines: [...lines.values()],
+    conflicts: detectHierarchyConflicts(after, state.nodes.get(ch.nodeId)!.path),
+    nodesChecked: subtree.length,
+    truncated
+  };
 }
 
 /** Result of applying a change; `oneTimePassword` only for credential resets. */
@@ -613,6 +827,211 @@ export async function applyChange(
         `INSERT INTO platform.scope_nodes (id, parent_id, level, lgd_code, name_en, name_hi, path)
          SELECT $1, $2, $3, $4, $5, $6, path || text2ltree($1) FROM platform.scope_nodes WHERE id = $2`,
         [cp.id, n, cp.level, cp.lgdCode, cp.nameEn, cp.nameHi]
+      );
+      return {};
+    }
+    case 'CUSTOM_ROLE_SET': {
+      const cp = cr.payload as unknown as z.infer<typeof PAYLOADS.CUSTOM_ROLE_SET>;
+      await c.query(
+        `INSERT INTO platform.custom_roles (code, realm, name_en, name_hi, levels, sensitive, active, change_request_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+         ON CONFLICT (code) DO UPDATE SET realm = $2, name_en = $3, name_hi = $4, levels = $5, sensitive = $6, active = $7, change_request_id = $8, updated_at = now()`,
+        [cp.code, cp.realm, cp.nameEn, cp.nameHi, cp.levels, cp.sensitive, cp.active, cr.id]
+      );
+      return {};
+    }
+    case 'POD_ROOT_SET': {
+      const cp = cr.payload as unknown as z.infer<typeof PAYLOADS.POD_ROOT_SET>;
+      await c.query(
+        `INSERT INTO platform.pod_roots (pod_id, node_id, public_key, endpoint_url, status, change_request_id)
+         VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (pod_id) DO UPDATE SET node_id = $2, public_key = $3, endpoint_url = $4, status = $5, change_request_id = $6, updated_at = now()`,
+        [cp.podId, cp.nodeId, cp.publicKey ?? null, cp.endpointUrl ?? null, cp.status, cr.id]
+      );
+      return {};
+    }
+    case 'BRIDGE_CHANNEL_SET': {
+      const cp = cr.payload as unknown as z.infer<typeof PAYLOADS.BRIDGE_CHANNEL_SET>;
+      if (cp.id) {
+        await c.query(
+          `UPDATE bridge.official_channels SET office_id = $2, entity_code = $3, channel_kind = $4, address_or_url = $5, source_citation = $6, active = $7, change_request_id = $8, verified_at = now() WHERE id = $1`,
+          [cp.id, cp.officeId ?? null, cp.entityCode ?? null, cp.channelKind, cp.addressOrUrl, cp.sourceCitation, cp.active, cr.id]
+        );
+      } else {
+        await c.query(
+          `INSERT INTO bridge.official_channels (node_id, office_id, entity_code, channel_kind, address_or_url, source_citation, active, change_request_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [n, cp.officeId ?? null, cp.entityCode ?? null, cp.channelKind, cp.addressOrUrl, cp.sourceCitation, cp.active, cr.id]
+        );
+      }
+      return {};
+    }
+    case 'HUB_POD_SET': {
+      const cp = cr.payload as unknown as z.infer<typeof PAYLOADS.HUB_POD_SET>;
+      await c.query(
+        `INSERT INTO hub.pod_roster (pod_id, root_node_id, public_key, key_id, status, change_request_id)
+         VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (pod_id) DO UPDATE SET root_node_id = $2, public_key = $3, key_id = $4, status = $5, change_request_id = $6, updated_at = now()`,
+        [cp.podId, cp.rootNodeId, cp.publicKey, cp.keyId, cp.status, cr.id]
+      );
+      return {};
+    }
+    case 'GEO_AREA_SET': {
+      const cp = cr.payload as unknown as z.infer<typeof PAYLOADS.GEO_AREA_SET>;
+      await c.query(
+        `INSERT INTO geo.election_areas (id, kind, code, name_en, name_hi, state_node_id, constituency_id, source_ref, active, change_request_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+         ON CONFLICT (id) DO UPDATE SET name_en = $4, name_hi = $5, state_node_id = $6, constituency_id = $7, source_ref = $8, active = $9, change_request_id = $10, updated_at = now()`,
+        [cp.id, cp.kind, cp.code, cp.nameEn, cp.nameHi, cp.stateNodeId, cp.constituencyId ?? null, cp.sourceRef, cp.active, cr.id]
+      );
+      await c.query('DELETE FROM geo.area_nodes WHERE area_id = $1', [cp.id]);
+      for (const nd of cp.nodes) {
+        await c.query('INSERT INTO geo.area_nodes (area_id, node_id, overlap_share) VALUES ($1,$2,$3)', [cp.id, nd.nodeId, nd.overlapShare]);
+      }
+      return {};
+    }
+    case 'GEO_REP_SET': {
+      const cp = cr.payload as unknown as z.infer<typeof PAYLOADS.GEO_REP_SET>;
+      if (cp.id) {
+        await c.query(
+          `UPDATE geo.representatives SET name_en = $2, name_hi = $3, office_title = $4, party_code = $5, term_from = $6, term_to = $7, office_address = $8, office_phone = $9, user_id = $10, source_ref = $11, active = $12, change_request_id = $13, updated_at = now() WHERE id = $1`,
+          [cp.id, cp.nameEn, cp.nameHi, cp.officeTitle, cp.partyCode ?? null, cp.termFrom, cp.termTo ?? null, cp.officeAddress ?? null, cp.officePhone ?? null, cp.userId ?? null, cp.sourceRef, cp.active, cr.id]
+        );
+      } else {
+        await c.query(
+          `INSERT INTO geo.representatives (area_id, name_en, name_hi, office_title, party_code, term_from, term_to, office_address, office_phone, user_id, source_ref, active, change_request_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+          [cp.areaId, cp.nameEn, cp.nameHi, cp.officeTitle, cp.partyCode ?? null, cp.termFrom, cp.termTo ?? null, cp.officeAddress ?? null, cp.officePhone ?? null, cp.userId ?? null, cp.sourceRef, cp.active, cr.id]
+        );
+      }
+      return {};
+    }
+    case 'PARTY_UNIT_SET': {
+      const cp = cr.payload as unknown as z.infer<typeof PAYLOADS.PARTY_UNIT_SET>;
+      await c.query(
+        `INSERT INTO party.units (party_code, name_en, name_hi, node_id, status, change_request_id)
+         VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (party_code, node_id) DO UPDATE SET name_en = $2, name_hi = $3, status = $5, change_request_id = $6`,
+        [cp.partyCode, cp.nameEn, cp.nameHi, n, cp.status, cr.id]
+      );
+      return {};
+    }
+    case 'MCC_KEY_SET': {
+      const cp = cr.payload as unknown as z.infer<typeof PAYLOADS.MCC_KEY_SET>;
+      await c.query(
+        `INSERT INTO mcc.signer_keys (key_id, authority_name, public_key, active, change_request_id)
+         VALUES ($1,$2,$3,$4,$5)
+         ON CONFLICT (key_id) DO UPDATE SET authority_name = $2, public_key = $3, active = $4, change_request_id = $5`,
+        [cp.keyId, cp.authorityName, cp.publicKey, cp.active, cr.id]
+      );
+      return {};
+    }
+    case 'GOV_COUNCIL_SET': {
+      const cp = cr.payload as unknown as z.infer<typeof PAYLOADS.GOV_COUNCIL_SET>;
+      if (cp.id) {
+        await c.query(
+          `UPDATE gov.councils SET status = $2, interim = $3, interim_expires_at = $4, charter_version = $5, change_request_id = $6 WHERE id = $1`,
+          [cp.id, cp.status, cp.interim, cp.interimExpiresAt ?? null, cp.charterVersion, cr.id]
+        );
+      } else {
+        await c.query(
+          `INSERT INTO gov.councils (level, node_id, status, interim, interim_expires_at, charter_version, change_request_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+          [cp.level, n, cp.status, cp.interim, cp.interimExpiresAt ?? null, cp.charterVersion, cr.id]
+        );
+      }
+      return {};
+    }
+    case 'GOV_DECISION_ENFORCE': {
+      const cp = cr.payload as unknown as z.infer<typeof PAYLOADS.GOV_DECISION_ENFORCE>;
+      const dec = await c.query<{ council_id: string; summary: string }>('SELECT council_id, summary FROM gov.decisions WHERE id = $1', [cp.decisionId]);
+      if (!dec.rows[0]) throw new AppError('NP-GOV-0001', { decisionId: cp.decisionId });
+      const ROLE_MAP: Record<string, string> = {
+        MODERATOR: 'MODERATOR',
+        NAGRIK_MITRA: 'NAGRIK_MITRA',
+        RETALIATION_CELL: 'INTEGRITY_REVIEWER',
+        NEUTRALITY_PANEL: 'POLL_REVIEWER'
+      };
+      if (cp.action === 'APPOINT_ROLE' && cp.userId && cp.role) {
+        const termEnd = cp.termEnd ?? new Date(Date.now() + 365 * 86_400_000).toISOString().slice(0, 10);
+        await c.query(
+          `INSERT INTO gov.appointments (council_id, role, user_id, decision_id, term_end) VALUES ($1,$2,$3,$4,$5)`,
+          [dec.rows[0].council_id, cp.role, cp.userId, cp.decisionId, termEnd]
+        );
+        const mappedRole = ROLE_MAP[cp.role];
+        if (mappedRole) {
+          await c.query(
+            `INSERT INTO iam.role_assignments (user_id, role, node_id, granted_by, change_request_id, expires_at)
+             VALUES ($1,$2,$3,$4,$5,$6::timestamptz) ON CONFLICT DO NOTHING`,
+            [cp.userId, mappedRole, n, finalApproverId, cr.id, `${termEnd}T23:59:59Z`]
+          );
+          await writeAudit(c, 'iam', {
+            action: 'iam.role.granted_by_council',
+            actorId: finalApproverId,
+            scopePath: n,
+            targetType: 'user',
+            targetId: cp.userId,
+            detail: { role: mappedRole, appointmentRole: cp.role, decisionId: cp.decisionId, termEnd }
+          });
+        }
+      } else if (cp.action === 'REVOKE_ROLE' && cp.userId && cp.role) {
+        await c.query(
+          `UPDATE gov.appointments SET revoked_at = now() WHERE council_id = $1 AND user_id = $2 AND role = $3 AND revoked_at IS NULL`,
+          [dec.rows[0].council_id, cp.userId, cp.role]
+        );
+        const mappedRole = ROLE_MAP[cp.role];
+        if (mappedRole) {
+          await c.query(
+            `UPDATE iam.role_assignments
+                SET revoked_at = now(), revoked_by = $4
+              WHERE user_id = $1 AND role = $2 AND node_id = $3 AND revoked_at IS NULL`,
+            [cp.userId, mappedRole, n, finalApproverId]
+          );
+          await writeAudit(c, 'iam', {
+            action: 'iam.role.revoked_by_council',
+            actorId: finalApproverId,
+            scopePath: n,
+            targetType: 'user',
+            targetId: cp.userId,
+            detail: { role: mappedRole, appointmentRole: cp.role, decisionId: cp.decisionId }
+          });
+        }
+      } else if (cp.action === 'CHARTER_ADOPT') {
+        const nextVer = await c.query<{ next: number }>(`SELECT COALESCE(MAX(version), 0) + 1 AS next FROM gov.charters WHERE kind = 'COUNCIL'`);
+        const v = nextVer.rows[0]!.next;
+        await c.query(
+          `INSERT INTO gov.charters (kind, version, text_en, text_hi, adopted_decision_id)
+           VALUES ('COUNCIL', $1, $2, $3, $4)`,
+          [v, dec.rows[0].summary, dec.rows[0].summary, cp.decisionId]
+        );
+      }
+      return {};
+    }
+    case 'FORUM_RULE_SET': {
+      const cp = cr.payload as unknown as z.infer<typeof PAYLOADS.FORUM_RULE_SET>;
+      await c.query(
+        `INSERT INTO forum.moderation_rules (code, text_en, text_hi, version, active)
+         VALUES ($1,$2,$3,$4,$5)
+         ON CONFLICT (code) DO UPDATE SET text_en = $2, text_hi = $3, version = $4, active = $5`,
+        [cp.code, cp.textEn, cp.textHi, cp.version, cp.active]
+      );
+      return {};
+    }
+    case 'DESK_RULE_SET': {
+      const cp = cr.payload as unknown as z.infer<typeof PAYLOADS.DESK_RULE_SET>;
+      await c.query(
+        `INSERT INTO files.desk_rules (office_id, step, max_days, source_ref)
+         VALUES ($1,$2,$3,$4)
+         ON CONFLICT (office_id, step) DO UPDATE SET max_days = $3, source_ref = $4`,
+        [cp.officeId, cp.step, cp.maxDays, cp.sourceRef]
+      );
+      return {};
+    }
+    case 'CRISIS_RATIFY': {
+      const cp = cr.payload as unknown as z.infer<typeof PAYLOADS.CRISIS_RATIFY>;
+      await c.query(
+        'UPDATE crisis.activations SET ratified_cr_id = $2, status = $3 WHERE id = $1',
+        [cp.activationId, cr.id, cp.status]
       );
       return {};
     }

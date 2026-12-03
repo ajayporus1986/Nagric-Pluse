@@ -22,7 +22,7 @@ import Fastify, { type FastifyBaseLogger, type FastifyInstance, type FastifyRequ
 import { serializerCompiler, validatorCompiler, type ZodTypeProvider } from 'fastify-type-provider-zod';
 import type { Logger } from 'pino';
 import { ERRORS, negotiateLocale, type Action, type ApiErrorBody, type ErrorCode, type Locale } from '@np/shared';
-import type { PolicyResult } from '@np/policy';
+import { featureAvailability, type PolicyResult } from '@np/policy';
 import type { Config } from '../core/config.js';
 import { AppError, fromPgError, isAppError } from '../core/errors.js';
 import type { Pools } from '../db/pools.js';
@@ -48,6 +48,8 @@ export type Access =
 declare module 'fastify' {
   interface FastifyContextConfig {
     access?: Access;
+    /** Optional Lego feature gate for public routes so Admin Console disables apply immediately everywhere. */
+    lego?: { feature: string; node?: (req: FastifyRequest) => string };
   }
   interface FastifyRequest {
     /** Set when a valid session cookie was presented. */
@@ -90,6 +92,30 @@ const UNSAFE = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 function errorBody(code: ErrorCode, locale: Locale, requestId: string, fields?: { path: string; message: string }[]): ApiErrorBody {
   return { error: { code, message: ERRORS[code][locale], requestId, ...(fields ? { fields } : {}) } };
 }
+
+/** Maps public Lego portal route prefixes to their governing policy feature code. */
+const PUBLIC_LEGO_GATES: ReadonlyArray<readonly [string, string]> = [
+  ['/api/v1/business/', 'business.cases'],
+  ['/api/v1/crime/', 'crime.reports'],
+  ['/api/v1/judiciary/', 'judiciary.portal'],
+  ['/api/v1/public/works', 'works.contracts'],
+  ['/api/v1/public/contractors', 'works.contracts'],
+  ['/api/v1/ground/', 'audit_ground.tasks'],
+  ['/api/v1/public/ground/', 'audit_ground.tasks'],
+  ['/api/v1/public/scheme-checks/', 'audit_ground.tasks'],
+  ['/api/v1/polls', 'poll.manage'],
+  ['/api/v1/poll/', 'poll.manage'],
+  ['/api/v1/forum/', 'forum.threads'],
+  ['/api/v1/public/threads', 'forum.threads'],
+  ['/api/v1/public/hearings', 'forum.hearings'],
+  ['/api/v1/public/promises', 'forum.threads'],
+  ['/api/v1/emergency/', 'emergency.events'],
+  ['/api/v1/dropbox/', 'dropbox.reports'],
+  ['/api/v1/public/officials', 'vault.records'],
+  ['/api/v1/public/transparency/', 'pub.actions'],
+  ['/api/v1/public/commendations', 'pub.actions'],
+  ['/api/v1/public/actions', 'pub.actions']
+];
 
 /** Builds the application. Routes are registered by `routes(app)` inside the guarded scope. */
 export async function buildApp(deps: AppDeps, routes: (app: App, deps: AppDeps) => Promise<void> | void): Promise<App> {
@@ -134,6 +160,21 @@ export async function buildApp(deps: AppDeps, routes: (app: App, deps: AppDeps) 
 
   const generalLimiter = new MemoryRateLimiter(cfg.RATE_LIMIT_PER_IP_PER_MIN, 60_000); // per IP, per replica
   const cookieName = sessionCookieName(cfg.COOKIE_SECURE);
+  const allowedOrigins = new Set([cfg.PUBLIC_ORIGIN]);
+  try {
+    const pubUrl = new URL(cfg.PUBLIC_ORIGIN);
+    const portSuffix = pubUrl.port ? `:${pubUrl.port}` : '';
+    if (
+      pubUrl.protocol === 'http:' &&
+      (pubUrl.hostname === 'localhost' || pubUrl.hostname === '127.0.0.1' || pubUrl.hostname === '[::1]')
+    ) {
+      allowedOrigins.add(`http://localhost${portSuffix}`);
+      allowedOrigins.add(`http://127.0.0.1${portSuffix}`);
+      allowedOrigins.add(`http://[::1]${portSuffix}`);
+    }
+  } catch {
+    /* already validated by config */
+  }
 
   // ---- onRequest: rate limit, origin, session, access kind, CSRF ----------
   app.addHook('onRequest', async (req, reply) => {
@@ -150,7 +191,7 @@ export async function buildApp(deps: AppDeps, routes: (app: App, deps: AppDeps) 
     if (UNSAFE.has(req.method)) {
       // Browsers send Origin on every cross-origin and same-origin POST; reject foreign origins.
       const origin = req.headers.origin;
-      if (origin !== undefined && origin !== cfg.PUBLIC_ORIGIN) throw new AppError('NP-CSRF-0002', { origin });
+      if (origin !== undefined && !allowedOrigins.has(origin)) throw new AppError('NP-CSRF-0002', { origin });
       // Fetch Metadata: a cross-site request is never legitimate for this API.
       if (req.headers['sec-fetch-site'] === 'cross-site') throw new AppError('NP-CSRF-0002', { secFetchSite: 'cross-site' });
     }
@@ -162,8 +203,10 @@ export async function buildApp(deps: AppDeps, routes: (app: App, deps: AppDeps) 
         req.auth = await loadSession(pools.iam, token, { idleMinutes: cfg.SESSION_IDLE_MINUTES, absoluteHours: cfg.SESSION_ABSOLUTE_HOURS });
         req.locale = req.auth.locale;
       } catch (e) {
-        // A bad cookie is only an error where a session is required; clear it either way.
-        void reply.clearCookie(cookieName, { path: '/' });
+        // Only clear the cookie when the session itself is invalid/expired/disabled, not on transient DB errors.
+        if (isAppError(e) && (e.code === 'NP-SESS-0001' || e.code === 'NP-SESS-0002' || e.code === 'NP-AUTH-0004')) {
+          void reply.clearCookie(cookieName, { path: '/', httpOnly: true, sameSite: 'strict', secure: cfg.COOKIE_SECURE });
+        }
         if (access.kind !== 'public') throw e;
       }
     }
@@ -189,10 +232,23 @@ export async function buildApp(deps: AppDeps, routes: (app: App, deps: AppDeps) 
     }
   });
 
-  // ---- preHandler: policy decision for feature routes ---------------------
+  // ---- preHandler: policy decision for feature routes + public Lego gates ---
   // Runs after body/query validation so the node id can come from validated input.
   app.addHook('preHandler', async (req) => {
     const access = req.routeOptions.config?.access;
+    const lego = req.routeOptions.config?.lego;
+    const urlPath = req.routeOptions.url ?? '';
+    const gateFeature = lego?.feature ?? (access?.kind === 'public' ? PUBLIC_LEGO_GATES.find(([prefix]) => urlPath.startsWith(prefix))?.[1] : undefined);
+    if (gateFeature) {
+      const snap = policy.current();
+      const qNode = (req.query as { nodeId?: string } | undefined)?.nodeId;
+      const bNode = (req.body as { nodeId?: string } | undefined)?.nodeId;
+      const candidate = lego?.node ? lego.node(req) : (qNode ?? bNode);
+      const targetNode = candidate && snap.nodes.has(candidate) ? candidate : policy.rootId();
+      if (!featureAvailability(snap.snapshot, gateFeature, policy.pathOf(targetNode), new Date())) {
+        throw new AppError('NP-POL-0002', { feature: gateFeature, nodeId: targetNode });
+      }
+    }
     if (access?.kind !== 'feature' || !req.auth) return;
     const nodeId = await access.node(req);
     const result = policy.decide(req.auth, access.feature, access.action, nodeId);

@@ -64,8 +64,8 @@ export function registerAuthRoutes(app: App, deps: AppDeps): void {
 
     const { rows } = await query<{
       id: string; password_hash: string; status: string; locked_until: Date | null; failed_logins: number;
-      must_change_password: boolean; totp_enrolled_at: Date | null;
-    }>(pools.iam, `SELECT id, password_hash, status, locked_until, failed_logins, must_change_password, totp_enrolled_at
+      must_change_password: boolean; totp_enrolled_at: Date | null; mfa_exempt: boolean;
+    }>(pools.iam, `SELECT id, password_hash, status, locked_until, failed_logins, must_change_password, totp_enrolled_at, mfa_exempt
                      FROM iam.users WHERE username = $1`, [username]);
     const user = rows[0];
 
@@ -75,10 +75,14 @@ export function registerAuthRoutes(app: App, deps: AppDeps): void {
     if (!user || !ok) {
       await withTx(pools.iam, async (c) => {
         if (user) {
-          // Count the failure and lock the account after LOCK_AFTER consecutive failures.
+          // Count the failure and lock the account after LOCK_AFTER consecutive failures without extending an active lock.
           await c.query(
             `UPDATE iam.users SET failed_logins = failed_logins + 1,
-                    locked_until = CASE WHEN failed_logins + 1 >= $2 THEN now() + make_interval(mins => $3) ELSE locked_until END
+                    locked_until = CASE
+                      WHEN locked_until IS NOT NULL AND locked_until > now() THEN locked_until
+                      WHEN failed_logins + 1 >= $2 THEN now() + make_interval(mins => $3)
+                      ELSE locked_until
+                    END
               WHERE id = $1`,
             [user.id, LOCK_AFTER, LOCK_MINUTES]
           );
@@ -99,18 +103,27 @@ export function registerAuthRoutes(app: App, deps: AppDeps): void {
       throw new AppError('NP-AUTH-0003', { userId: user.id, lockedUntil: user.locked_until.toISOString() });
     }
 
-    // Password accepted: reset counters, open a session that still needs the second factor.
+    // Password accepted: reset counters; mfaExempt accounts bypass TOTP and become READY immediately.
+    const instantReady = Boolean(user.mfa_exempt) && !user.must_change_password;
     const { token } = await withTx(pools.iam, async (c) => {
       await c.query('UPDATE iam.users SET failed_logins = 0, locked_until = NULL WHERE id = $1', [user.id]);
-      const s = await createSession(c, user.id, { ...times, mfaVerified: false, ip: req.ip, userAgent: ua(req) });
-      await writeAudit(c, 'iam', { action: 'iam.login.password_ok', actorId: user.id, ip: req.ip, targetType: 'session', targetId: s.sessionId });
+      const s = await createSession(c, user.id, { ...times, mfaVerified: instantReady, ip: req.ip, userAgent: ua(req) });
+      await writeAudit(c, 'iam', {
+        action: 'iam.login.password_ok', actorId: user.id, ip: req.ip, targetType: 'session', targetId: s.sessionId,
+        detail: { mfaExempt: instantReady }
+      });
       return s;
     });
     await resetRateLimit(pools.iam, bucketKey('login-user', username));
     setCookie(reply, token);
     return {
       csrfToken: csrfFor(token),
-      next: nextStep({ mustChangePassword: user.must_change_password, totpEnrolled: user.totp_enrolled_at !== null, mfaVerified: false })
+      next: nextStep({
+        mustChangePassword: user.must_change_password,
+        totpEnrolled: user.totp_enrolled_at !== null,
+        mfaVerified: instantReady,
+        mfaExempt: Boolean(user.mfa_exempt)
+      })
     };
   });
 
@@ -154,10 +167,11 @@ export function registerAuthRoutes(app: App, deps: AppDeps): void {
     const secret = generateTotpSecret();
     await withTx(pools.iam, async (c) => {
       // Store the pending secret encrypted; it only becomes active after a correct code.
-      await c.query('UPDATE iam.users SET totp_secret_enc = $2, totp_enrolled_at = NULL, totp_last_step = NULL WHERE id = $1', [
+      const r = await c.query('UPDATE iam.users SET totp_secret_enc = $2, totp_enrolled_at = NULL, totp_last_step = NULL WHERE id = $1 AND totp_enrolled_at IS NULL', [
         auth.userId,
         encryptField(ring, secret, totpAad(auth.userId))
       ]);
+      if (!r.rowCount) throw new AppError('NP-MFA-0004', { userId: auth.userId });
       await writeAudit(c, 'iam', { action: 'iam.mfa.enroll_started', actorId: auth.userId, ip: req.ip });
     });
     const otpauthUrl = otpauthUri(secret, auth.username);
@@ -232,7 +246,14 @@ export function registerAuthRoutes(app: App, deps: AppDeps): void {
         nextStep(auth) === 'READY'
           ? auth.assignments.map((a) => {
               const n = state.nodes.get(a.nodeId);
-              return { role: a.role, nodeId: a.nodeId, nodeNameEn: n?.nameEn ?? a.nodeId, nodeNameHi: n?.nameHi ?? a.nodeId, level: n?.level };
+              return {
+                role: a.role,
+                nodeId: a.nodeId,
+                nodeNameEn: n?.nameEn ?? a.nodeId,
+                nodeNameHi: n?.nameHi ?? a.nodeId,
+                level: n?.level,
+                ...(a.actingFor ? { actingFor: a.actingFor } : {})
+              };
             })
           : []
     };
@@ -245,7 +266,7 @@ export function registerAuthRoutes(app: App, deps: AppDeps): void {
       await revokeSession(c, auth.sessionId, 'logout');
       await writeAudit(c, 'iam', { action: 'iam.logout', actorId: auth.userId, ip: req.ip, targetType: 'session', targetId: auth.sessionId });
     });
-    void reply.clearCookie(cookieName, { path: '/' });
+    void reply.clearCookie(cookieName, { path: '/', httpOnly: true, sameSite: 'strict', secure: cfg.COOKIE_SECURE });
     return { ok: true };
   });
 

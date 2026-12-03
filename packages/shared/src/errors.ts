@@ -155,6 +155,9 @@ export const ERRORS = {
   'NP-CASE-0005': { http: 410, level: 'info', en: 'The window to confirm or dispute this closure has already passed.', hi: 'इस समापन की पुष्टि या विवाद करने की समय-सीमा समाप्त हो चुकी है।' },
   'NP-CASE-0006': { http: 409, level: 'info', en: 'These complaints cannot be merged: one is already merged, closed, or they are the same complaint.', hi: 'इन शिकायतों का विलय नहीं हो सकता: एक पहले से विलय या बंद है, या दोनों एक ही हैं।' },
   'NP-CASE-0007': { http: 400, level: 'info', en: 'Only complaints from the same area can be merged.', hi: 'केवल एक ही क्षेत्र की शिकायतों का विलय हो सकता है।' },
+  'NP-CASE-0008': { http: 409, level: 'info', en: 'This case cannot be transferred in its current state.', hi: 'वर्तमान स्थिति में इस मामले को स्थानांतरित नहीं किया जा सकता।' },
+  'NP-CASE-0009': { http: 400, level: 'info', en: 'Target area must differ from the current area.', hi: 'लक्ष्य क्षेत्र वर्तमान क्षेत्र से भिन्न होना चाहिए।' },
+  'NP-CASE-0010': { http: 409, level: 'info', en: 'This partner department is already attached to the case.', hi: 'यह सहयोगी विभाग पहले से इस मामले से जुड़ा है।' },
 
   // ---- Official accountability & leadership reporting (ACC) -----------------
   'NP-ACC-0001': { http: 404, level: 'info', en: 'Notice not found.', hi: 'नोटिस नहीं मिला।' },
@@ -236,6 +239,151 @@ export const ERRORS = {
   'NP-INTEG-0003': { http: 502, level: 'warn', en: 'The data source could not be read. The run is logged.', hi: 'डेटा स्रोत पढ़ा नहीं जा सका। यह दर्ज है।' },
   'NP-INTEG-0004': { http: 409, level: 'info', en: 'This connector is switched off. Switch it on by a change request first.', hi: 'यह कनेक्टर बंद है। पहले परिवर्तन अनुरोध से इसे चालू करें।' },
 
+  // ---- Privacy-preserving aggregation (AGG) --------------------------------
+  'NP-AGG-0001': { http: 403, level: 'info', en: 'Counts below the privacy threshold (20 distinct cases) are suppressed.', hi: 'गोपनीयता सीमा (20 अलग मामलों) से कम आँकड़े प्रदर्शित नहीं किए जाते।' },
+  'NP-AGG-0002': { http: 422, level: 'warn', en: 'Aggregate batch signature or Merkle root verification failed.', hi: 'समेकित बैच हस्ताक्षर या मर्कल रूट सत्यापन विफल रहा।' },
+
+  // ---- Data Mover and federation (MOVER) -----------------------------------
+  'NP-MOVER-0001': { http: 404, level: 'info', en: 'Movement envelope not found.', hi: 'डेटा मूवर लिफाफा नहीं मिला।' },
+  'NP-MOVER-0002': { http: 403, level: 'warn', en: 'Envelope signature is invalid, expired, or from an untrusted sender.', hi: 'लिफाफे का हस्ताक्षर अमान्य, समाप्त या अविश्वसनीय प्रेषक से है।' },
+  'NP-MOVER-0003': { http: 403, level: 'warn', en: 'Replaying a dead-letter movement requires approval from a second operator.', hi: 'डेड-लेटर मूवमेंट को दोबारा चलाने के लिए दूसरे ऑपरेटर की स्वीकृति आवश्यक है।' },
+  'NP-MOVER-0004': { http: 502, level: 'warn', en: 'Destination peer host is not allowed or unreachable.', hi: 'गंतव्य सहकर्मी पता अनुमत नहीं है या उस तक पहुँच नहीं हो सकी।' },
+
+  // ---- State and national hub (HUB) ----------------------------------------
+  'NP-HUB-0001': { http: 403, level: 'warn', en: 'Sender pod is not active on the hub roster.', hi: 'प्रेषक पॉड हब रोस्टर में सक्रिय नहीं है।' },
+  'NP-HUB-0002': { http: 422, level: 'warn', en: 'Hub ingestion failed cryptographic verification.', hi: 'हब इनजेशन क्रिप्टोग्राफ़िक सत्यापन में विफल रहा।' },
+  'NP-HUB-0003': { http: 409, level: 'info', en: 'This batch or checkpoint sequence has already been anchored.', hi: 'यह बैच या चेकपॉइंट क्रम पहले से दर्ज है।' },
+  'NP-HUB-0004': { http: 404, level: 'info', en: 'Drill-down request not found.', hi: 'ड्रिल-डाउन अनुरोध नहीं मिला।' },
+
+  // ---- Civic bridge and unanswered ledger (BRIDGE) -------------------------
+  'NP-BRIDGE-0001': { http: 404, level: 'info', en: 'Official bridge channel not found.', hi: 'आधिकारिक ब्रिज चैनल नहीं मिला।' },
+  'NP-BRIDGE-0002': { http: 404, level: 'info', en: 'Bridge submission pack not found.', hi: 'ब्रिज सबमिशन पैक नहीं मिला।' },
+  'NP-BRIDGE-0003': { http: 409, level: 'info', en: 'An official reference is already recorded for this pack.', hi: 'इस पैक के लिए आधिकारिक संदर्भ पहले से दर्ज है।' },
+  'NP-BRIDGE-0004': { http: 400, level: 'info', en: 'Explicit citizen consent is required to record a bridge pack.', hi: 'ब्रिज पैक दर्ज करने के लिए नागरिक की स्पष्ट सहमति आवश्यक है।' },
+
+  // ---- Constituency and geography overlay (GEO) ----------------------------
+  'NP-GEO-0001': { http: 404, level: 'info', en: 'Election area or representative not found.', hi: 'निर्वाचन क्षेत्र या जनप्रतिनिधि नहीं मिला।' },
+  'NP-GEO-0002': { http: 400, level: 'info', en: 'Overlap share sum across nodes is out of valid range.', hi: 'नोड्स पर क्षेत्र का अनुपात मान्य सीमा से बाहर है।' },
+
+  // ---- Party realm and representative desk (PARTY) -------------------------
+  'NP-PARTY-0001': { http: 404, level: 'info', en: 'Party unit, worker assignment, or contact request not found.', hi: 'दल इकाई, कार्यकर्ता असाइनमेंट या संपर्क अनुरोध नहीं मिला।' },
+  'NP-PARTY-0002': { http: 403, level: 'warn', en: 'Action forbidden: assisted agents and representatives cannot view unconsented citizen contact details.', hi: 'कार्रवाई वर्जित: बिना सहमति के नागरिक का संपर्क विवरण देखना अनुमत नहीं है।' },
+  'NP-PARTY-0003': { http: 409, level: 'info', en: 'A contact request or worker record already exists.', hi: 'संपर्क अनुरोध या कार्यकर्ता अभिलेख पहले से मौजूद है।' },
+
+  // ---- Election Model Code of Conduct overlay (MCC) ------------------------
+  'NP-MCC-0001': { http: 422, level: 'warn', en: 'Election order bundle failed threshold cryptographic verification.', hi: 'निर्वाचन आदेश बंडल थ्रेशोल्ड क्रिप्टोग्राफ़िक सत्यापन में विफल रहा।' },
+  'NP-MCC-0002': { http: 403, level: 'warn', en: 'Action temporarily blocked or held under an active election Model Code of Conduct order.', hi: 'सक्रिय आदर्श आचार संहिता आदेश के कारण यह कार्रवाई अस्थायी रूप से रोकी गई है।' },
+  'NP-MCC-0003': { http: 400, level: 'info', en: 'Invariant civic features (intake, emergency, whistleblower, data rights, case handling) cannot be restricted.', hi: 'आवश्यक नागरिक सुविधाएँ (शिकायत, आपात, व्हिसलब्लोअर, डेटा अधिकार, निस्तारण) प्रतिबंधित नहीं की जा सकतीं।' },
+
+  // ---- Civic Oversight Councils (GOV) --------------------------------------
+  'NP-GOV-0001': { http: 404, level: 'info', en: 'Council, seat, member, meeting, decision, or appeal not found.', hi: 'परिषद, सीट, सदस्य, बैठक, निर्णय या अपील नहीं मिली।' },
+  'NP-GOV-0002': { http: 400, level: 'info', en: 'Citizen seats on every oversight council must be at least equal to party seats combined.', hi: 'प्रत्येक निगरानी परिषद में नागरिक सीटें सभी दल सीटों के योग के कम से कम बराबर होनी चाहिए।' },
+  'NP-GOV-0003': { http: 409, level: 'info', en: 'Council decision has not met cross-group quorum across all active seat groups.', hi: 'परिषद निर्णय को सभी सक्रिय समूहों में अंतर-समूह कोरम प्राप्त नहीं हुआ है।' },
+  'NP-GOV-0004': { http: 403, level: 'warn', en: 'Conflict of interest or separation-of-roles rule prevents this council action or appointment.', hi: 'हितों के टकराव या भूमिका-पृथक्करण नियम के कारण यह परिषद कार्रवाई अनुमत नहीं है।' },
+
+  // ---- Public forum, Jan Sunwai, needs and moderation (FORUM) --------------
+  'NP-FORUM-0001': { http: 404, level: 'info', en: 'Forum thread, post, formal question, hearing, or community need not found.', hi: 'मंच सूत्र, पोस्ट, औपचारिक प्रश्न, जन सुनवाई या सामुदायिक आवश्यकता नहीं मिली।' },
+  'NP-FORUM-0002': { http: 403, level: 'warn', en: 'Moderation appeals must be decided by a different moderator than the original decider.', hi: 'मॉडरेशन अपील पर निर्णय मूल निर्णयकर्ता से भिन्न मध्यस्थ द्वारा ही लिया जाना चाहिए।' },
+  'NP-FORUM-0003': { http: 409, level: 'info', en: 'Question already answered, duplicate vote/slot, or hearing capacity reached.', hi: 'प्रश्न का उत्तर पहले ही दिया जा चुका है, या जन सुनवाई की क्षमता पूर्ण हो चुकी है।' },
+  'NP-FORUM-0004': { http: 403, level: 'warn', en: 'Party-tagged forum posts are paused during an active election MCC order.', hi: 'सक्रिय निर्वाचन आचार संहिता के दौरान दल-टैग पोस्ट अस्थायी रूप से रोके गए हैं।' },
+
+  // ---- Bilingual training and certification (LEARN) -------------------------
+  'NP-LEARN-0001': { http: 404, level: 'info', en: 'Training course not found.', hi: 'प्रशिक्षण पाठ्यक्रम नहीं मिला।' },
+
+  // ---- Public works and contractors (WORKS) --------------------------------
+  'NP-WORKS-0001': { http: 404, level: 'info', en: 'Contractor, work contract, inspection, or penalty not found.', hi: 'ठेकेदार, कार्य अनुबंध, निरीक्षण या जुर्माना नहीं मिला।' },
+  'NP-WORKS-0002': { http: 409, level: 'warn', en: 'Contractor is currently debarred and cannot be awarded new work.', hi: 'यह ठेकेदार प्रतिबंधित (डीबार) है और इसे नया कार्य नहीं दिया जा सकता।' },
+  'NP-WORKS-0003': { http: 403, level: 'warn', en: 'Penalty or debarment order requires approval from a second independent officer.', hi: 'जुर्माने या प्रतिबंध आदेश के लिए दूसरे स्वतंत्र अधिकारी की स्वीकृति आवश्यक है।' },
+
+  // ---- Ground-truthing and social audit (GROUND) ---------------------------
+  'NP-GROUND-0001': { http: 404, level: 'info', en: 'Ground audit task, report, or social audit record not found.', hi: 'ग्राउंड ऑडिट कार्य, रिपोर्ट या सामाजिक अंकेक्षण अभिलेख नहीं मिला।' },
+  'NP-GROUND-0002': { http: 409, level: 'info', en: 'An active ground verification verdict has already been submitted for this task.', hi: 'इस कार्य के लिए सक्रिय सत्यापन निर्णय पहले ही दर्ज किया जा चुका है।' },
+  'NP-GROUND-0003': { http: 400, level: 'info', en: 'Ground audit submission window is closed or reporter self-reporting is barred.', hi: 'सत्यापन अवधि समाप्त हो चुकी है या स्व-रिपोर्टिंग वर्जित है।' },
+
+  // ---- Integrity, quarantine and anti-retaliation (INTG) -------------------
+  'NP-INTG-0001': { http: 404, level: 'info', en: 'Integrity cluster, label, quarantine record, or report not found.', hi: 'सत्यनिष्ठा क्लस्टर, लेबल, क्वारंटीन या रिपोर्ट नहीं मिली।' },
+  'NP-INTG-0002': { http: 400, level: 'info', en: 'A FALSE label requires an evidence reference and a closed citizen reply window.', hi: 'FALSE लेबल के लिए साक्ष्य संदर्भ और उत्तर अवधि की समाप्ति आवश्यक है।' },
+  'NP-INTG-0003': { http: 403, level: 'warn', en: 'Integrity label appeals must be decided by an independent reviewer.', hi: 'लेबल अपील पर निर्णय किसी स्वतंत्र समीक्षक द्वारा ही लिया जा सकता है।' },
+
+  // ---- Emergency fast lane (EMERG) -----------------------------------------
+  'NP-EMERG-0001': { http: 404, level: 'info', en: 'Emergency dispatch event not found.', hi: 'आपातकालीन प्रेषण घटना नहीं मिली।' },
+
+  // ---- Whistleblower encrypted dropbox (DROP) ------------------------------
+  'NP-DROP-0001': { http: 404, level: 'info', en: 'Whistleblower dropbox report or receipt secret not found.', hi: 'व्हिसलब्लोअर ड्रॉपबॉक्स रिपोर्ट या रसीद गुप्त कुंजी नहीं मिली।' },
+
+  // ---- Citizen application file tracker (FILES) ----------------------------
+  'NP-FILES-0001': { http: 404, level: 'info', en: 'Tracked application file not found.', hi: 'ट्रैक किया गया आवेदन नहीं मिला।' },
+
+  // ---- Official Vault (VAULT) ----------------------------------------------
+  'NP-VAULT-0001': { http: 404, level: 'info', en: 'Officer vault record or transfer package not found.', hi: 'अधिकारी वॉल्ट अभिलेख या स्थानांतरण पैकेज नहीं मिला।' },
+  'NP-VAULT-0002': { http: 422, level: 'warn', en: 'Vault hash-chain or transfer package Merkle verification failed.', hi: 'वॉल्ट हैश-शृंखला या मर्कल सत्यापन विफल रहा।' },
+
+  // ---- Civic polls and surveys (POLL) --------------------------------------
+  'NP-POLL-0001': { http: 404, level: 'info', en: 'Poll not found.', hi: 'सर्वेक्षण नहीं मिला।' },
+  'NP-POLL-0002': { http: 403, level: 'warn', en: 'Poll cannot be published without neutrality review or while still open.', hi: 'तटस्थता समीक्षा के बिना या खुला रहते सर्वेक्षण परिणाम प्रकाशित नहीं हो सकते।' },
+  'NP-POLL-0003': { http: 409, level: 'info', en: 'Duplicate response nullifier or privacy threshold (k=20) not met.', hi: 'दोहराया गया उत्तर नलीफायर या गोपनीयता सीमा (k=20) पूरी नहीं हुई।' },
+
+  // ---- Public action records and snapshots (PUB) ---------------------------
+  'NP-PUB-0001': { http: 403, level: 'warn', en: 'Public action record publishing is paused during active MCC silence periods.', hi: 'सक्रिय आचार संहिता शांति अवधि के दौरान सार्वजनिक प्रकाशन अस्थायी रूप से रोका गया है।' },
+
+  // ---- Multi-channel gateway & Crisis (CHANNEL / CRISIS) -------------------
+  'NP-CHAN-0001': { http: 404, level: 'info', en: 'Channel session not found.', hi: 'चैनल सत्र नहीं मिला।' },
+  'NP-CRISIS-0001': { http: 404, level: 'info', en: 'Crisis activation or relief transfer not found.', hi: 'आपदा सक्रियण या राहत अंतरण नहीं मिला।' },
+
+  // ---- Business & MSME portal (BIZ) ----------------------------------------
+  'NP-BIZ-0001': { http: 404, level: 'info', en: 'Business or MSME case not found.', hi: 'व्यापार या MSME मामला नहीं मिला।' },
+  'NP-BIZ-0002': { http: 409, level: 'info', en: 'This status change is not allowed for the current business case state.', hi: 'वर्तमान व्यापार मामले की स्थिति में यह परिवर्तन अनुमत नहीं है।' },
+  'NP-BIZ-0003': { http: 502, level: 'warn', en: 'India Post PIN code lookup failed or returned no post offices.', hi: 'इंडिया पोस्ट पिन कोड खोज विफल रही या कोई डाकघर नहीं मिला।' },
+  'NP-BIZ-0004': { http: 403, level: 'info', en: 'Only the business filer may submit clarification or confirm closure.', hi: 'केवल दर्ज करने वाला व्यवसाय ही स्पष्टीकरण दे या समापन की पुष्टि कर सकता है।' },
+
+  // ---- BNS 2023 Crime & Judiciary portal (CRIME / JUD) ----------------------
+  'NP-CRIME-0001': { http: 404, level: 'info', en: 'Crime or suspicious activity report not found.', hi: 'अपराध या संदिग्ध गतिविधि रिपोर्ट नहीं मिली।' },
+  'NP-CRIME-0002': { http: 409, level: 'info', en: 'This status change is not allowed for the current crime report state.', hi: 'वर्तमान रिपोर्ट स्थिति में यह परिवर्तन अनुमत नहीं है।' },
+  'NP-JUD-0001': { http: 404, level: 'info', en: 'Court or legal aid request not found.', hi: 'न्यायालय या विधिक सहायता अनुरोध नहीं मिला।' },
+
+  // ---- Policy Simulator & LEGO Dependencies (SIM) ---------------------------
+  'NP-SIM-0001': { http: 400, level: 'info', en: 'Simulation payload or target configuration is invalid.', hi: 'सिमुलेशन पेलोड या लक्ष्य कॉन्फ़िगरेशन अमान्य है।' },
+  'NP-SIM-0002': { http: 404, level: 'info', en: 'Simulation scenario not found.', hi: 'सिमुलेशन परिदृश्य नहीं मिला।' },
+  'NP-SIM-0003': { http: 409, level: 'warn', en: 'Simulation or configuration change conflicts with parent mandate or module dependencies.', hi: 'सिमुलेशन या कॉन्फ़िगरेशन परिवर्तन अभिभावक आदेश या मॉड्यूल निर्भरताओं से टकराता है।' },
+
+  // ---- Retention & Disposal Governance (RET) -------------------------------
+  'NP-RET-0001': { http: 409, level: 'warn', en: 'Legal hold or active preservation order blocks disposal of this record.', hi: 'विधिक होल्ड या संरक्षण आदेश के कारण इस अभिलेख का निपटान अवरुद्ध है।' },
+  'NP-RET-0002': { http: 403, level: 'warn', en: 'Disposal requires an independent approver (separation of duties).', hi: 'निपटान के लिए एक स्वतंत्र अनुमोदक आवश्यक है (कर्तव्यों का पृथक्करण)।' },
+  'NP-RET-0003': { http: 404, level: 'info', en: 'Retention item or disposal request not found.', hi: 'धारण अभिलेख या निपटान अनुरोध नहीं मिला।' },
+
+  // ---- Officer & Vacancy Management (OFF / VAC) -----------------------------
+  'NP-OFF-0001': { http: 404, level: 'info', en: 'Officer profile or posting record not found.', hi: 'अधिकारी प्रोफ़ाइल या पदस्थापन अभिलेख नहीं मिला।' },
+  'NP-OFF-0002': { http: 409, level: 'info', en: 'Duplicate employee code or cyclic reporting officer hierarchy detected.', hi: 'डुप्लिकेट कर्मचारी कोड या चक्रीय रिपोर्टिंग अधिकारी पदानुक्रम पाया गया।' },
+  'NP-VAC-0001': { http: 404, level: 'info', en: 'Vacancy notification record not found.', hi: 'रिक्ति अधिसूचना अभिलेख नहीं मिला।' },
+  'NP-VAC-0002': { http: 400, level: 'info', en: 'Advertised vacancies cannot exceed sanctioned strength, or closing date is invalid.', hi: 'विज्ञापित रिक्तियाँ स्वीकृत पदों से अधिक नहीं हो सकतीं, या अंतिम तिथि अमान्य है।' },
+
+  // ---- Civic Oversight Councils (COC) --------------------------------------
+  'NP-COC-0001': { http: 409, level: 'warn', en: 'Council decisions cannot be marked valid until mandatory quorum is achieved.', hi: 'अनिवार्य कोरम पूरा होने तक परिषद के निर्णय वैध नहीं माने जा सकते।' },
+  'NP-COC-0002': { http: 404, level: 'info', en: 'Council member, meeting, attendance, or decision action record not found.', hi: 'परिषद सदस्य, बैठक, उपस्थिति या निर्णय कार्यवाही अभिलेख नहीं मिला।' },
+  'NP-COC-0003': { http: 403, level: 'warn', en: 'Vote records are immutable and can only be amended through an authorised correction record.', hi: 'मतदान अभिलेख अपरिवर्तनीय हैं और केवल अधिकृत सुधार प्रविष्टि द्वारा संशोधित किए जा सकते हैं।' },
+
+  // ---- Jansunwai Date/Time Scheduling (JAN) --------------------------------
+  'NP-JAN-0001': { http: 400, level: 'info', en: 'Selected hearing date or time slot is in the past or invalid.', hi: 'चयनित जनसुनवाई तिथि या समय स्लॉट अतीत में है या अमान्य है।' },
+  'NP-JAN-0002': { http: 409, level: 'info', en: 'Selected hearing slot or presiding officer is already booked at that time.', hi: 'चयनित जनसुनवाई स्लॉट या पीठासीन अधिकारी उस समय पहले से आरक्षित हैं।' },
+
+  // ---- Just-In-Time (JIT) Emergency Access ---------------------------------
+  'NP-JIT-0001': { http: 400, level: 'info', en: 'Reason, business justification, scope, and expiry duration are mandatory for JIT access.', hi: 'JIT पहुँच के लिए कारण, व्यावसायिक औचित्य, क्षेत्र और अवधि अनिवार्य हैं।' },
+  'NP-JIT-0002': { http: 403, level: 'warn', en: 'Requesters cannot approve their own elevated or break-glass access request.', hi: 'अनुरोधकर्ता स्वयं के उच्चाधिकार या ब्रेक-ग्लास अनुरोध को स्वीकृत नहीं कर सकते।' },
+  'NP-JIT-0003': { http: 404, level: 'info', en: 'JIT access request not found or already expired.', hi: 'JIT पहुँच अनुरोध नहीं मिला या पहले ही समाप्त हो चुका है।' },
+
+  // ---- Master Data Management, Workflows & Forms (MDM / WFE / FRM) ---------
+  'NP-MDM-0001': { http: 409, level: 'info', en: 'Duplicate master data record detected; reference or merge the canonical record instead.', hi: 'डुप्लिकेट मास्टर डेटा अभिलेख पाया गया; कृपया मानक अभिलेख संदर्भित या विलय करें।' },
+  'NP-MDM-0002': { http: 404, level: 'info', en: 'Master data record not found.', hi: 'मास्टर डेटा अभिलेख नहीं मिला।' },
+  'NP-WFE-0001': { http: 400, level: 'info', en: 'Workflow validation failed (cycles, unreachable states, or missing approvals/completions).', hi: 'वर्कफ़्लो सत्यापन विफल रहा (चक्र, अप्राप्य स्थितियाँ, या अनुपस्थित अनुमोदन/पूर्णता)।' },
+  'NP-WFE-0002': { http: 404, level: 'info', en: 'Workflow definition or instance not found.', hi: 'वर्कफ़्लो परिभाषा या उदाहरण नहीं मिला।' },
+  'NP-FRM-0001': { http: 400, level: 'info', en: 'Dynamic form definition or field validation rules are invalid.', hi: 'डायनामिक फ़ॉर्म परिभाषा या फ़ील्ड सत्यापन नियम अमान्य हैं।' },
+  'NP-FRM-0002': { http: 404, level: 'info', en: 'Form definition or version not found.', hi: 'फ़ॉर्म परिभाषा या संस्करण नहीं मिला।' },
+
+  // ---- AI Architecture Discovery & Analytics (ARCH / ANA) ------------------
+  'NP-ARCH-0001': { http: 404, level: 'info', en: 'Architecture diagram or change plan not found.', hi: 'आर्किटेक्चर आरेख या परिवर्तन योजना नहीं मिली।' },
+  'NP-ARCH-0002': { http: 409, level: 'warn', en: 'Architecture change plan requires technical, business, and security approvals before deployment.', hi: 'तैनाती से पहले तकनीकी, व्यावसायिक और सुरक्षा अनुमोदन आवश्यक हैं।' },
+  'NP-ANA-0001': { http: 400, level: 'info', en: 'Analytics filter window or export format is invalid.', hi: 'विश्लेषण फ़िल्टर अवधि या निर्यात प्रारूप अमान्य है।' },
+
   // ---- Client-side (CLIENT) — reported by the web app ---------------------
   'NP-CLIENT-0001': { http: 0, level: 'warn', en: 'The server could not be reached. Check your connection.', hi: 'सर्वर से संपर्क नहीं हो सका। कनेक्शन जाँचें।' },
   'NP-CLIENT-0002': { http: 0, level: 'error', en: 'Something went wrong on this page.', hi: 'इस पृष्ठ पर कुछ गड़बड़ हुई।' },
@@ -247,6 +395,78 @@ export const ERRORS = {
 /** Union of all known error codes. */
 export type ErrorCode = keyof typeof ERRORS;
 
+const CATEGORY_METADATA: Record<string, { category: string; module: string; action: string }> = {
+  CFG: { category: 'CFG', module: 'Platform Boot', action: 'Verify server environment variables and manifests.' },
+  DB: { category: 'DATA', module: 'Database Layer', action: 'Retry operation or inspect PostgreSQL health and constraints.' },
+  HTTP: { category: 'API', module: 'HTTP Gateway', action: 'Verify request method, Content-Type, and JSON body size.' },
+  VAL: { category: 'VAL', module: 'Schema Validation', action: 'Correct highlighted input fields and resubmit.' },
+  AUTH: { category: 'AUTH', module: 'Authentication', action: 'Verify credentials, lockout window, or sign in again.' },
+  MFA: { category: 'AUTH', module: 'Multi-Factor Auth', action: 'Ensure authenticator clock is synced and enter a valid 6-digit TOTP.' },
+  SESS: { category: 'AUTH', module: 'Session Management', action: 'Re-authenticate to obtain a fresh session.' },
+  CSRF: { category: 'AUTHZ', module: 'CSRF Protection', action: 'Reload the page and retry from an authorized origin.' },
+  RATE: { category: 'API', module: 'Rate Limiter', action: 'Wait until the throttle window resets before retrying.' },
+  POL: { category: 'AUTHZ', module: 'RBAC/ABAC Policy Engine', action: 'Request access within your authorized jurisdiction or wait for module activation.' },
+  SCOPE: { category: 'VAL', module: 'Administrative Hierarchy', action: 'Choose a valid Nation/State/UT/District/City/Block/Village node.' },
+  CR: { category: 'WF', module: 'Quorum Change Requests', action: 'Review pending quorum conflicts, payload schema, and peer approvals.' },
+  KILL: { category: 'CFG', module: 'Kill Switches', action: 'Check module dependency requirements and 24h ceiling.' },
+  USER: { category: 'AUTHZ', module: 'User & Access Admin', action: 'Verify separation of duties and quorum requirements for sensitive roles.' },
+  REG: { category: 'MDM', module: 'Offices, Posts & Services', action: 'Resolve active child posts/services or duplicate codes before retiring.' },
+  CLASS: { category: 'MDM', module: 'Classifications', action: 'Select valid active classification axes and values.' },
+  ORG: { category: 'MDM', module: 'Organisational Directory', action: 'Resolve active child units or parent jurisdiction scope.' },
+  SIM: { category: 'POL', module: 'Policy Simulator', action: 'Select a switchable module/feature/realm and resolve mandate conflicts.' },
+  RET: { category: 'RET', module: 'Records Retention', action: 'Clear active legal holds and obtain independent disposal approval.' },
+  OFF: { category: 'OFF', module: 'Officer Management', action: 'Check employee ID uniqueness and non-cyclic reporting hierarchy.' },
+  VAC: { category: 'VAC', module: 'Vacancy Management', action: 'Ensure advertised count <= sanctioned posts and closing date is valid.' },
+  COC: { category: 'COC', module: 'Civic Oversight Councils', action: 'Confirm meeting quorum before validating or voting on decisions.' },
+  JAN: { category: 'JAN', module: 'Jansunwai Scheduling', action: 'Choose a future available date/time slot without officer conflicts.' },
+  JIT: { category: 'AUTHZ', module: 'JIT & Break-Glass Access', action: 'Provide business justification and route to an independent approver.' },
+  MDM: { category: 'MDM', module: 'Master Data Engine', action: 'Reference or merge existing canonical master records.' },
+  WFE: { category: 'WF', module: 'Workflow Engine', action: 'Eliminate cycles/unreachable states and ensure every branch reaches completion.' },
+  FRM: { category: 'CFG', module: 'Form Builder', action: 'Fix invalid field types, conditional references, or validation bounds.' },
+  ARCH: { category: 'SYS', module: 'AI Architecture Engine', action: 'Complete technical, business, and security approvals before deploying.' },
+  ANA: { category: 'ANA', module: 'BI & Analytics', action: 'Use a valid date window and supported export format (CSV/XLSX/PDF/JSON).' },
+  FILES: { category: 'FILE', module: 'Document & File Tracker', action: 'Check file ID, MIME type, size limit, and clean AV status.' },
+  MEDIA: { category: 'FILE', module: 'Media Vault', action: 'Upload a permitted image/video/audio/PDF within size and scan rules.' },
+  AUDIT: { category: 'SYS', module: 'Immutable Audit Ledger', action: 'Contact Security Audit Admin immediately; integrity verification failed.' },
+  CLIENT: { category: 'API', module: 'Web Client', action: 'Check network connectivity and retry.' },
+  INT: { category: 'SYS', module: 'System Core', action: 'Share requestId with platform support to inspect structured logs.' }
+};
+
+/** Structured error registry entry including classification, remediation, and user action guidance. */
+export interface RichErrorSpec extends ErrorSpec {
+  code: ErrorCode;
+  category: string;
+  severity: ErrorLevel;
+  affectedModule: string;
+  recommendedAction: string;
+  userActionRequired: boolean;
+}
+
+/** Returns enriched metadata for an NP-* error code without mutating the compact ERRORS map. */
+export function describeError(code: ErrorCode): RichErrorSpec {
+  const spec = ERRORS[code];
+  const area = code.split('-')[1] ?? 'INT';
+  const meta = CATEGORY_METADATA[area] ?? {
+    category: area,
+    module: area,
+    action: 'Review request inputs, permissions, or system logs using requestId.'
+  };
+  return {
+    ...spec,
+    code,
+    category: meta.category,
+    severity: spec.level,
+    affectedModule: meta.module,
+    recommendedAction: meta.action,
+    userActionRequired: spec.http >= 400 && spec.http < 500
+  };
+}
+
+/** Full structured error code catalogue sorted by code. */
+export function listErrorCatalog(): RichErrorSpec[] {
+  return (Object.keys(ERRORS) as ErrorCode[]).sort().map(describeError);
+}
+
 /** Shape of every error response body returned by the API. */
 export interface ApiErrorBody {
   error: {
@@ -254,6 +474,8 @@ export interface ApiErrorBody {
     message: string;
     /** Correlates the response with server log lines. */
     requestId?: string;
+    /** Safe actionable guidance for end users. */
+    guidance?: string;
     /** Field-level validation problems, when code is NP-VAL-0001. */
     fields?: { path: string; message: string }[];
   };

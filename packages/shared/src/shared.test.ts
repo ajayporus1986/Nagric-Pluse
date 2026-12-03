@@ -1,8 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ACTIONS,
+  ERRORS,
+  REALMS,
   ROLES,
+  SCOPE_LEVELS,
+  SWITCHABLE_REALMS,
+  decisionRank,
   getRole,
+  isAllowed,
   isAncestorOrSelf,
+  isErrorCode,
   mostPermissive,
   negotiateLocale,
   strictest,
@@ -100,5 +108,50 @@ describe('locale negotiation', () => {
   it('honours quality values', () => {
     expect(negotiateLocale('en-IN;q=0.9,hi;q=0.8')).toBe('en');
     expect(negotiateLocale('hi-IN,en;q=0.5')).toBe('hi');
+  });
+});
+
+describe('Phase 6–10 roles, decisions, scope & error registry', () => {
+  it('validates every role level and marks Phase 7–9 oversight/election roles sensitive', () => {
+    const validLevels = new Set<string>(SCOPE_LEVELS);
+    const validRealms = new Set<string>(REALMS);
+    for (const r of ROLES) {
+      expect(validRealms.has(r.realm)).toBe(true);
+      for (const l of r.levels) expect(validLevels.has(l)).toBe(true);
+    }
+    for (const code of ['ELECTION_OFFICER', 'ELECTION_APPROVER', 'INTEGRITY_REVIEWER', 'MODERATOR', 'POLL_REVIEWER', 'COUNCIL_MEMBER', 'OBSERVER']) {
+      const role = getRole(code);
+      expect(role?.staff).toBe(true);
+      expect(role?.sensitive).toBe(true);
+    }
+    expect(getRole('UNKNOWN_ROLE_CODE')).toBeUndefined();
+    expect(SWITCHABLE_REALMS).toContain('PARTY');
+    expect(SWITCHABLE_REALMS).toContain('OBSERVER');
+  });
+
+  it('decisionRank and isAllowed match lattice order', () => {
+    expect(ACTIONS).toEqual(['view', 'create', 'update', 'delete', 'approve', 'export', 'special']);
+    expect(decisionRank('ALLOW')).toBeGreaterThan(decisionRank('BLOCK'));
+    expect(isAllowed('ALLOW')).toBe(true);
+    expect(isAllowed('ALLOW_AUDITED')).toBe(true);
+    expect(isAllowed('LIMIT')).toBe(true);
+    expect(isAllowed('BLOCK')).toBe(false);
+  });
+
+  it('rejects duplicate features, self-requires, and default-off invariants', () => {
+    expect(() => validateManifestSet([mod('alpha', { features: [feat('alpha.x'), feat('alpha.x')] })])).toThrow();
+    expect(() => validateManifestSet([mod('alpha', { requires: ['alpha'] })])).toThrow();
+    expect(() => validateManifestSet([mod('alpha', { invariant: true, defaultEnabled: false })])).toThrow();
+  });
+
+  it('validates Phase 6–10 error codes, HTTP statuses, and bilingual messages', () => {
+    for (const code of ['NP-AGG-0001', 'NP-MOVER-0003', 'NP-MCC-0003', 'NP-GOV-0002', 'NP-FORUM-0004', 'NP-WORKS-0003', 'NP-GROUND-0003', 'NP-INTG-0002', 'NP-DROP-0001', 'NP-VAULT-0002', 'NP-POLL-0003', 'NP-PUB-0001', 'NP-CHAN-0001', 'NP-CRISIS-0001'] as const) {
+      expect(isErrorCode(code)).toBe(true);
+      const spec = ERRORS[code];
+      expect(spec.http).toBeGreaterThanOrEqual(400);
+      expect(spec.en.length).toBeGreaterThan(5);
+      expect(spec.hi.length).toBeGreaterThan(5);
+    }
+    expect(isErrorCode('NP-FAKE-9999')).toBe(false);
   });
 });

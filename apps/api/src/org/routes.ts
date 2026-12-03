@@ -33,12 +33,14 @@ const entityCreateBody = z
     kind: kindCode,
     nameEn: localizedName(300),
     nameHi: localizedName(300),
-    parentEntityId: z.string().uuid().optional(),
+    parentEntityId: z.string().uuid().nullable().optional(),
     contactEn: z.string().trim().max(500).optional(),
-    contactHi: z.string().trim().max(500).optional()
+    contactHi: z.string().trim().max(500).optional(),
+    canonicalCode: z.string().trim().regex(/^[A-Z0-9_]{2,40}$/).optional(),
+    entityLevel: z.enum(['CENTRAL', 'STATE', 'DISTRICT', 'LOCAL']).optional()
   })
   .strict();
-const entityUpdateBody = entityCreateBody.omit({ nodeId: true }).partial().extend({ active: z.boolean().optional() }).strict();
+const entityUpdateBody = entityCreateBody.omit({ nodeId: true }).partial().strict();
 
 export function registerOrgRoutes(app: App, deps: AppDeps): void {
   const { pools, policy } = deps;
@@ -49,10 +51,18 @@ export function registerOrgRoutes(app: App, deps: AppDeps): void {
     if (!r.rowCount) throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'kind', message: `unknown org entity kind ${kind}` }] });
   }
 
-  /** Node (and active parent-chain validity) of an existing entity (404 if unknown or retired). */
+  /** Node of an existing active entity (404 if unknown or retired). */
   async function entityNodeParam(req: FastifyRequest): Promise<string> {
     const { id } = req.params as { id: string };
     const r = await query<{ node_id: string }>(pools.org, 'SELECT node_id FROM org.entities WHERE id = $1 AND active', [id]);
+    if (!r.rows[0]) throw new AppError('NP-ORG-0001', { id });
+    return r.rows[0].node_id;
+  }
+
+  /** Node of any entity (active, inactive, or archived) for restore/audit lookups. */
+  async function anyEntityNodeParam(req: FastifyRequest): Promise<string> {
+    const { id } = req.params as { id: string };
+    const r = await query<{ node_id: string }>(pools.org, 'SELECT node_id FROM org.entities WHERE id = $1', [id]);
     if (!r.rows[0]) throw new AppError('NP-ORG-0001', { id });
     return r.rows[0].node_id;
   }
@@ -61,23 +71,27 @@ export function registerOrgRoutes(app: App, deps: AppDeps): void {
     '/api/v1/org/entities',
     {
       config: { access: { kind: 'feature', feature: 'org.directory', action: 'view', node: (req) => (req.query as { nodeId: string }).nodeId } },
-      schema: { querystring: z.object({ nodeId: nodeIdField }).strict() }
+      schema: { querystring: z.object({ nodeId: nodeIdField, includeInactive: z.enum(['true', 'false']).optional() }).strict() }
     },
     async (req) => {
       const subtree = policy.subtree(req.query.nodeId, 5000);
+      const includeInactive = req.query.includeInactive === 'true';
       const { rows } = await query<{
         id: string; node_id: string; kind: string; name_en: string; name_hi: string; parent_entity_id: string | null;
-        contact_en: string | null; contact_hi: string | null; active: boolean;
+        contact_en: string | null; contact_hi: string | null; canonical_code: string | null; entity_level: string; active: boolean; archived_at: string | null;
       }>(
         pools.org,
-        `SELECT id, node_id, kind, name_en, name_hi, parent_entity_id, contact_en, contact_hi, active
-           FROM org.entities WHERE node_id = ANY($1::text[]) AND active ORDER BY name_en LIMIT 2000`,
-        [subtree]
+        `SELECT id, node_id, kind, name_en, name_hi, parent_entity_id, contact_en, contact_hi, canonical_code, entity_level, active, archived_at
+           FROM org.entities
+          WHERE node_id = ANY($1::text[])
+            AND ($2::boolean OR (active AND archived_at IS NULL))
+          ORDER BY name_en LIMIT 2000`,
+        [subtree, includeInactive]
       );
       return {
         entities: rows.map((r) => ({
           id: r.id, nodeId: r.node_id, kind: r.kind, nameEn: r.name_en, nameHi: r.name_hi, parentEntityId: r.parent_entity_id,
-          contactEn: r.contact_en, contactHi: r.contact_hi, active: r.active
+          contactEn: r.contact_en, contactHi: r.contact_hi, canonicalCode: r.canonical_code, entityLevel: r.entity_level, active: r.active, archivedAt: r.archived_at
         }))
       };
     }
@@ -100,14 +114,18 @@ export function registerOrgRoutes(app: App, deps: AppDeps): void {
           if (!parentPath.every((seg, i) => childPath[i] === seg)) throw new AppError('NP-ORG-0003', { nodeId: b.nodeId, parentNodeId: p.rows[0].node_id });
         }
         const r = await c.query<{ id: string }>(
-          `INSERT INTO org.entities (node_id, kind, name_en, name_hi, parent_entity_id, contact_en, contact_hi, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
-          [b.nodeId, b.kind, b.nameEn, b.nameHi, b.parentEntityId ?? null, b.contactEn ?? null, b.contactHi ?? null, auth.userId]
+          `INSERT INTO org.entities (node_id, kind, name_en, name_hi, parent_entity_id, contact_en, contact_hi, canonical_code, entity_level, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
+          [
+            b.nodeId, b.kind, b.nameEn, b.nameHi, b.parentEntityId ?? null,
+            b.contactEn ?? null, b.contactHi ?? null, b.canonicalCode ?? null, b.entityLevel ?? 'DISTRICT', auth.userId
+          ]
         );
         const newId = r.rows[0]!.id;
         await writeAudit(c, 'org', {
           action: 'org.entity.created', actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'org.directory', ip: req.ip,
-          scopePath: policy.pathOf(b.nodeId).join('.'), targetType: 'entity', targetId: newId, decision: req.decision?.decision ?? null, detail: { kind: b.kind, nameEn: b.nameEn }
+          scopePath: policy.pathOf(b.nodeId).join('.'), targetType: 'entity', targetId: newId, decision: req.decision?.decision ?? null,
+          detail: { kind: b.kind, nameEn: b.nameEn, canonicalCode: b.canonicalCode ?? null, entityLevel: b.entityLevel ?? 'DISTRICT' }
         });
         return newId;
       });
@@ -124,13 +142,50 @@ export function registerOrgRoutes(app: App, deps: AppDeps): void {
       const b = req.body;
       if (b.kind) await assertKnownKind(b.kind);
       await withTx(pools.org, async (c) => {
+        const cur = await c.query<{ node_id: string }>('SELECT node_id FROM org.entities WHERE id = $1 AND active FOR UPDATE', [req.params.id]);
+        if (!cur.rows[0]) throw new AppError('NP-ORG-0001', { id: req.params.id });
+        if (b.parentEntityId) {
+          if (b.parentEntityId === req.params.id) {
+            throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'parentEntityId', message: 'entity cannot be its own parent' }] });
+          }
+          const childPath = policy.pathOf(cur.rows[0].node_id);
+          let walkId: string | null = b.parentEntityId;
+          const visited = new Set<string>();
+          let depth = 0;
+          while (walkId && depth < 50) {
+            if (walkId === req.params.id) {
+              throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'parentEntityId', message: 'parentEntityId creates a cycle' }] });
+            }
+            if (visited.has(walkId)) break;
+            visited.add(walkId);
+            const p: { rows: { node_id: string; parent_entity_id: string | null }[] } = await c.query<{ node_id: string; parent_entity_id: string | null }>(
+              'SELECT node_id, parent_entity_id FROM org.entities WHERE id = $1 AND active',
+              [walkId]
+            );
+            if (!p.rows[0]) {
+              if (depth === 0) throw new AppError('NP-ORG-0001', { id: b.parentEntityId });
+              break;
+            }
+            if (depth === 0) {
+              const parentPath = policy.pathOf(p.rows[0].node_id);
+              if (!parentPath.every((seg, i) => childPath[i] === seg)) {
+                throw new AppError('NP-ORG-0003', { nodeId: cur.rows[0].node_id, parentNodeId: p.rows[0].node_id });
+              }
+            }
+            walkId = p.rows[0].parent_entity_id;
+            depth++;
+          }
+        }
+        const clearParent = Object.prototype.hasOwnProperty.call(b, 'parentEntityId') && b.parentEntityId === null;
         const r = await c.query(
           `UPDATE org.entities SET
              kind = coalesce($2, kind), name_en = coalesce($3, name_en), name_hi = coalesce($4, name_hi),
-             parent_entity_id = coalesce($5, parent_entity_id), contact_en = coalesce($6, contact_en), contact_hi = coalesce($7, contact_hi),
-             active = coalesce($8, active), updated_at = now()
+             parent_entity_id = CASE WHEN $10 THEN NULL ELSE coalesce($5, parent_entity_id) END,
+             contact_en = coalesce($6, contact_en), contact_hi = coalesce($7, contact_hi),
+             canonical_code = coalesce($8, canonical_code), entity_level = coalesce($9, entity_level),
+             updated_at = now()
            WHERE id = $1 AND active RETURNING node_id`,
-          [req.params.id, b.kind, b.nameEn, b.nameHi, b.parentEntityId, b.contactEn, b.contactHi, b.active]
+          [req.params.id, b.kind, b.nameEn, b.nameHi, b.parentEntityId, b.contactEn, b.contactHi, b.canonicalCode, b.entityLevel, clearParent]
         );
         if (!r.rows[0]) throw new AppError('NP-ORG-0001', { id: req.params.id });
         await writeAudit(c, 'org', {
@@ -154,6 +209,24 @@ export function registerOrgRoutes(app: App, deps: AppDeps): void {
         if (!r.rows[0]) throw new AppError('NP-ORG-0001', { id: req.params.id });
         await writeAudit(c, 'org', {
           action: 'org.entity.retired', actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'org.directory', ip: req.ip,
+          scopePath: policy.pathOf(r.rows[0].node_id).join('.'), targetType: 'entity', targetId: req.params.id, decision: req.decision?.decision ?? null
+        });
+      });
+      return { ok: true };
+    }
+  );
+
+  /** Reactivates a deactivated or archived organisational entity with audit logging. */
+  app.post(
+    '/api/v1/org/entities/:id/restore',
+    { config: { access: { kind: 'feature', feature: 'org.directory', action: 'update', node: anyEntityNodeParam } }, schema: { params: uuidParam } },
+    async (req) => {
+      const auth = authOf(req);
+      await withTx(pools.org, async (c) => {
+        const r = await c.query<{ node_id: string }>('UPDATE org.entities SET active = true, archived_at = NULL, updated_at = now() WHERE id = $1 RETURNING node_id', [req.params.id]);
+        if (!r.rows[0]) throw new AppError('NP-ORG-0001', { id: req.params.id });
+        await writeAudit(c, 'org', {
+          action: 'org.entity.restored', actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'org.directory', ip: req.ip,
           scopePath: policy.pathOf(r.rows[0].node_id).join('.'), targetType: 'entity', targetId: req.params.id, decision: req.decision?.decision ?? null
         });
       });

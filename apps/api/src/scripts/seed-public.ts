@@ -1,0 +1,273 @@
+/**
+ * Idempotent baseline public directory seed (ministries, departments,
+ * statutory authorities, notified services, and public offices) for local
+ * trial & demo pods. Safe to re-run repeatedly without overwriting admin edits.
+ */
+import pg from 'pg';
+import { buildAllIndiaScopeNodes } from './india-geo-part2.js';
+import { ALL_COURTS, ALL_ENTITIES, ALL_SERVICES } from './india-ministries-services.js';
+import { seedSampleAll } from './seed-sample-all.js';
+
+const ENTITIES = ALL_ENTITIES;
+const SERVICES = ALL_SERVICES;
+
+async function main(): Promise<void> {
+  const url = process.env.MIGRATION_DATABASE_URL ?? process.env.DATABASE_URL;
+  if (!url) throw new Error('DATABASE_URL or MIGRATION_DATABASE_URL is required');
+  const db = new pg.Client({ connectionString: url, application_name: 'np-seed-public' });
+  await db.connect();
+  try {
+    const { rows: nodes } = await db.query<{ id: string }>('SELECT id FROM platform.scope_nodes');
+    const haveNodes = new Set(nodes.map((n) => n.id));
+    if (!haveNodes.has('D144')) {
+      console.log('seed-public: D144 not present yet, skipping');
+      return;
+    }
+
+    // 1. Ensure all 36 States/UTs, all 780+ Districts, Metro Municipal Bodies, Wards,
+    //    Tehsils, Blocks & Gram Panchayats exist under IN.
+    const extraNodes = buildAllIndiaScopeNodes(haveNodes);
+    for (const n of extraNodes) {
+      await db.query(
+        `INSERT INTO platform.scope_nodes (id, parent_id, level, lgd_code, name_en, name_hi)
+         VALUES ($1, $2, $3, NULL, $4, $5)
+         ON CONFLICT (id) DO NOTHING`,
+        [n.id, n.parentId, n.level, n.nameEn, n.nameHi]
+      );
+      haveNodes.add(n.id);
+    }
+
+    // 2. Register extended orgEntityKind values cleanly in classification_values.
+    await db.query(
+      `INSERT INTO platform.classification_values (axis_code, code, name_en, name_hi)
+       VALUES
+         ('orgEntityKind', 'TAX_REVENUE', 'Tax & Revenue Department', 'कर एवं राजस्व विभाग'),
+         ('orgEntityKind', 'MUNICIPAL_BODY', 'Municipal Corporation / ULB', 'नगर निगम / शहरी निकाय'),
+         ('orgEntityKind', 'PANCHAYAT_BODY', 'Panchayati Raj / Rural Body', 'पंचायती राज / ग्राम पंचायत'),
+         ('orgEntityKind', 'LAW_ENFORCEMENT', 'Police & Law Enforcement', 'पुलिस एवं कानून प्रवर्तन')
+       ON CONFLICT (axis_code, code) DO NOTHING`
+    );
+
+    const { rows: uRows } = await db.query<{ id: string }>('SELECT id FROM iam.users LIMIT 1');
+    const createdBy = uRows[0]?.id ?? '00000000-0000-4000-8000-000000000000';
+
+    const entityIds = new Map<string, string>();
+    for (const e of ENTITIES) {
+      if (!haveNodes.has(e.nodeId)) continue;
+      const existing = await db.query<{ id: string }>(
+        'SELECT id FROM org.entities WHERE canonical_code = $1',
+        [e.canonicalCode]
+      );
+      if (existing.rows[0]) {
+        entityIds.set(e.canonicalCode, existing.rows[0].id);
+        continue;
+      }
+      const ins = await db.query<{ id: string }>(
+        `INSERT INTO org.entities
+           (node_id, kind, entity_level, canonical_code, name_en, name_hi, contact_en, contact_hi, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+         ON CONFLICT (canonical_code) WHERE canonical_code IS NOT NULL DO NOTHING
+         RETURNING id`,
+        [e.nodeId, e.kind, e.entityLevel, e.canonicalCode, e.nameEn, e.nameHi, e.contactEn, e.contactHi, createdBy]
+      );
+      if (ins.rows[0]) entityIds.set(e.canonicalCode, ins.rows[0].id);
+    }
+
+    for (const s of SERVICES) {
+      if (!haveNodes.has(s.nodeId)) continue;
+      await db.query(
+        `INSERT INTO registry.services
+           (node_id, code, name_en, name_hi, department_en, department_hi, sla_days, entity_id, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+         ON CONFLICT (node_id, code) DO NOTHING`,
+        [s.nodeId, s.code, s.nameEn, s.nameHi, s.departmentEn, s.departmentHi, s.slaDays, entityIds.get(s.canonicalCode) ?? null, createdBy]
+      );
+    }
+
+    // Seed sample public offices if none exist yet for D144
+    const officeCheck = await db.query('SELECT 1 FROM registry.offices WHERE node_id = $1 LIMIT 1', ['D144']);
+    if (!officeCheck.rowCount) {
+      await db.query(
+        `INSERT INTO registry.offices (node_id, name_en, name_hi, department_en, department_hi, address_en, address_hi, created_by)
+         VALUES
+           ('D144', 'Collectorate Public Grievance Cell', 'कलेक्ट्रेट जन शिकायत प्रकोष्ठ', 'District Collectorate & Revenue Department', 'जिलाधिकारी एवं राजस्व विभाग', 'Collectorate Complex, Surajpur, Greater Noida', 'कलेक्ट्रेट परिसर, सूरजपुर, ग्रेटर नोएडा', $1),
+           ('D144', 'Jal Nigam Consumer Desk', 'जल निगम उपभोक्ता केंद्र', 'Jal Nigam & Water Supply Department', 'जल निगम एवं पेयजल आपूर्ति विभाग', 'Sector 19, Noida', 'सेक्टर 19, नोएडा', $1)`,
+        [createdBy]
+      );
+    }
+
+    // Seed sample Public Works, Ground-Audit Verification Tasks, Hearings, Promises & Action Records when empty
+    const workCheck = await db.query('SELECT 1 FROM works.contracts WHERE node_id = $1 LIMIT 1', ['D144']);
+    if (!workCheck.rowCount) {
+      const ctr = await db.query<{ id: string }>(
+        `INSERT INTO works.contractors (legal_name, grade, created_by) VALUES ('GBN Civic Infra Works Pvt Ltd', 'CLASS_A', $1) RETURNING id`,
+        [createdBy]
+      );
+      const cid = ctr.rows[0]!.id;
+      const w1 = await db.query<{ id: string }>(
+        `INSERT INTO works.contracts (contract_number, title_en, title_hi, entity_id, node_id, contractor_id, value_inr, awarded_on, dlp_months, fund_source, site_lat, site_lng, source_ref, status)
+         VALUES ('PWD-D144-2026-01', 'Surajpur–Dadri Link Road Resurfacing & Storm Drain', 'सूरजपुर-दादरी संपर्क मार्ग एवं बरसाती नाला निर्माण', $1, 'D144', $2, 4850000, '2026-09-15', 24, 'State Urban Infra Fund', 28.5172, 77.4981, 'Work Order #PWD/2026/114', 'IN_PROGRESS')
+         ON CONFLICT (contract_number) DO NOTHING RETURNING id`,
+        [entityIds.get('D144_PWD') ?? null, cid]
+      );
+      const w2 = await db.query<{ id: string }>(
+        `INSERT INTO works.contracts (contract_number, title_en, title_hi, entity_id, node_id, contractor_id, value_inr, awarded_on, completed_on, dlp_months, fund_source, site_lat, site_lng, source_ref, status)
+         VALUES ('JAL-D144-2026-02', 'Drinking Water Pipeline Rehabilitation — Ward & Block Sectors', 'पेयजल पाइपलाइन सुदृढ़ीकरण कार्य — दादरी व सेक्टर क्षेत्र', $1, 'D144', $2, 2940000, '2026-06-01', '2026-10-20', 18, 'AMRUT 2.0', 28.5535, 77.5542, 'Work Order #JN/2026/089', 'COMPLETED')
+         ON CONFLICT (contract_number) DO NOTHING RETURNING id`,
+        [entityIds.get('D144_WATER') ?? null, cid]
+      );
+      if (w1.rows[0]) {
+        await db.query(
+          `INSERT INTO audit_ground.tasks (subject_type, subject_id, node_id, paper_claim, site_lat, site_lng, closes_at)
+           VALUES ('WORK', $1, 'D144', '85% road resurfacing & covered drain slab work completed per contractor bill #2.', 28.5172, 77.4981, now() + interval '45 days')`,
+          [w1.rows[0].id]
+        );
+      }
+      if (w2.rows[0]) {
+        await db.query(
+          `INSERT INTO audit_ground.tasks (subject_type, subject_id, node_id, paper_claim, site_lat, site_lng, closes_at)
+           VALUES ('WORK', $1, 'D144', '100% ductile-iron water feeder replacement commissioned with 18-month defect liability period.', 28.5535, 77.5542, now() + interval '45 days')`,
+          [w2.rows[0].id]
+        );
+        await db.query(
+          `INSERT INTO pub.action_records (node_id, source_type, source_id, title_en, title_hi, summary_en, summary_hi, cost_inr, created_by)
+           VALUES ('D144', 'WORK', $1, 'Replaced leaking water main in Dadri feeder zone', 'दादरी फीडर क्षेत्र में पुरानी पेयजल पाइपलाइन बदली गई', 'Following repeated citizen water-pressure complaints, 1.8 km feeder line was replaced under 18-month DLP.', 'नागरिकों की पेयजल दबाव शिकायतों के बाद 1.8 किमी फीडर लाइन 18 माह की दोष-दायित्व अवधि के साथ बदली गई।', 2940000, $2)`,
+          [w2.rows[0].id, createdBy]
+        );
+      }
+    }
+
+    const milestoneCheck = await db.query('SELECT 1 FROM works.milestones LIMIT 1');
+    if (!milestoneCheck.rowCount) {
+      const existingW1 = await db.query<{ id: string }>(
+        'SELECT id FROM works.contracts WHERE contract_number = $1 LIMIT 1',
+        ['PWD-D144-2026-01']
+      );
+      if (existingW1.rows[0]) {
+        await db.query(
+          `INSERT INTO works.milestones (contract_id, name, due_on, claimed_pct, paid_amount, source_ref)
+           VALUES
+             ($1, 'Sub-base compaction & storm drain RCC slab casting', '2026-10-15', 100, 2400000, 'MB-2026-01/RA-1'),
+             ($1, 'Bituminous macadam wearing coat & shoulder marking', '2026-11-30', 85, 1720000, 'MB-2026-01/RA-2')`,
+          [existingW1.rows[0].id]
+        );
+        await db.query(
+          `INSERT INTO works.inspections (contract_id, inspector_id, distance_m, progress_pct, grade, notes)
+           VALUES ($1, $2, 18, 84, 'SATISFACTORY', 'Core thickness and camber verified at Surajpur junction; drain slab curing ongoing.')`,
+          [existingW1.rows[0].id, createdBy]
+        );
+      }
+      const existingW2 = await db.query<{ id: string }>(
+        'SELECT id FROM works.contracts WHERE contract_number = $1 LIMIT 1',
+        ['JAL-D144-2026-02']
+      );
+      if (existingW2.rows[0]) {
+        await db.query(
+          `INSERT INTO works.milestones (contract_id, name, due_on, claimed_pct, paid_amount, source_ref)
+           VALUES ($1, '1.8 km ductile-iron feeder commissioning & pressure test', '2026-10-20', 100, 2940000, 'MB-2026-02/FINAL')`,
+          [existingW2.rows[0].id]
+        );
+      }
+    }
+
+    const hearingCheck = await db.query('SELECT 1 FROM forum.hearings WHERE node_id = $1 LIMIT 1', ['D144']);
+    if (!hearingCheck.rowCount) {
+      await db.query(
+        `INSERT INTO forum.hearings (node_id, title_en, title_hi, host_title, place, starts_at, created_by)
+         VALUES ('D144', 'District Jan Sunwai & Civic Utilities Review', 'ज़िला जन सुनवाई एवं नागरिक सेवा समीक्षा', 'District Magistrate, GBN', 'Collectorate Auditorium, Surajpur', now() + interval '7 days', $1)`,
+        [createdBy]
+      );
+      await db.query(
+        `INSERT INTO forum.promises (node_id, made_by_kind, made_by_ref, made_at_kind, text, due_on, status)
+         VALUES ('D144', 'OFFICER', 'District Administration D144', 'HEARING', 'Replace all non-functional high-mast streetlights along Dadri–Surajpur corridor and publish inspection photos.', (now() + interval '21 days')::date, 'OPEN')`
+      );
+    }
+
+    // Seed Civic Forum threads, Ward Needs, Approved Open Poll, and Staff Commendations when empty
+    const threadCheck = await db.query('SELECT 1 FROM forum.threads WHERE node_id = $1 LIMIT 1', ['D144']);
+    if (!threadCheck.rowCount) {
+      const th1 = await db.query<{ id: string }>(
+        `INSERT INTO forum.threads (subject_kind, subject_id, node_id, title, created_by_ref)
+         VALUES ('ISSUE', 'D144-DRAINAGE-2026', 'D144', 'Monsoon waterlogging & covered drain maintenance across Surajpur–Dadri stretch', 'system:seed')
+         RETURNING id`
+      );
+      if (th1.rows[0]) {
+        await db.query(
+          `INSERT INTO forum.posts (thread_id, author_ref, author_kind, badge, body_scrubbed, lang, is_official)
+           VALUES ($1, 'post:EE_PWD', 'OFFICER_POST', 'Official Update', 'Desilting of primary roadside drains is scheduled ahead of pre-monsoon inspection; citizens may attach photos of choked culverts.', 'en', true)`,
+          [th1.rows[0].id]
+        );
+      }
+      await db.query(
+        `INSERT INTO forum.threads (subject_kind, subject_id, node_id, title, created_by_ref)
+         VALUES ('WARD', 'WARD-12-LIGHTS', 'D144', 'LED Streetlight uptime & evening market pedestrian safety discussion', 'system:seed')`
+      );
+    }
+
+    const needCheck = await db.query('SELECT 1 FROM forum.needs WHERE node_id = $1 LIMIT 1', ['D144']);
+    if (!needCheck.rowCount) {
+      await db.query(
+        `INSERT INTO forum.needs (node_id, title, body, created_by_ref, status)
+         VALUES
+           ('D144', 'Solar LED streetlights near Dadri-Surajpur crossing', 'Install 24 dusk-to-dawn solar streetlights with battery backup at high-footfall bus stops.', 'system:seed', 'OPEN'),
+           ('D144', 'Covered citizen waiting shed at Dadri CHC gate', 'Provide shaded seating and drinking water ATM outside the Community Health Centre OPD.', 'system:seed', 'PLANNED')`
+      );
+    }
+
+    const pollCheck = await db.query('SELECT 1 FROM poll.polls WHERE node_id = $1 LIMIT 1', ['D144']);
+    if (!pollCheck.rowCount) {
+      const questions = [
+        {
+          id: 'q1',
+          qEn: 'Which neighbourhood civic upgrade should receive first priority this quarter?',
+          qHi: 'इस तिमाही में किस मोहल्ला नागरिक सुधार को पहली प्राथमिकता मिलनी चाहिए?',
+          optionsEn: ['Covered stormwater drains', 'Additional drinking water bore/booster', 'Solar LED streetlighting', 'Footpath & school crossing safety'],
+          optionsHi: ['ढकी हुई बरसाती नालियाँ', 'अतिरिक्त पेयजल बूस्टर', 'सोलर एलईडी स्ट्रीट लाइट', 'फुटपाथ व स्कूल क्रॉसिंग सुरक्षा']
+        }
+      ];
+      await db.query(
+        `INSERT INTO poll.polls (node_id, publisher_class, title_en, title_hi, questions, closes_at, neutrality_ok, status, created_by)
+         VALUES ('D144', 'GOVT', 'Q4 Neighbourhood Infrastructure Priority Poll', 'तिमाही मोहल्ला अवसंरचना प्राथमिकता सर्वेक्षण', $1, now() + interval '30 days', true, 'OPEN', $2)`,
+        [JSON.stringify(questions), createdBy]
+      );
+    }
+
+    const commCheck = await db.query('SELECT 1 FROM pub.commendations WHERE node_id = $1 LIMIT 1', ['D144']);
+    if (!commCheck.rowCount) {
+      await db.query(
+        `INSERT INTO pub.commendations (node_id, person_ref, note)
+         VALUES
+           ('D144', 'system:seed', 'Rapid 48-hour pipeline leak isolation and clean pressure restoration by the Jal Nigam Consumer Desk team.'),
+           ('D144', 'system:seed', 'Prompt, transparent certificate verification without middlemen at the Collectorate Public Grievance Cell.')`
+      );
+    }
+
+    // 3. Ensure Supreme Court, High Courts, District & Sessions Courts, Consumer Commissions, Lok Adalat & DLSA
+    for (const ct of ALL_COURTS) {
+      if (!haveNodes.has(ct.nodeId)) continue;
+      await db.query(
+        `INSERT INTO judiciary.courts
+           (node_id, court_tier, code, name_en, name_hi, complex_address, helpline, ecourts_url,
+            pending_civil, pending_criminal, disposed_last_12m, oldest_pending_years, next_lok_adalat)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::date)
+         ON CONFLICT (code) DO NOTHING`,
+        [
+          ct.nodeId, ct.courtTier, ct.code, ct.nameEn, ct.nameHi, ct.complexAddress, ct.helpline, ct.ecourtsUrl,
+          ct.pendingCivil, ct.pendingCriminal, ct.disposedLast12m, ct.oldestPendingYears, ct.nextLokAdalat
+        ]
+      );
+    }
+
+    // 4. Seed complete permutation sample dataset across every schema & API flow
+    await seedSampleAll(db, haveNodes);
+
+    // Trigger API PolicyService live reload so newly seeded States/Districts/Towns are visible immediately.
+    await db.query(`SELECT pg_notify('policy_changed', 'seed-public')`);
+
+    console.log(`seed-public: ${extraNodes.length} geo nodes added (${haveNodes.size} total), ${entityIds.size} entities, ${SERVICES.length} services, ${ALL_COURTS.length} courts ensured`);
+  } finally {
+    await db.end();
+  }
+}
+
+void main();

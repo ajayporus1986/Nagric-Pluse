@@ -10,7 +10,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { getRole, isAncestorOrSelf } from '@np/shared';
+import { isAncestorOrSelf } from '@np/shared';
 import { AppError } from '../core/errors.js';
 import { query, withTx } from '../db/pools.js';
 import { writeAudit } from '../audit/outbox.js';
@@ -124,11 +124,11 @@ export function registerUserRoutes(app: App, deps: AppDeps): void {
         );
         for (const r of ra.rows) {
           if (!isAncestorOrSelf(nodePath, r.path.split('.'))) {
-            throw new AppError('NP-POL-0001', { reason: 'target has a role outside caller scope', role: r.role, roleSensitive: getRole(r.role)?.sensitive });
+            throw new AppError('NP-POL-0001', { reason: 'target has a role outside caller scope', role: r.role, roleSensitive: policy.roleOf(r.role)?.sensitive });
           }
           // Oversight roles (governors, DPO, operators, reviewers…) can only be disabled by quorum,
           // so no single person can lock the others out.
-          if (getRole(r.role)?.sensitive) throw new AppError('NP-USER-0003', { role: r.role });
+          if (policy.roleOf(r.role)?.sensitive) throw new AppError('NP-USER-0003', { role: r.role });
         }
         await c.query(`UPDATE iam.users SET status = 'DISABLED' WHERE id = $1`, [req.params.id]);
         const n = await revokeUserSessions(c, req.params.id, 'account_disabled');

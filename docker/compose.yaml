@@ -35,6 +35,31 @@ x-db-urls: &db-urls
   DATABASE_URL_APPEAL: postgres://np_appeal:${NP_DB_PASSWORD_APPEAL:?}@db:5432/nagrik_pulse
   DATABASE_URL_AI: postgres://np_ai:${NP_DB_PASSWORD_AI:?}@db:5432/nagrik_pulse
   DATABASE_URL_INTEG: postgres://np_integ:${NP_DB_PASSWORD_INTEG:?}@db:5432/nagrik_pulse
+  DATABASE_URL_AGG: postgres://np_agg:${NP_DB_PASSWORD_AGG:?}@db:5432/nagrik_pulse
+  DATABASE_URL_MOVER: postgres://np_mover:${NP_DB_PASSWORD_MOVER:?}@db:5432/nagrik_pulse
+  DATABASE_URL_HUB: postgres://np_hub:${NP_DB_PASSWORD_HUB:?}@db:5432/nagrik_pulse
+  DATABASE_URL_BRIDGE: postgres://np_bridge:${NP_DB_PASSWORD_BRIDGE:?}@db:5432/nagrik_pulse
+  DATABASE_URL_GEO: postgres://np_geo:${NP_DB_PASSWORD_GEO:?}@db:5432/nagrik_pulse
+  DATABASE_URL_PARTY: postgres://np_party:${NP_DB_PASSWORD_PARTY:?}@db:5432/nagrik_pulse
+  DATABASE_URL_MCC: postgres://np_mcc:${NP_DB_PASSWORD_MCC:?}@db:5432/nagrik_pulse
+  DATABASE_URL_GOV: postgres://np_gov:${NP_DB_PASSWORD_GOV:?}@db:5432/nagrik_pulse
+  DATABASE_URL_FORUM: postgres://np_forum:${NP_DB_PASSWORD_FORUM:?}@db:5432/nagrik_pulse
+  DATABASE_URL_LEARN: postgres://np_learn:${NP_DB_PASSWORD_LEARN:?}@db:5432/nagrik_pulse
+  DATABASE_URL_WORKS: postgres://np_works:${NP_DB_PASSWORD_WORKS:?}@db:5432/nagrik_pulse
+  DATABASE_URL_AUDIT_GROUND: postgres://np_audit_ground:${NP_DB_PASSWORD_AUDIT_GROUND:?}@db:5432/nagrik_pulse
+  DATABASE_URL_INTEGRITY: postgres://np_integrity:${NP_DB_PASSWORD_INTEGRITY:?}@db:5432/nagrik_pulse
+  DATABASE_URL_EMERGENCY: postgres://np_emergency:${NP_DB_PASSWORD_EMERGENCY:?}@db:5432/nagrik_pulse
+  DATABASE_URL_DROPBOX: postgres://np_dropbox:${NP_DB_PASSWORD_DROPBOX:?}@db:5432/nagrik_pulse
+  DATABASE_URL_FILES: postgres://np_files:${NP_DB_PASSWORD_FILES:?}@db:5432/nagrik_pulse
+  DATABASE_URL_VAULT: postgres://np_vault:${NP_DB_PASSWORD_VAULT:?}@db:5432/nagrik_pulse
+  DATABASE_URL_POLL: postgres://np_poll:${NP_DB_PASSWORD_POLL:?}@db:5432/nagrik_pulse
+  DATABASE_URL_PUB: postgres://np_pub:${NP_DB_PASSWORD_PUB:?}@db:5432/nagrik_pulse
+  DATABASE_URL_CHANNEL: postgres://np_channel:${NP_DB_PASSWORD_CHANNEL:?}@db:5432/nagrik_pulse
+  DATABASE_URL_INTEL: postgres://np_intel:${NP_DB_PASSWORD_INTEL:?}@db:5432/nagrik_pulse
+  DATABASE_URL_CRISIS: postgres://np_crisis:${NP_DB_PASSWORD_CRISIS:?}@db:5432/nagrik_pulse
+  DATABASE_URL_BUSINESS: postgres://np_business:${NP_DB_PASSWORD_BUSINESS:?}@db:5432/nagrik_pulse
+  DATABASE_URL_CRIME: postgres://np_crime:${NP_DB_PASSWORD_CRIME:?}@db:5432/nagrik_pulse
+  DATABASE_URL_JUDICIARY: postgres://np_judiciary:${NP_DB_PASSWORD_JUDICIARY:?}@db:5432/nagrik_pulse
 
 services:
   db:
@@ -73,6 +98,40 @@ services:
       NP_DB_PASSWORD_INTAKE: ${NP_DB_PASSWORD_INTAKE:?}
       NP_DB_PASSWORD_CASE: ${NP_DB_PASSWORD_CASE:?}
       NP_DB_PASSWORD_ACCOUNTABILITY: ${NP_DB_PASSWORD_ACCOUNTABILITY:?}
+      NP_DB_PASSWORD_MEDIA: ${NP_DB_PASSWORD_MEDIA:?}
+      NP_DB_PASSWORD_NOTIFY: ${NP_DB_PASSWORD_NOTIFY:?}
+      NP_DB_PASSWORD_CONSENT: ${NP_DB_PASSWORD_CONSENT:?}
+      NP_DB_PASSWORD_APPEAL: ${NP_DB_PASSWORD_APPEAL:?}
+      NP_DB_PASSWORD_AI: ${NP_DB_PASSWORD_AI:?}
+      NP_DB_PASSWORD_INTEG: ${NP_DB_PASSWORD_INTEG:?}
+      NP_DB_PASSWORD_AGG: ${NP_DB_PASSWORD_AGG:?}
+      NP_DB_PASSWORD_MOVER: ${NP_DB_PASSWORD_MOVER:?}
+      NP_DB_PASSWORD_HUB: ${NP_DB_PASSWORD_HUB:?}
+      NP_DB_PASSWORD_BRIDGE: ${NP_DB_PASSWORD_BRIDGE:?}
+      NP_DB_PASSWORD_GEO: ${NP_DB_PASSWORD_GEO:?}
+      NP_DB_PASSWORD_PARTY: ${NP_DB_PASSWORD_PARTY:?}
+      NP_DB_PASSWORD_MCC: ${NP_DB_PASSWORD_MCC:?}
+      NP_DB_PASSWORD_GOV: ${NP_DB_PASSWORD_GOV:?}
+      NP_DB_PASSWORD_FORUM: ${NP_DB_PASSWORD_FORUM:?}
+      NP_DB_PASSWORD_LEARN: ${NP_DB_PASSWORD_LEARN:?}
+      NP_DB_PASSWORD_WORKS: ${NP_DB_PASSWORD_WORKS:?}
+      NP_DB_PASSWORD_AUDIT_GROUND: ${NP_DB_PASSWORD_AUDIT_GROUND:?}
+      NP_DB_PASSWORD_INTEGRITY: ${NP_DB_PASSWORD_INTEGRITY:?}
+      NP_DB_PASSWORD_EMERGENCY: ${NP_DB_PASSWORD_EMERGENCY:?}
+      NP_DB_PASSWORD_DROPBOX: ${NP_DB_PASSWORD_DROPBOX:?}
+      NP_DB_PASSWORD_FILES: ${NP_DB_PASSWORD_FILES:?}
+      NP_DB_PASSWORD_VAULT: ${NP_DB_PASSWORD_VAULT:?}
+      NP_DB_PASSWORD_POLL: ${NP_DB_PASSWORD_POLL:?}
+      NP_DB_PASSWORD_PUB: ${NP_DB_PASSWORD_PUB:?}
+      NP_DB_PASSWORD_CHANNEL: ${NP_DB_PASSWORD_CHANNEL:?}
+      NP_DB_PASSWORD_INTEL: ${NP_DB_PASSWORD_INTEL:?}
+      NP_DB_PASSWORD_CRISIS: ${NP_DB_PASSWORD_CRISIS:?}
+      NP_DB_PASSWORD_BUSINESS: ${NP_DB_PASSWORD_BUSINESS:?}
+      NP_DB_PASSWORD_CRIME: ${NP_DB_PASSWORD_CRIME:?}
+      NP_DB_PASSWORD_JUDICIARY: ${NP_DB_PASSWORD_JUDICIARY:?}
+      FIELD_ENCRYPTION_KEYS: ${NP_FIELD_ENCRYPTION_KEYS:?}
+      FIELD_ENCRYPTION_ACTIVE_KEY: ${NP_FIELD_ENCRYPTION_ACTIVE_KEY:?}
+      CITIZEN_LOOKUP_KEY: ${NP_CITIZEN_LOOKUP_KEY:?}
     depends_on: { db: { condition: service_healthy } }
     networks: [internal]
     read_only: true
@@ -106,6 +165,8 @@ services:
       MEDIA_SCANNER: ${NP_MEDIA_SCANNER:-clamd}
       CLAMD_HOST: ${NP_CLAMD_HOST:-clamav}
       CLAMD_PORT: ${NP_CLAMD_PORT:-3310}
+      AI_ALLOWED_HOSTS: ${NP_AI_ALLOWED_HOSTS:-}
+      INTEG_ALLOWED_HOSTS: ${NP_INTEG_ALLOWED_HOSTS:-}
     volumes: [media-data:/var/lib/nagrik-pulse/media]
     depends_on: { migrate: { condition: service_completed_successfully } }
     networks: [internal]
@@ -114,6 +175,13 @@ services:
   clamav:
     image: clamav/clamav:1.4
     networks: [internal]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD-SHELL", "clamdcheck.sh || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
 
   worker:
     image: nagrik-pulse/api:local
@@ -129,6 +197,7 @@ services:
       SMS_PROVIDER: ${NP_SMS_PROVIDER:?}
       SMS_WEBHOOK_URL: ${NP_SMS_WEBHOOK_URL:-}
       SMS_WEBHOOK_SECRET: ${NP_SMS_WEBHOOK_SECRET:-}
+      INTEG_ALLOWED_HOSTS: ${NP_INTEG_ALLOWED_HOSTS:-}
     secrets: [audit_signing_key]
     depends_on: { migrate: { condition: service_completed_successfully } }
     networks: [internal]

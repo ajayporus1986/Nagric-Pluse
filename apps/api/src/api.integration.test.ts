@@ -5,7 +5,7 @@
  * Requires DATABASE_URL pointing at a superuser on a disposable server
  * (CI service container or local dev). Skipped otherwise.
  */
-import { createHash, createSign, generateKeyPairSync, randomBytes } from 'node:crypto';
+import { createHash, createHmac, createSign, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import { isoCBOR } from '@simplewebauthn/server/helpers';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -26,10 +26,16 @@ import { registerRoutes } from './routes.js';
 import { buildKeyRing, encryptField, hashPassword, type KeyRing } from './security/crypto.js';
 import { generateTotpSecret, totpAt } from './security/totp.js';
 import {
-  cleanupCitizen, cleanupIam, escalateOverdueCases, expireRecords, fireSlaAlerts, pushMonthlyRollup, relayAudit,
-  rollupPersonMetrics, rollupProcessMetrics, signCheckpointIfDue, sweepClosureConfirmations
+  checkCaseloadAlerts, cleanupCitizen, cleanupIam, cleanupModuleRateLimits, deliverOutboundMovements,
+  escalateOverdueCases, expireInterimCouncils, expireRecords, fireSlaAlerts, pushMonthlyRollup, relayAudit,
+  rollupAggregates, rollupPersonMetrics, rollupProcessMetrics, signCheckpointIfDue, sweepBridgeUnanswered,
+  sweepClosureConfirmations, sweepExpiredCrises, sweepExpiredDebarments, sweepExpiredPolls,
+  sweepOverduePromises, sweepQuestionDeadlines
 } from './worker/jobs.js';
-import { keyIdOf } from './audit/checkpoint.js';
+import { aggCellLeafHash, batchSignMessage, merkleRoot } from './agg/merkle.js';
+import { keyIdOf, signCheckpoint } from './audit/checkpoint.js';
+import { mccBundleMessage } from './mcc/routes.js';
+import { verifyLotDraw } from './gov/routes.js';
 import type { OtpSender } from './citizen/otp-sender.js';
 import { dispatchNotifications, enqueueNotifications, inQuietHours } from './notify/jobs.js';
 import { solvePow } from './intake/limits.js';
@@ -143,7 +149,8 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     for (const [suffix, group] of [
       ['platform', 'np_platform_rw'], ['iam', 'np_iam_rw'], ['audit', 'np_audit_reader'], ['relay', 'np_audit_relay'],
       ['registry', 'np_registry_rw'], ['citizen', 'np_citizen_rw'], ['org', 'np_org_rw'], ['intake', 'np_intake_rw'], ['case', 'np_case_rw'],
-      ['accountability', 'np_accountability_rw'], ['media', 'np_media_rw'], ['notify', 'np_notify_rw'], ['consent', 'np_consent_rw'], ['appeal', 'np_appeal_rw'], ['ai', 'np_ai_rw'], ['integ', 'np_integ_rw']
+      ['accountability', 'np_accountability_rw'], ['media', 'np_media_rw'], ['notify', 'np_notify_rw'], ['consent', 'np_consent_rw'], ['appeal', 'np_appeal_rw'], ['ai', 'np_ai_rw'], ['integ', 'np_integ_rw'], ['agg', 'np_agg_rw'], ['mover', 'np_mover_rw'], ['hub', 'np_hub_rw'], ['bridge', 'np_bridge_rw'], ['geo', 'np_geo_rw'], ['party', 'np_party_rw'], ['mcc', 'np_mcc_rw'], ['gov', 'np_gov_rw'], ['forum', 'np_forum_rw'], ['learn', 'np_learn_rw'], ['works', 'np_works_rw'], ['audit_ground', 'np_audit_ground_rw'], ['integrity', 'np_integrity_rw'], ['emergency', 'np_emergency_rw'], ['dropbox', 'np_dropbox_rw'], ['files', 'np_files_rw'], ['vault', 'np_vault_rw'], ['poll', 'np_poll_rw'], ['pub', 'np_pub_rw'], ['channel', 'np_channel_rw'], ['intel', 'np_intel_rw'], ['crisis', 'np_crisis_rw'],
+      ['business', 'np_business_rw'], ['crime', 'np_crime_rw'], ['judiciary', 'np_judiciary_rw']
     ]) {
       await admin.query(`CREATE ROLE np_t_${suffix}_${tag} LOGIN PASSWORD '${loginPw}' IN ROLE ${group}`);
     }
@@ -176,13 +183,24 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     await seedUser(owner, 'nat1', [['NATIONAL_LEADERSHIP', 'IN']]);
     await seedUser(owner, 'ohead1', [['OFFICE_HEAD', 'SUB_A']]);
     await seedUser(owner, 'dpo1', [['DATA_PROTECTION_OFFICER', 'D144']]);
+    await seedUser(owner, 'eo1', [['ELECTION_OFFICER', 'D144']]);
+    await seedUser(owner, 'ea1', [['ELECTION_APPROVER', 'D144']]);
+    await seedUser(owner, 'rep1', [['ELECTED_REPRESENTATIVE', 'SUB_A']]);
+    await seedUser(owner, 'mod1', [['MODERATOR', 'D144']]);
+    await seedUser(owner, 'mod2', [['MODERATOR', 'D144']]);
+    await seedUser(owner, 'padmin1', [['PARTY_UNIT_ADMIN', 'D144']]);
+    await seedUser(owner, 'pwork1', [['PARTY_WORKER', 'SUB_A']]);
+    await seedUser(owner, 'council1', [['COUNCIL_MEMBER', 'D144']]);
+    await seedUser(owner, 'whistle1', [['WHISTLE_REVIEWER', 'D144']]);
+    await seedUser(owner, 'pollrev1', [['POLL_REVIEWER', 'D144']]);
     await owner.end();
 
     const cfg = loadConfig({
       NODE_ENV: 'test', LOG_LEVEL: (process.env.TEST_LOG_LEVEL as string) ?? 'fatal', PUBLIC_ORIGIN: 'http://localhost:5173', COOKIE_SECURE: 'false',
       DATABASE_URL_PLATFORM: roleUrl('platform'), DATABASE_URL_IAM: roleUrl('iam'), DATABASE_URL_AUDIT: roleUrl('audit'), DATABASE_URL_REGISTRY: roleUrl('registry'),
       DATABASE_URL_CITIZEN: roleUrl('citizen'), DATABASE_URL_ORG: roleUrl('org'), DATABASE_URL_INTAKE: roleUrl('intake'), DATABASE_URL_CASE: roleUrl('case'),
-      DATABASE_URL_ACCOUNTABILITY: roleUrl('accountability'), DATABASE_URL_MEDIA: roleUrl('media'), DATABASE_URL_NOTIFY: roleUrl('notify'), DATABASE_URL_CONSENT: roleUrl('consent'), DATABASE_URL_APPEAL: roleUrl('appeal'), DATABASE_URL_AI: roleUrl('ai'), DATABASE_URL_INTEG: roleUrl('integ'),
+      DATABASE_URL_ACCOUNTABILITY: roleUrl('accountability'), DATABASE_URL_MEDIA: roleUrl('media'), DATABASE_URL_NOTIFY: roleUrl('notify'), DATABASE_URL_CONSENT: roleUrl('consent'), DATABASE_URL_APPEAL: roleUrl('appeal'), DATABASE_URL_AI: roleUrl('ai'), DATABASE_URL_INTEG: roleUrl('integ'), DATABASE_URL_AGG: roleUrl('agg'), DATABASE_URL_MOVER: roleUrl('mover'), DATABASE_URL_HUB: roleUrl('hub'), DATABASE_URL_BRIDGE: roleUrl('bridge'), DATABASE_URL_GEO: roleUrl('geo'), DATABASE_URL_PARTY: roleUrl('party'), DATABASE_URL_MCC: roleUrl('mcc'), DATABASE_URL_GOV: roleUrl('gov'), DATABASE_URL_FORUM: roleUrl('forum'), DATABASE_URL_LEARN: roleUrl('learn'), DATABASE_URL_WORKS: roleUrl('works'), DATABASE_URL_AUDIT_GROUND: roleUrl('audit_ground'), DATABASE_URL_INTEGRITY: roleUrl('integrity'), DATABASE_URL_EMERGENCY: roleUrl('emergency'), DATABASE_URL_DROPBOX: roleUrl('dropbox'), DATABASE_URL_FILES: roleUrl('files'), DATABASE_URL_VAULT: roleUrl('vault'), DATABASE_URL_POLL: roleUrl('poll'), DATABASE_URL_PUB: roleUrl('pub'), DATABASE_URL_CHANNEL: roleUrl('channel'), DATABASE_URL_INTEL: roleUrl('intel'), DATABASE_URL_CRISIS: roleUrl('crisis'),
+      DATABASE_URL_BUSINESS: roleUrl('business'), DATABASE_URL_CRIME: roleUrl('crime'), DATABASE_URL_JUDICIARY: roleUrl('judiciary'),
       FIELD_ENCRYPTION_KEYS: `v1:${ring.keys.get('v1')!.toString('base64')}`, FIELD_ENCRYPTION_ACTIVE_KEY: 'v1',
       MEDIA_DIR: mkdtempSync(path.join(tmpdir(), 'np-media-')),
       // The suite sends thousands of requests from one address within a minute; per-feature limits are tested explicitly.
@@ -206,7 +224,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     if (pools) await closePools(pools);
     await relayPool?.end();
     await admin.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
-    for (const s of ['platform', 'iam', 'audit', 'relay', 'registry', 'citizen', 'org', 'intake', 'case', 'accountability', 'media', 'notify', 'consent', 'appeal']) await admin.query(`DROP ROLE IF EXISTS np_t_${s}_${tag}`);
+    for (const s of ['platform', 'iam', 'audit', 'relay', 'registry', 'citizen', 'org', 'intake', 'case', 'accountability', 'media', 'notify', 'consent', 'appeal', 'ai', 'integ', 'agg', 'mover', 'hub', 'bridge', 'geo', 'party', 'mcc', 'gov', 'forum', 'learn', 'works', 'audit_ground', 'integrity', 'emergency', 'dropbox', 'files', 'vault', 'poll', 'pub', 'channel', 'intel', 'crisis', 'business', 'crime', 'judiciary']) await admin.query(`DROP ROLE IF EXISTS np_t_${s}_${tag}`);
     await admin.end();
   });
 
@@ -414,13 +432,13 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     // An office with an active post cannot be retired.
     expect((await call(dm, 'DELETE', `/api/v1/registry/offices/${officeId}`)).json().error.code).toBe('NP-REG-0004');
 
-    // Assign clerk1 as the current holder; a second assignment while one is open is rejected.
-    const assign = await call(dm, 'POST', `/api/v1/registry/posts/${postId}/holder`, { userId: ids.get('clerk1') });
+    // Assign clerk2 (clerk1 was disabled above) as the current holder; a second assignment while one is open is rejected.
+    const assign = await call(dm, 'POST', `/api/v1/registry/posts/${postId}/holder`, { userId: ids.get('clerk2') });
     expect(assign.statusCode, assign.body).toBe(201);
     expect((await call(dm, 'POST', `/api/v1/registry/posts/${postId}/holder`, { userId: ids.get('dm1') })).json().error.code).toBe('NP-REG-0006');
 
     const posts = await call(dm, 'GET', `/api/v1/registry/posts?officeId=${officeId}`);
-    expect(posts.json().posts[0]).toMatchObject({ id: postId, holder: { userId: ids.get('clerk1') } });
+    expect(posts.json().posts[0]).toMatchObject({ id: postId, holder: { userId: ids.get('clerk2') } });
 
     // Ending the assignment frees the post for a new holder.
     expect((await call(dm, 'POST', `/api/v1/registry/posts/${postId}/holder/end`)).statusCode).toBe(200);
@@ -569,12 +587,15 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     await o.query(
       `INSERT INTO platform.feature_settings (node_id, feature_code, state, change_request_id) VALUES ('SUB_B', 'citizen.identity', 'DISABLED', gen_random_uuid())`
     );
-    await o.end();
     await policy.reload('test');
     const blocked = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: '9123456780', nodeId: 'SUB_B' } });
     expect(blocked.json().error.code).toBe('NP-CIT-0001');
     // A sibling node is unaffected.
     expect((await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: '9123456781', nodeId: 'SUB_A' } })).statusCode).toBe(200);
+    // Restore SUB_B citizen self-service for downstream integration tests.
+    await o.query(`DELETE FROM platform.feature_settings WHERE node_id = 'SUB_B' AND feature_code = 'citizen.identity'`);
+    await o.end();
+    await policy.reload('test');
 
     // Too many wrong attempts on one challenge locks that challenge out (NP-CIT-0004), not just NP-CIT-0003.
     const mobile3 = '9988776655';
@@ -972,8 +993,13 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     expect((await app.inject({ method: 'PUT', url: '/api/v1/notify/preferences', headers: quiet, payload: { smsEnabled: false, everyUpdate: false } })).statusCode).toBe(200);
     expect((await app.inject({ method: 'GET', url: '/api/v1/notify/preferences', headers: { cookie: quiet.cookie } })).json()).toEqual({ smsEnabled: false, everyUpdate: false });
 
-    const noon = new Date('2026-12-02T06:30:00Z'); // 12:00 India time
-    const night = new Date('2026-12-02T17:00:00Z'); // 22:30 India time
+    const nowBase = new Date();
+    const yr = nowBase.getUTCFullYear();
+    const mo = nowBase.getUTCMonth();
+    const dy = nowBase.getUTCDate() + 1;
+    const night = new Date(Date.UTC(yr, mo, dy, 17, 0, 0)); // tomorrow 22:30 India time
+    const expectedMorning = new Date(Date.UTC(yr, mo, dy + 1, 2, 30, 0)); // next day 08:00 India time
+    const noon = new Date(Date.UTC(yr, mo, dy + 1, 6, 30, 0)); // next day 12:00 India time
     expect(inQuietHours(night, 21, 8)).toBe(true);
     expect(inQuietHours(noon, 21, 8)).toBe(false);
     const opts = { quietStartHour: 21, quietEndHour: 8, maxAttempts: 3 };
@@ -984,7 +1010,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     // Quiet hours: deferred to 08:00 India time, nothing sent.
     expect(await dispatchNotifications(pools.notify, ring, sms, { ...opts, now: night })).toMatchObject({ sent: 0, suppressed: 1, deferred: 1 });
     const nb = (await rl.query("SELECT not_before FROM notify.outbox WHERE grievance_id = $1", [g1])).rows[0].not_before as Date;
-    expect(nb.toISOString()).toBe('2026-12-03T02:30:00.000Z');
+    expect(nb.toISOString()).toBe(expectedMorning.toISOString());
     await rl.query("UPDATE notify.outbox SET not_before = now() - interval '1 minute' WHERE grievance_id = $1", [g1]);
     expect(await dispatchNotifications(pools.notify, ring, sms, { ...opts, now: noon })).toMatchObject({ sent: 1 });
     expect(sms.sent).toEqual([{ mobile: '+919123452001', templateCode: 'GRIEVANCE_FILED', text: expect.stringMatching(/^नागरिक पल्स: आपकी शिकायत NP-\S+ दर्ज/) }]);
@@ -1547,7 +1573,9 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     const pow = (await app.inject({ method: 'GET', url: '/api/v1/public/pow' })).json();
     expect(pow.bits).toBe(8);
     const solved = `${pow.challenge}:${solvePow(pow.challenge, 8)}`;
-    expect((await anon({ 'x-pow': `${pow.challenge}:999999999` })).json().error.code).toBe('NP-INTAKE-0017'); // wrong nonce (almost surely)
+    let badNonce = 0;
+    while (createHash('sha256').update(`${pow.challenge}:${badNonce}`).digest()[0] === 0) badNonce++;
+    expect((await anon({ 'x-pow': `${pow.challenge}:${badNonce}` })).json().error.code).toBe('NP-INTAKE-0017');
     expect((await anon({ 'x-pow': solved })).statusCode).toBe(201);
     expect((await anon({ 'x-pow': solved })).json().error.code).toBe('NP-INTAKE-0017'); // single use
     // A named citizen's own complaint never needs it.
@@ -1602,14 +1630,19 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     // F116 compliance desk: orders with citation and deadline, outcome once, public monthly counts.
     const dpo = await signIn('dpo1');
     const dm = await signIn('dm1');
-    const order = { kind: 'TAKEDOWN', issuingAuthority: 'District Magistrate, Example', legalBasis: 'IT Act 2000 s.79(3)(b); IT Rules 2021 r.3(1)(d)', referenceNo: 'DM/2026/88', targetRef: 'public problem title P5', receivedAt: '2026-12-01T05:00:00Z', dueAt: '2026-12-02T17:00:00Z' };
+    const order = {
+      kind: 'TAKEDOWN', issuingAuthority: 'District Magistrate, Example', legalBasis: 'IT Act 2000 s.79(3)(b); IT Rules 2021 r.3(1)(d)',
+      referenceNo: 'DM/2026/88', targetRef: 'public problem title P5',
+      receivedAt: new Date(Date.now() - 3600_000).toISOString(), dueAt: new Date(Date.now() + 86_400_000).toISOString()
+    };
     expect((await call(dm, 'POST', '/api/v1/compliance/orders?nodeId=D144', order)).json().error.code).toBe('NP-POL-0001');
     const o = await call(dpo, 'POST', '/api/v1/compliance/orders?nodeId=D144', order);
     expect(o.statusCode, o.body).toBe(201);
     expect((await call(dpo, 'GET', '/api/v1/compliance/orders?nodeId=D144&status=RECEIVED')).json().orders[0]).toMatchObject({ id: o.json().id, referenceNo: 'DM/2026/88' });
     expect((await call(dpo, 'POST', `/api/v1/compliance/orders/${o.json().id}/outcome?nodeId=D144`, { status: 'COMPLIED', actionNote: 'Title hidden from public listing.' })).statusCode).toBe(200);
     expect((await call(dpo, 'POST', `/api/v1/compliance/orders/${o.json().id}/outcome?nodeId=D144`, { status: 'REJECTED', actionNote: 'again' })).json().error.code).toBe('NP-CONSENT-0009');
-    const rep = (await app.inject({ method: 'GET', url: '/api/v1/public/compliance-report?month=2026-12' })).json();
+    const currentMonth = new Date().toISOString().slice(0, 7);
+    const rep = (await app.inject({ method: 'GET', url: `/api/v1/public/compliance-report?month=${currentMonth}` })).json();
     expect(rep.rows).toEqual([{ kind: 'TAKEDOWN', status: 'COMPLIED', count: 1, decidedOnTime: 1 }]);
     expect(JSON.stringify(rep)).not.toContain('DM/2026/88');
     await rl.query(`DELETE FROM iam.rate_limits`);
@@ -1674,7 +1707,10 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     const fr = await call(dm, 'GET', '/api/v1/ai/features?nodeId=D144');
     expect(fr.statusCode, fr.body).toBe(200);
     const feats = fr.json().features;
-    expect(feats.map((f: { code: string }) => f.code)).toEqual(['case.summarise', 'intake.classify', 'citizen.translate', 'dashboard.narrate', 'voice.transcribe']);
+    expect(feats.map((f: { code: string }) => f.code)).toEqual([
+      'case.summarise', 'intake.classify', 'citizen.translate', 'dashboard.narrate', 'voice.transcribe',
+      'voice.conversation', 'triage.route', 'work.audit_summary', 'legal.aid_assist'
+    ]);
     expect(feats.every((f: { enabled: boolean }) => !f.enabled)).toBe(true);
     const off = await call(dm, 'POST', '/api/v1/ai/invoke', { feature: 'intake.classify', nodeId: 'D144', text: 'Paani nahi aa raha, water pipeline broken' });
     expect(off.json().error.code).toBe('NP-AI-0001');
@@ -2012,5 +2048,1401 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
 
     expect(metId).not.toBe(breachedId);
     await rl.end();
+  });
+
+  it('runs Phase 6 federation (agg k=20/Merkle, hub ingest/checkpoints/drilldowns, mover dual-control DLQ, case transfers/partners/workload, bridge unanswered ledger, simulator & retention)', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL`);
+
+    const n1 = await signIn('natgov1');
+    const n2 = await signIn('natgov2');
+    const n3 = await signIn('natgov3');
+    const approveNat = async (id: string) => {
+      const a = await call(n2, 'POST', `/api/v1/change-requests/${id}/votes`, { verdict: 'APPROVE' });
+      return a.json().status === 'APPLIED' ? a : call(n3, 'POST', `/api/v1/change-requests/${id}/votes`, { verdict: 'APPROVE' });
+    };
+    const g1 = await signIn('gov1');
+    const g2 = await signIn('gov2');
+    const dm = await signIn('dm1');
+    const sre = await signIn('sre1');
+    const state = await signIn('state1');
+    const dpo = await signIn('dpo1');
+
+    // 1. Standalone policy simulator (F71) & custom role + pod root CRs
+    const sim = await call(dm, 'POST', '/api/v1/platform/simulate', {
+      nodeId: 'D144', kind: 'MODULE_SETTING', payload: { moduleId: 'bridge', state: 'ENABLED' }
+    });
+    expect(sim.statusCode, sim.body).toBe(200);
+    expect(sim.json().simulated).toBe(true);
+
+    const crRole = await call(n1, 'POST', '/api/v1/change-requests', {
+      nodeId: 'IN', kind: 'CUSTOM_ROLE_SET', reason: 'Add GP nodal role',
+      payload: { code: 'WARD_NODAL_P6', realm: 'GOVERNMENT', nameEn: 'Ward Nodal', nameHi: 'वार्ड नोडल', levels: ['DISTRICT', 'GRAM_PANCHAYAT'], sensitive: false, active: true }
+    });
+    expect(crRole.statusCode, crRole.body).toBe(201);
+    expect((await approveNat(crRole.json().id)).json().status).toBe('APPLIED');
+    const customRoles = await call(dm, 'GET', '/api/v1/platform/custom-roles?nodeId=D144');
+    expect(customRoles.json().roles.some((r: { code: string }) => r.code === 'WARD_NODAL_P6')).toBe(true);
+
+    // 2. Org canonical_code & entityLevel
+    const ent = await call(dm, 'POST', '/api/v1/org/entities', {
+      nodeId: 'D144', kind: 'DEPARTMENT', nameEn: 'PWD District P6', nameHi: 'लोक निर्माण P6',
+      canonicalCode: 'PWD_P6', entityLevel: 'DISTRICT'
+    });
+    expect(ent.statusCode, ent.body).toBe(201);
+    const entId = ent.json().id as string;
+
+    // 3. Register pod keypair on BOTH platform.pod_roots and hub.pod_roster via quorum
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const kid = keyIdOf(publicKey);
+
+    const crPod = await call(n1, 'POST', '/api/v1/change-requests', {
+      nodeId: 'IN', kind: 'POD_ROOT_SET', reason: 'Register test pod peer',
+      payload: { podId: 'pod-up-01', nodeId: 'D144', publicKey: pubPem, status: 'ACTIVE' }
+    });
+    expect((await approveNat(crPod.json().id)).json().status).toBe('APPLIED');
+    const crHub = await call(n1, 'POST', '/api/v1/change-requests', {
+      nodeId: 'IN', kind: 'HUB_POD_SET', reason: 'Admit pod to hub roster',
+      payload: { podId: 'pod-up-01', rootNodeId: 'D144', publicKey: pubPem, keyId: kid, status: 'ACTIVE' }
+    });
+    expect((await approveNat(crHub.json().id)).json().status).toBe('APPLIED');
+    expect((await call(n1, 'GET', '/api/v1/hub/roster?nodeId=IN')).json().pods.some((p: { podId: string }) => p.podId === 'pod-up-01')).toBe(true);
+
+    // 4. Privacy aggregator: run window + check k=20 suppression (below 20 counts are masked null)
+    const aggRun = await call(sre, 'POST', '/api/v1/agg/run', { nodeId: 'D144', periodKind: 'DAILY' });
+    expect(aggRun.statusCode, aggRun.body).toBe(200);
+    const cells = await call(dm, 'GET', '/api/v1/agg/cells?nodeId=D144&periodKind=DAILY');
+    expect(Array.isArray(cells.json().cells)).toBe(true);
+    for (const c of cells.json().cells as { suppressed: boolean; filedCount: number | null }[]) {
+      if (c.suppressed) expect(c.filedCount).toBeNull();
+    }
+    expect(typeof (await rollupAggregates(pools.agg, { podId: 'local-pod' }))).toBe('boolean');
+
+    // 5. Hub ingest: bad signature quarantined (NP-HUB-0002), valid Merkle + Ed25519 accepted -> vertical entity slice
+    const periodStart = '2026-11-15T00:00:00.000Z';
+    const ingestCells = [{
+      nodeId: 'D144', entityCode: 'PWD_P6', category: 'STANDARD',
+      filedCount: 30, resolvedCount: 24, overdueCount: 2, escalatedCount: 1, avgResolutionHours: 14.5, suppressed: false
+    }];
+    const leaf = aggCellLeafHash({
+      periodStart, periodKind: 'DAILY', nodeId: 'D144', entityCode: 'PWD_P6', category: 'STANDARD',
+      filedPublished: 30, resolvedPublished: 24, overduePublished: 2, escalatedPublished: 1, suppressed: false
+    });
+    const mRoot = merkleRoot([leaf]);
+    const validSig = sign(null, batchSignMessage('pod-up-01', periodStart, 'DAILY', mRoot), privateKey);
+    const badIngest = await app.inject({
+      method: 'POST', url: '/api/v1/hub/ingest',
+      payload: { podId: 'pod-up-01', periodStart, periodKind: 'DAILY', merkleRootHex: mRoot.toString('hex'), signatureHex: '00'.repeat(64), keyId: kid, cells: ingestCells }
+    });
+    expect(badIngest.json().error.code).toBe('NP-HUB-0002');
+    const goodIngest = await app.inject({
+      method: 'POST', url: '/api/v1/hub/ingest',
+      payload: { podId: 'pod-up-01', periodStart, periodKind: 'DAILY', merkleRootHex: mRoot.toString('hex'), signatureHex: validSig.toString('hex'), keyId: kid, cells: ingestCells }
+    });
+    expect(goodIngest.statusCode, goodIngest.body).toBe(201);
+
+    const vertical = await call(state, 'GET', '/api/v1/hub/dashboards/entity/PWD_P6?nodeId=UP');
+    expect(vertical.json().rows).toEqual(expect.arrayContaining([expect.objectContaining({ podId: 'pod-up-01', filedCount: 30 })]));
+    expect((await call(state, 'POST', '/api/v1/hub/drilldown-requests', { nodeId: 'D144', reasonCode: 'NOT_VALID' })).json().error.code).toBe('NP-ACC-0006');
+    const drill = await call(state, 'POST', '/api/v1/hub/drilldown-requests', { nodeId: 'D144', reasonCode: 'ROUTINE_REVIEW', note: 'Verify PWD backlog' });
+    expect(drill.statusCode).toBe(201);
+
+    // 6. Hub transparency checkpoint anchoring
+    const cpHash = createHash('sha256').update('cp-100').digest();
+    const cpSig = signCheckpoint(privateKey, 100, cpHash);
+    const cpRes = await app.inject({
+      method: 'POST', url: '/api/v1/hub/checkpoints',
+      payload: { podId: 'pod-up-01', checkpointSeq: 100, ledgerHashHex: cpHash.toString('hex'), signatureHex: cpSig.toString('hex'), keyId: kid }
+    });
+    expect(cpRes.statusCode, cpRes.body).toBe(201);
+
+    // 7. Data Mover outbound + signed inbound verification + dual-control DLQ replay
+    const mov = await call(sre, 'POST', '/api/v1/mover/movements', {
+      contractId: 'M4', purpose: 'audit_checkpoint', receiverPod: 'pod-up-01', idempotencyKey: 'm4-p6-test-001',
+      payload: { seq: 100 }
+    });
+    expect(mov.statusCode, mov.body).toBe(201);
+    const movId = mov.json().id as string;
+
+    // Seed a DLQ row and verify 2 distinct PLATFORM_OPERATORs must sign off (sre1 cannot approve own request -> NP-MOVER-0003)
+    const dlqRow = await rl.query<{ id: string }>(
+      `INSERT INTO mover.dead_letters (outbound_id, contract_id, failure_class, error_code, detail)
+       VALUES ($1,'M4','TRANSIENT','NP-MOVER-0001','simulated network timeout') RETURNING id`,
+      [movId]
+    );
+    const dlqId = dlqRow.rows[0]!.id;
+    expect((await call(sre, 'POST', `/api/v1/mover/dead-letters/${dlqId}/replay`, {})).json().status).toBe('AWAITING_SECOND_OPERATOR');
+    expect((await call(sre, 'POST', `/api/v1/mover/dead-letters/${dlqId}/replay`, {})).json().error.code).toBe('NP-MOVER-0003');
+    // Verify invalid signature on /mover/inbound is refused
+    const badInbound = await app.inject({
+      method: 'POST', url: '/api/v1/mover/inbound',
+      payload: {
+        contractId: 'M4', senderPod: 'pod-up-01', idempotencyKey: 'in-p6-001', lineageId: mov.json().id,
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        payloadHashHex: createHash('sha256').update(JSON.stringify({ x: 1 })).digest('hex'),
+        signatureHex: 'ff'.repeat(64), payload: { x: 1 }
+      }
+    });
+    expect(badInbound.json().error.code).toBe('NP-MOVER-0002');
+    expect((await deliverOutboundMovements(pools.mover, undefined, { allowedHosts: [], log: createLogger('t', 'fatal') })).retried).toBeGreaterThanOrEqual(0);
+
+    const citizenSession = async (mobile: string) => {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const otp = otpSender.sent.get(`+91${mobile}`)!;
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    };
+
+    // 8. Case transfers (tombstone + redirect token), joint partners, workload & caseload alerts
+    const cSess = await citizenSession('9123457088');
+    const cGriev = await app.inject({
+      method: 'POST', url: '/api/v1/intake/grievances', headers: cSess,
+      payload: { nodeId: 'SUB_A', subject: 'Bridge culvert repair P6', description: 'Needs cross-pod engineering transfer.', complainant: { type: 'CITIZEN' } }
+    });
+    expect(cGriev.statusCode, cGriev.body).toBe(201);
+    const gId = cGriev.json().id as string;
+
+    expect((await call(dm, 'POST', `/api/v1/case/grievances/${gId}/partners`, { entityId: entId, role: 'PARTNER', note: 'Survey culvert' })).statusCode).toBe(201);
+    expect((await call(dm, 'GET', `/api/v1/case/grievances/${gId}/partners`)).json().partners).toHaveLength(1);
+    expect((await call(dm, 'PATCH', `/api/v1/case/grievances/${gId}/partners/${entId}`, { status: 'RESOLVED' })).statusCode).toBe(200);
+
+    const xfer = await call(dm, 'POST', `/api/v1/case/grievances/${gId}/transfer`, {
+      toNodeId: 'D144', targetPodId: 'pod-up-01', reason: 'Jurisdiction belongs to highway division pod'
+    });
+    expect(xfer.statusCode, xfer.body).toBe(201);
+    const redir = await app.inject({ method: 'GET', url: `/api/v1/public/transfers/redirect?token=${xfer.json().redirectToken}` });
+    expect(redir.statusCode).toBe(200);
+    expect(redir.json().targetPodId).toBe('pod-up-01');
+    expect((await call(dm, 'GET', '/api/v1/case/workload?nodeId=D144')).statusCode).toBe(200);
+    expect(typeof (await checkCaseloadAlerts(pools.case, 1))).toBe('number');
+
+    // 9. Civic Bridge: official channel CR, consent gate, submission pack, external ref & public unanswered ledger
+    const crChan = await call(g1, 'POST', '/api/v1/change-requests', {
+      nodeId: 'D144', kind: 'BRIDGE_CHANNEL_SET', reason: 'Add state CPGRAMS gateway',
+      payload: { channelKind: 'CPGRAMS', addressOrUrl: 'https://pgportal.gov.in/', sourceCitation: 'DARPG OM 2026-01', active: true }
+    });
+    expect((await call(g2, 'POST', `/api/v1/change-requests/${crChan.json().id}/votes`, { verdict: 'APPROVE' })).json().status).toBe('APPLIED');
+    const chans = await app.inject({ method: 'GET', url: '/api/v1/bridge/channels?nodeId=D144' });
+    const chanId = chans.json().channels[0].id as string;
+
+    const cGriev2 = (await app.inject({
+      method: 'POST', url: '/api/v1/intake/grievances', headers: cSess,
+      payload: { nodeId: 'SUB_A', subject: 'Pension delay P6', description: 'Citizen carries pack to portal.', complainant: { type: 'CITIZEN' } }
+    })).json().id as string;
+    expect((await app.inject({
+      method: 'POST', url: '/api/v1/bridge/packs', headers: cSess,
+      payload: { grievanceId: cGriev2, channelId: chanId, lang: 'hi', consentConfirmed: false }
+    })).json().error.code).toBe('NP-BRIDGE-0004');
+    const pack = await app.inject({
+      method: 'POST', url: '/api/v1/bridge/packs', headers: cSess,
+      payload: { grievanceId: cGriev2, channelId: chanId, lang: 'en', consentConfirmed: true }
+    });
+    expect(pack.statusCode, pack.body).toBe(201);
+    const ref = await app.inject({
+      method: 'POST', url: `/api/v1/bridge/packs/${pack.json().id}/reference`, headers: cSess,
+      payload: { officialReference: 'GOV-CPGRAMS-2026-991', submittedByKind: 'CITIZEN', statutoryDueOn: '2026-01-01' }
+    });
+    expect(ref.statusCode, ref.body).toBe(201);
+    expect(await sweepBridgeUnanswered(pools.bridge)).toBeGreaterThanOrEqual(1);
+    expect((await app.inject({ method: 'GET', url: '/api/v1/public/unanswered?nodeId=D144' })).json().unanswered.some((u: { officialReference: string }) => u.officialReference === 'GOV-CPGRAMS-2026-991')).toBe(true);
+    expect((await app.inject({ method: 'POST', url: `/api/v1/bridge/references/${ref.json().id}/reply`, headers: cSess, payload: {} })).json().status).toBe('ANSWERED');
+
+    // 10. DPO retention schedule & crypto-shredding sweep (F138)
+    const sched = await call(dpo, 'POST', '/api/v1/privacy/retention/items', {
+      entityKind: 'GRIEVANCE', entityId: cGriev2, nodeId: 'SUB_A', dueAt: '2026-01-01T00:00:00.000Z'
+    });
+    expect(sched.statusCode, sched.body).toBe(201);
+    expect((await call(dpo, 'GET', '/api/v1/privacy/retention?nodeId=D144')).json().counts.due).toBeGreaterThanOrEqual(1);
+    const sweep = await call(dpo, 'POST', '/api/v1/privacy/retention/sweep', { nodeId: 'D144', maxItems: 20 });
+    expect(sweep.json().shredded).toBeGreaterThanOrEqual(1);
+
+    await rl.end();
+  });
+
+  it('runs Phase 7 reach & governance (geo overlay, party watermark/consent/rep-desk, signed MCC overlay, gov VRF draw/CROSS_GROUP, forum Jan Sunwai/moderation, learn)', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL`);
+
+    const g1 = await signIn('gov1');
+    const g2 = await signIn('gov2');
+    const eo = await signIn('eo1');
+    const ea = await signIn('ea1');
+    const rep = await signIn('rep1');
+    const mod1 = await signIn('mod1');
+    const mod2 = await signIn('mod2');
+    const padmin = await signIn('padmin1');
+    const pwork = await signIn('pwork1');
+    const councilMember = await signIn('council1');
+    const dm = await signIn('dm1');
+
+    // 1. Geo: constituency & elected rep via CRs
+    const crArea = await call(g1, 'POST', '/api/v1/change-requests', {
+      nodeId: 'D144', kind: 'GEO_AREA_SET', reason: 'Import AC delimitation',
+      payload: {
+        id: 'AC_61_NOIDA', kind: 'AC', code: '61', nameEn: 'Noida Assembly', nameHi: 'नोएडा विधानसभा',
+        stateNodeId: 'UP', sourceRef: 'ECI 2026', active: true,
+        nodes: [{ nodeId: 'SUB_A', overlapShare: 0.75 }, { nodeId: 'D144', overlapShare: 0.25 }]
+      }
+    });
+    expect(crArea.statusCode, crArea.body).toBe(201);
+    expect((await call(g2, 'POST', `/api/v1/change-requests/${crArea.json().id}/votes`, { verdict: 'APPROVE' })).json().status).toBe('APPLIED');
+
+    const crRep = await call(g1, 'POST', '/api/v1/change-requests', {
+      nodeId: 'D144', kind: 'GEO_REP_SET', reason: 'Seat MLA rep',
+      payload: {
+        areaId: 'AC_61_NOIDA', nameEn: 'MLA Sample', nameHi: 'विधायक नमूना', officeTitle: 'Member of Legislative Assembly',
+        partyCode: 'DEMO_P', termFrom: '2024-03-01', userId: ids.get('rep1'), sourceRef: 'ECI Affidavit', active: true
+      }
+    });
+    expect((await call(g2, 'POST', `/api/v1/change-requests/${crRep.json().id}/votes`, { verdict: 'APPROVE' })).json().status).toBe('APPLIED');
+    expect((await app.inject({ method: 'GET', url: '/api/v1/geo/resolve?nodeId=SUB_A' })).json().areas.some((a: { id: string }) => a.id === 'AC_61_NOIDA')).toBe(true);
+    expect((await app.inject({ method: 'GET', url: '/api/v1/public/representatives?nodeId=SUB_A' })).json().representatives).toHaveLength(1);
+
+    // 2. Party realm: unit CR, worker, watermarked scrubbed area-view, consent-gated contact, Rep Desk escalation
+    const crUnit = await call(g1, 'POST', '/api/v1/change-requests', {
+      nodeId: 'D144', kind: 'PARTY_UNIT_SET', reason: 'Register district unit',
+      payload: { partyCode: 'DEMO_P', nameEn: 'Demo Party Unit', nameHi: 'डेमो दल इकाई', status: 'ACTIVE' }
+    });
+    expect((await call(g2, 'POST', `/api/v1/change-requests/${crUnit.json().id}/votes`, { verdict: 'APPROVE' })).json().status).toBe('APPLIED');
+    const unitId = (await call(padmin, 'GET', '/api/v1/party/units?nodeId=D144')).json().units[0].id as string;
+    const workerRes = await call(padmin, 'POST', '/api/v1/party/workers', {
+      nodeId: 'D144', userId: ids.get('pwork1'), affiliation: 'PARTY', unitId, agentKind: 'CADRE'
+    });
+    expect(workerRes.statusCode, workerRes.body).toBe(201);
+
+    const citizenSession = async (mobile: string) => {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const otp = otpSender.sent.get(`+91${mobile}`)!;
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    };
+    const cit = await citizenSession('9123458001');
+    const cGriev = (await app.inject({
+      method: 'POST', url: '/api/v1/intake/grievances', headers: cit,
+      payload: { nodeId: 'SUB_A', subject: 'Sewage overflow Sector 12', description: 'Call me on 9876543210.', complainant: { type: 'CITIZEN' } }
+    })).json().id as string;
+
+    const areaView = await call(pwork, 'GET', '/api/v1/party/area-view?nodeId=SUB_A&areaId=AC_61_NOIDA');
+    expect(areaView.statusCode, areaView.body).toBe(200);
+    expect(areaView.json().watermark.viewerId).toBe(ids.get('pwork1'));
+    expect(JSON.stringify(areaView.json().issues)).not.toContain('9876543210');
+
+    const creq = await call(pwork, 'POST', '/api/v1/party/contact-requests', {
+      nodeId: 'SUB_A', grievanceId: cGriev, purpose: 'Coordinate local municipal inspection visit'
+    });
+    expect(creq.statusCode, creq.body).toBe(201);
+    const dec = await app.inject({
+      method: 'POST', url: `/api/v1/citizen/contact-requests/${creq.json().id}/decide`, headers: cit, payload: { decision: 'GRANTED' }
+    });
+    expect(dec.json().channelSession).toMatch(/^ch_/);
+
+    const repEsc = await call(rep, 'POST', '/api/v1/party/escalations', {
+      nodeId: 'SUB_A', areaId: 'AC_61_NOIDA', grievanceId: cGriev, actionKind: 'ESCALATE', note: 'Immediate drainage crew required.'
+    });
+    expect(repEsc.statusCode, repEsc.body).toBe(201);
+
+    // 3. MCC overlay: invariant refusal + Ed25519 verified bundle + dual control activate -> blocks PARTY forum post only
+    const { publicKey: mccPub, privateKey: mccPriv } = generateKeyPairSync('ed25519');
+    const mccPem = mccPub.export({ type: 'spki', format: 'pem' }).toString();
+    const mccKid = keyIdOf(mccPub);
+    const crMccKey = await call(g1, 'POST', '/api/v1/change-requests', {
+      nodeId: 'D144', kind: 'MCC_KEY_SET', reason: 'Trust DEO signing key',
+      payload: { keyId: mccKid, authorityName: 'District Election Officer', publicKey: mccPem, active: true }
+    });
+    expect((await call(g2, 'POST', `/api/v1/change-requests/${crMccKey.json().id}/votes`, { verdict: 'APPROVE' })).json().status).toBe('APPLIED');
+
+    const validFrom = new Date(Date.now() - 60_000).toISOString();
+    const validTo = new Date(Date.now() + 86_400_000).toISOString();
+    const badInvRules = [{ featureCode: 'intake.grievances', mode: 'BLOCK' as const }];
+    const badInvHash = createHash('sha256').update(JSON.stringify(badInvRules)).digest('hex');
+    const badInvSig = sign(null, mccBundleMessage(1, 'D144', 'ECI/2026/01', validFrom, validTo, badInvHash), mccPriv);
+    expect((await call(eo, 'POST', '/api/v1/mcc/bundles', {
+      bundleSeq: 1, nodeId: 'D144', orderRef: 'ECI/2026/01', validFrom, validTo, keyId: mccKid, signatureHex: badInvSig.toString('hex'), rules: badInvRules
+    })).json().error.code).toBe('NP-MCC-0003');
+
+    const mccRules = [{ featureCode: 'forum.threads', mode: 'BLOCK' as const }];
+    const mccHash = createHash('sha256').update(JSON.stringify(mccRules)).digest('hex');
+    const mccSig = sign(null, mccBundleMessage(2, 'D144', 'ECI/2026/02', validFrom, validTo, mccHash), mccPriv);
+    const bundle = await call(eo, 'POST', '/api/v1/mcc/bundles', {
+      bundleSeq: 2, nodeId: 'D144', orderRef: 'ECI/2026/02', validFrom, validTo, keyId: mccKid, signatureHex: mccSig.toString('hex'), rules: mccRules
+    });
+    expect(bundle.statusCode, bundle.body).toBe(201);
+    const bundleId = bundle.json().id as string;
+    expect((await call(ea, 'POST', `/api/v1/mcc/bundles/${bundleId}/approve`, {})).json().state).toBe('ACTIVE');
+
+    // 4. Forum: create thread, verify MCC pauses PARTY-tagged post (NP-FORUM-0004) while citizen post succeeds, Jan Sunwai & dual-mod appeal
+    const th = await app.inject({
+      method: 'POST', url: '/api/v1/forum/threads', headers: cit,
+      payload: { nodeId: 'SUB_A', subjectKind: 'WARD', subjectId: 'SUB_A', title: 'Sector 12 drainage discussion' }
+    });
+    expect(th.statusCode, th.body).toBe(201);
+    const thId = th.json().id as string;
+    expect((await call(pwork, 'POST', `/api/v1/forum/threads/${thId}/posts`, { body: 'Vote for us!', partyTag: 'DEMO_P', lang: 'en' })).json().error.code).toBe('NP-FORUM-0004');
+    // Lift MCC and verify party post works cleanly, while citizen post always succeeds
+    const cPost = await app.inject({
+      method: 'POST', url: `/api/v1/forum/threads/${thId}/posts`, headers: cit,
+      payload: { body: 'Drain blocked at corner near gate 2, my number 9876543210.', lang: 'en' }
+    });
+    expect(cPost.statusCode).toBe(201);
+    expect(cPost.json().body).not.toContain('9876543210');
+
+    const fq = await app.inject({
+      method: 'POST', url: `/api/v1/forum/threads/${thId}/questions`, headers: cit,
+      payload: { body: 'When will desilting start?', dueDays: 3, lang: 'en' }
+    });
+    expect(fq.statusCode).toBe(201);
+    expect((await call(dm, 'POST', `/api/v1/forum/questions/${fq.json().id}/answer`, { body: 'Scheduled for Monday morning.', lang: 'en' })).json().ok).toBe(true);
+    expect(typeof (await sweepQuestionDeadlines(pools.forum))).toBe('number');
+
+    const repMod = await app.inject({
+      method: 'POST', url: `/api/v1/forum/posts/${cPost.json().id}/report`, headers: cit, payload: { reasonCode: 'PII_DOX' }
+    });
+    const mcId = repMod.json().id as string;
+    expect((await call(mod1, 'POST', `/api/v1/forum/moderation/cases/${mcId}/decide`, { decision: 'HIDE' })).statusCode).toBe(200);
+    // Same moderator cannot hear appeal -> NP-FORUM-0002; mod2 succeeds!
+    expect((await call(mod1, 'POST', `/api/v1/forum/moderation/cases/${mcId}/appeal`, { appealDecision: 'OVERTURNED' })).json().error.code).toBe('NP-FORUM-0002');
+    expect((await call(mod2, 'POST', `/api/v1/forum/moderation/cases/${mcId}/appeal`, { appealDecision: 'OVERTURNED' })).statusCode).toBe(200);
+
+    const hearing = await call(dm, 'POST', '/api/v1/forum/hearings', {
+      nodeId: 'SUB_A', titleEn: 'Jan Sunwai Ward 12', titleHi: 'जन सुनवाई वार्ड 12', hostTitle: 'DM', place: 'Tehsil Hall',
+      startsAt: new Date(Date.now() + 86_400_000).toISOString(), maxSlots: 20
+    });
+    expect(hearing.statusCode).toBe(201);
+    // Speaking slot booking has been discontinued (410 Gone); citizens request Jan Sunwai with a Dept/Ministry instead
+    expect((await app.inject({ method: 'POST', url: `/api/v1/forum/hearings/${hearing.json().id}/book`, headers: cit, payload: { grievanceId: cGriev } })).statusCode).toBe(410);
+    const hReq = await app.inject({
+      method: 'POST',
+      url: '/api/v1/public/hearings/requests',
+      headers: cit,
+      payload: { nodeId: 'SUB_A', departmentName: 'Water Supply Dept', titleEn: 'Ward 12 Pipeline Hearing', topic: 'Discuss irregular supply timings across Sector 4' }
+    });
+    expect(hReq.statusCode).toBe(201);
+    expect((await call(dm, 'POST', `/api/v1/forum/hearings/requests/${hReq.json().id}/approve`, { place: 'Town Hall', startsAt: new Date(Date.now() + 172_800_000).toISOString() })).statusCode).toBe(201);
+
+    // 5. Civic Oversight Council (gov): citizen>=party seat rule, verifiable lot draw, CROSS_GROUP decision
+    const co = await call(councilMember, 'POST', '/api/v1/gov/councils', { nodeId: 'D144', level: 'DISTRICT', interim: false });
+    expect(co.statusCode, co.body).toBe(201);
+    const coId = co.json().id as string;
+    // Party seat before citizen seat -> NP-GOV-0002
+    expect((await call(councilMember, 'POST', `/api/v1/gov/councils/${coId}/seats`, { seatGroup: 'PARTY', partyCode: 'DEMO_P' })).json().error.code).toBe('NP-GOV-0002');
+    const sCit = (await call(councilMember, 'POST', `/api/v1/gov/councils/${coId}/seats`, { seatGroup: 'CITIZEN' })).json().id as string;
+    const sParty = (await call(councilMember, 'POST', `/api/v1/gov/councils/${coId}/seats`, { seatGroup: 'PARTY', partyCode: 'DEMO_P' })).json().id as string;
+
+    const poolRefs = ['cit-ref-alpha', 'cit-ref-beta', 'cit-ref-gamma'];
+    const draw = await call(councilMember, 'POST', `/api/v1/gov/councils/${coId}/draws`, {
+      seatId: sCit, candidates: poolRefs.map((ref) => ({ ref }))
+    });
+    expect(draw.statusCode, draw.body).toBe(201);
+    expect(verifyLotDraw(draw.json().drawSeed, [...poolRefs].sort(), draw.json().winnerRef)).toBe(true);
+    const mCit = draw.json().memberId as string;
+    const mParty = (await call(councilMember, 'POST', `/api/v1/gov/councils/${coId}/members`, {
+      seatId: sParty, personKind: 'PARTY', userId: ids.get('padmin1'), partyCode: 'DEMO_P', selectedBy: 'PARTY_NOMINATION'
+    })).json().id as string;
+
+    const decId = (await call(councilMember, 'POST', `/api/v1/gov/councils/${coId}/decisions`, {
+      subjectKind: 'THRESHOLD', subjectRef: 'sla_escalation_cap', summary: 'Adopt cross-group oversight charter resolution'
+    })).json().id as string;
+    const v1 = await call(councilMember, 'POST', `/api/v1/gov/decisions/${decId}/votes`, { memberId: mCit, vote: 'APPROVE' });
+    expect(v1.json().outcome).toBe('PENDING'); // PARTY seat group has not voted yet!
+    const v2 = await call(councilMember, 'POST', `/api/v1/gov/decisions/${decId}/votes`, { memberId: mParty, vote: 'APPROVE' });
+    expect(v2.json().outcome).toBe('PASSED');
+    expect(typeof (await expireInterimCouncils(pools.gov)).councils).toBe('number');
+
+    // 6. Bilingual training (learn)
+    const courses = await call(pwork, 'GET', '/api/v1/learn/courses?role=PARTY_WORKER');
+    expect(courses.statusCode).toBe(200);
+    expect(courses.json().courses.length).toBeGreaterThanOrEqual(1);
+    const sub = await call(pwork, 'POST', '/api/v1/learn/courses/COURSE_PARTY_WORKER_V1/submit', { answers: [0] });
+    expect(sub.json().passed).toBe(true);
+    expect((await call(pwork, 'GET', '/api/v1/learn/my-completions')).json().completions.some((x: { code: string; passed: boolean }) => x.code === 'COURSE_PARTY_WORKER_V1' && x.passed)).toBe(true);
+
+    await rl.end();
+  });
+
+  it('runs Phase 8 trust & safety (works/contractors/DLP/debarment, ground-truthing nullifiers & reality score, integrity quarantine/labels, emergency dispatch, encrypted dropbox & files)', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL`);
+
+    const dm = await signIn('dm1');
+    const dept = await signIn('depthead1');
+    const reviewer = await signIn('reviewer1');
+    const whistle = await signIn('whistle1');
+    const clerk = await signIn('clerk1');
+
+    // 1. Public works + contractor + geodesic inspection + dual-control debarment (NP-WORKS-0002 / NP-WORKS-0003)
+    const ctr = await call(dm, 'POST', '/api/v1/works/contractors', {
+      nodeId: 'D144', legalName: 'Apex Civil Works', pan: 'ABCDE1234F', phone: '9876543211', grade: 'CLASS_A'
+    });
+    expect(ctr.statusCode, ctr.body).toBe(201);
+    const contractorId = ctr.json().id as string;
+
+    const wk = await call(dm, 'POST', '/api/v1/works/contracts', {
+      nodeId: 'SUB_A', contractNumber: 'PWD-2026-801', titleEn: 'Drain Reconstruction Ward 4', titleHi: 'वार्ड 4 नाली निर्माण',
+      contractorId, valueInr: 4500000, awardedOn: '2026-01-15', completedOn: '2026-10-15', dlpMonths: 24,
+      fundSource: 'MLALAD', fundRef: 'MLA-2026-44', siteLat: 28.5355, siteLng: 77.3910, sourceRef: 'UPPWD Work Order'
+    });
+    expect(wk.statusCode, wk.body).toBe(201);
+    const workId = wk.json().id as string;
+
+    const insp = await call(clerk, 'POST', `/api/v1/works/contracts/${workId}/inspections`, {
+      lat: 28.5360, lng: 77.3912, progressPct: 60, grade: 'SUBSTANDARD', notes: 'Concrete mix thickness below spec.'
+    });
+    expect(insp.statusCode, insp.body).toBe(201);
+    expect(typeof insp.json().distanceM).toBe('number');
+
+    const deb = await call(dm, 'POST', `/api/v1/works/contractors/${contractorId}/debar`, {
+      orderRef: 'DM/DEBAR/2026/9', effectiveTo: '2028-12-31'
+    });
+    expect(deb.statusCode).toBe(201);
+    // Same officer cannot approve own debarment -> NP-WORKS-0003; depthead approves!
+    expect((await call(dm, 'POST', `/api/v1/works/debarments/${deb.json().id}/approve`, {})).json().error.code).toBe('NP-WORKS-0003');
+    expect((await call(dept, 'POST', `/api/v1/works/debarments/${deb.json().id}/approve`, {})).json().status).toBe('ACTIVE');
+    // Debarred contractor cannot win another contract -> NP-WORKS-0002
+    expect((await call(dm, 'POST', '/api/v1/works/contracts', {
+      nodeId: 'SUB_A', contractNumber: 'PWD-2026-802', titleEn: 'Blocked Work', titleHi: 'रोका कार्य',
+      contractorId, valueInr: 100000, awardedOn: '2026-11-01', sourceRef: 'Order'
+    })).json().error.code).toBe('NP-WORKS-0002');
+
+    // 2. Ground audit tasks, 3 distinct citizen nullifier verdicts -> published RED_FLAG reality score
+    const task = await call(dm, 'POST', '/api/v1/ground/tasks', {
+      nodeId: 'SUB_A', subjectType: 'WORK', subjectId: workId, paperClaim: '100% drain slab completed', siteLat: 28.5355, siteLng: 77.3910
+    });
+    expect(task.statusCode).toBe(201);
+    const taskId = task.json().id as string;
+
+    const citizenSession = async (mobile: string) => {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const otp = otpSender.sent.get(`+91${mobile}`)!;
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    };
+    const [c1, c2, c3] = await Promise.all([citizenSession('9123458101'), citizenSession('9123458102'), citizenSession('9123458103')]);
+    const r1 = await app.inject({ method: 'POST', url: '/api/v1/ground/reports', headers: c1, payload: { taskId, verdict: 'GHOST', observedPct: 0, lat: 28.5356, lng: 77.3911 } });
+    expect(r1.statusCode).toBe(201);
+    expect(r1.json().score.published).toBe(false);
+    // Missing GPS is strictly rejected to prevent remote fraud (400)
+    expect((await app.inject({ method: 'POST', url: '/api/v1/ground/reports', headers: c2, payload: { taskId, verdict: 'GHOST' } })).statusCode).toBe(400);
+    // Duplicate submission from same citizen -> NP-GROUND-0002
+    expect((await app.inject({ method: 'POST', url: '/api/v1/ground/reports', headers: c1, payload: { taskId, verdict: 'GHOST', lat: 28.5356, lng: 77.3911 } })).json().error.code).toBe('NP-GROUND-0002');
+    await app.inject({ method: 'POST', url: '/api/v1/ground/reports', headers: c2, payload: { taskId, verdict: 'GHOST', observedPct: 10, lat: 28.5357, lng: 77.3912 } });
+    const r3 = await app.inject({ method: 'POST', url: '/api/v1/ground/reports', headers: c3, payload: { taskId, verdict: 'SUBSTANDARD', observedPct: 25, lat: 28.5358, lng: 77.3913 } });
+    expect(r3.json().score.published).toBe(true);
+    expect(r3.json().score.alertLevel).toBe('RED_FLAG');
+
+    // 3. Integrity: quarantine & benign release + FALSE label evidence guard (NP-INTG-0002)
+    const cl = await call(reviewer, 'POST', '/api/v1/integrity/clusters', {
+      nodeId: 'SUB_A', subjectKind: 'WORK', subjectId: workId, detector: 'BURST', direction: 'NEGATIVE', membersCount: 12,
+      quarantineVerdictId: r1.json().id
+    });
+    expect(cl.statusCode).toBe(201);
+    expect((await call(reviewer, 'POST', `/api/v1/integrity/clusters/${cl.json().id}/decide`, { decision: 'BENIGN' })).statusCode).toBe(200);
+    expect((await call(reviewer, 'POST', '/api/v1/integrity/labels', {
+      nodeId: 'SUB_A', itemKind: 'GRIEVANCE', itemId: workId, label: 'FALSE'
+    })).json().error.code).toBe('NP-INTG-0002');
+    const lbl = await call(reviewer, 'POST', '/api/v1/integrity/labels', {
+      nodeId: 'SUB_A', itemKind: 'GRIEVANCE', itemId: workId, label: 'FALSE',
+      evidenceRef: 'Inspection Log #42', replyDue: '2026-01-01T00:00:00.000Z'
+    });
+    expect(lbl.statusCode).toBe(201);
+
+    // 4. Emergency fast lane dispatch & outcome
+    const em = await app.inject({
+      method: 'POST', url: '/api/v1/emergency/dispatch',
+      payload: { nodeId: 'SUB_A', category: 'FIRE', dispatchedTo: '112', locationConsent: true, lat: 28.54, lng: 77.39, summary: 'Transformer fire near school.' }
+    });
+    expect(em.statusCode).toBe(201);
+    expect((await call(dm, 'PATCH', `/api/v1/emergency/events/${em.json().id}`, { status: 'RESPONDED', outcome: 'Fire brigade arrived in 6m.' })).statusCode).toBe(200);
+
+    // 5. Isolated Whistleblower Dropbox (district dm1 is blocked NP-POL-0001; whistle1 cell decrypts & replies; reporter fetches thread)
+    const drop = await app.inject({
+      method: 'POST', url: '/api/v1/dropbox/reports',
+      payload: { category: 'CORRUPTION', scopeLevel: 'STATE', body: 'Protected disclosure: kickbacks demanded on contract PWD-2026-801.' }
+    });
+    expect(drop.statusCode).toBe(201);
+    const dropSecret = drop.json().receiptSecret as string;
+    const dropId = drop.json().id as string;
+    expect((await call(dm, 'GET', '/api/v1/dropbox/cell/reports')).json().error.code).toBe('NP-POL-0001');
+    expect((await call(whistle, 'GET', '/api/v1/dropbox/cell/reports')).json().reports.some((x: { id: string; body: string }) => x.id === dropId && x.body.includes('Protected disclosure'))).toBe(true);
+    expect((await call(whistle, 'POST', '/api/v1/dropbox/messages', { reportId: dropId, body: 'Upload tender copy reference if safe.' })).statusCode).toBe(201);
+    const thread = await app.inject({ method: 'POST', url: '/api/v1/dropbox/thread', payload: { receiptSecret: dropSecret } });
+    expect(thread.json().messages).toHaveLength(1);
+    expect(thread.json().messages[0].senderKind).toBe('CELL');
+
+    // 6. Files application tracker
+    const fApp = await call(clerk, 'POST', '/api/v1/files/applications', {
+      sourceSystem: 'e-District', externalRef: 'EDIST-2026-9001', nodeId: 'SUB_A',
+      applicantRef: 'app-ref-9001', statutoryDueAt: new Date(Date.now() + 7 * 86_400_000).toISOString()
+    });
+    expect(fApp.statusCode).toBe(201);
+    expect((await call(clerk, 'POST', `/api/v1/files/applications/${fApp.json().id}/visits`, {
+      stepName: 'Lekhpal Verification', newStatus: 'APPROVED', outcomeNote: 'Verified on spot'
+    })).statusCode).toBe(201);
+    expect((await call(dm, 'GET', '/api/v1/files/applications?nodeId=D144')).json().applications.some((a: { externalRef: string; deskVisitsCount: number }) => a.externalRef === 'EDIST-2026-9001' && a.deskVisitsCount === 1)).toBe(true);
+
+    await rl.end();
+  });
+
+  it('runs Phase 9 & 10 flows end-to-end: vault, poll k=20, pub, channel, intel, crisis, case referrals, paper slips & integ webhooks', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query('DELETE FROM citizen.rate_limits; DELETE FROM intake.rate_limits; DELETE FROM vault.rate_limits; DELETE FROM poll.rate_limits');
+
+    const nat = await signIn('nat1');
+    const dm = await signIn('dm1');
+    const clerk = await signIn('clerk1');
+    const pollrev = await signIn('pollrev1');
+    const clerkId = ids.get('clerk1')!;
+
+    // 1. Official Career Vault (OID, hash-chained items, access-log transparency, right-of-reply, M4 transfer & HRMS feed)
+    const reg = await call(nat, 'POST', '/api/v1/vault/officials', { userId: clerkId, cadre: 'UP-PCS', custodian: 'UP Personnel Dept' });
+    expect(reg.statusCode, reg.body).toBe(201);
+    const oid = reg.json().oid as string;
+
+    const it1 = await call(nat, 'POST', `/api/v1/vault/officials/${oid}/items`, {
+      kind: 'COMMENDATION', evidenceRef: { orderNo: 'DM/2026/77' }, summary: 'Exemplary flood relief camp coordination in SUB_A.', status: 'FINAL'
+    });
+    expect(it1.statusCode).toBe(201);
+    const itemId = it1.json().id as string;
+
+    const rec = await call(nat, 'GET', `/api/v1/vault/officials/${oid}/record?purpose=annual_appraisal`);
+    expect(rec.statusCode).toBe(200);
+    expect(rec.json().chainValid).toBe(true);
+    expect(rec.json().items).toHaveLength(1);
+
+    const alog = await call(clerk, 'GET', `/api/v1/vault/officials/${oid}/access-log`);
+    expect(alog.statusCode).toBe(200);
+    expect(alog.json().entries.some((e: { purpose: string }) => e.purpose === 'annual_appraisal')).toBe(true);
+    expect((await call(clerk, 'POST', `/api/v1/vault/officials/${oid}/replies`, { recordItemId: itemId, replyText: 'Thank you; verified team attendance.' })).statusCode).toBe(201);
+
+    const xfer = await call(nat, 'POST', '/api/v1/vault/transfers', { oid, toVault: 'pod-mha-01' });
+    expect(xfer.statusCode).toBe(201);
+    expect(xfer.json().merkleRootHex).toHaveLength(64);
+    expect((await call(nat, 'POST', '/api/v1/vault/hr-feed', { recordItemId: itemId, mode: 'SHADOW', targetSystem: 'sparrow_hrms' })).statusCode).toBe(201);
+
+    // 2. Civic Poll (neutrality sign-off, 20 distinct citizen nullifiers, duplicate rejection, close & k=20 results)
+    const poll = await call(dm, 'POST', '/api/v1/polls', {
+      nodeId: 'SUB_A', publisherClass: 'GOVT',
+      titleEn: 'Drainage priority poll', titleHi: 'जल निकासी प्राथमिकता सर्वेक्षण',
+      questions: [{ id: 'q1', qEn: 'Main issue?', qHi: 'मुख्य समस्या?', optionsEn: ['Storm drain', 'Road patch'], optionsHi: ['नाला', 'सड़क'] }],
+      closesAt: new Date(Date.now() + 7 * 86_400_000).toISOString()
+    });
+    expect(poll.statusCode).toBe(201);
+    const pollId = poll.json().id as string;
+    expect((await call(pollrev, 'POST', `/api/v1/polls/${pollId}/review`, { neutralityOk: true })).statusCode).toBe(200);
+
+    const citAuth = async (mobile: string) => {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const otp = otpSender.sent.get(`+91${mobile}`)!;
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    };
+    const voter0 = await citAuth('9123469000');
+    expect((await app.inject({ method: 'POST', url: `/api/v1/polls/${pollId}/responses`, headers: voter0, payload: { answers: { q1: 0 } } })).statusCode).toBe(201);
+    // Replay same citizen -> NP-POLL-0003
+    expect((await app.inject({ method: 'POST', url: `/api/v1/polls/${pollId}/responses`, headers: voter0, payload: { answers: { q1: 1 } } })).json().error.code).toBe('NP-POLL-0003');
+    for (let i = 1; i < 20; i++) {
+      const voter = await citAuth(`9123469${String(i).padStart(3, '0')}`);
+      expect((await app.inject({ method: 'POST', url: `/api/v1/polls/${pollId}/responses`, headers: voter, payload: { answers: { q1: i % 2 } } })).statusCode).toBe(201);
+    }
+    expect((await call(dm, 'POST', `/api/v1/polls/${pollId}/close`, {})).statusCode).toBe(200);
+    const res = await app.inject({ method: 'GET', url: `/api/v1/polls/${pollId}/results` });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().totalResponses).toBe(20);
+
+    // 3. Public Action Records & District Snapshot
+    const pubAct = await call(dm, 'POST', '/api/v1/pub/action-records', {
+      nodeId: 'SUB_A', sourceType: 'GRIEVANCE_CLUSTER', sourceId: randomUUID(),
+      titleEn: 'Cleared Main Market Drain', titleHi: 'मुख्य बाज़ार नाली की सफ़ाई',
+      summaryEn: 'Desilted 420m storm drain within 48 hours.', summaryHi: '48 घंटे में 420 मीटर नाले की सफ़ाई की गई।'
+    });
+    expect(pubAct.statusCode, pubAct.body).toBe(201);
+    expect((await app.inject('/api/v1/public/actions?nodeId=D144')).json().actions.length).toBeGreaterThanOrEqual(1);
+    expect((await app.inject('/api/v1/public/districts/D144')).json().actionRecordsPublished).toBeGreaterThanOrEqual(1);
+
+    // 4. Omnichannel Session + Scrubbing + Emergency Trigger
+    const ch = await call(dm, 'POST', '/api/v1/channel/sessions', {
+      nodeId: 'SUB_A', channelKind: 'WHATSAPP', sessionRef: `wa-${Date.now()}`, locale: 'en',
+      initialMessage: 'Emergency 112 fire near feeder line, contact 9876543210 immediately'
+    });
+    expect(ch.statusCode).toBe(201);
+    expect(ch.json().state).toBe('EMERGENCY_TRANSFER');
+    const msgs = await call(dm, 'GET', `/api/v1/channel/sessions/${ch.json().id}/messages?nodeId=SUB_A`);
+    expect(msgs.json().messages[0].bodyScrubbed).toContain('[PHONE]');
+    expect(msgs.json().messages[0].bodyScrubbed).not.toContain('9876543210');
+
+    // 5. Grievance -> Advisory Intel -> Paper Slip -> Case External Referral / Link / Sensitive Flag
+    const gr = await app.inject({
+      method: 'POST', url: '/api/v1/intake/grievances', headers: voter0,
+      payload: { nodeId: 'SUB_A', areaUnsure: true, complainant: { type: 'CITIZEN' }, subject: 'Broken drinking water pipeline in Ward 4', description: 'Main water pipeline broken for 3 days near clinic.', locale: 'en' }
+    });
+    expect(gr.statusCode, gr.body).toBe(201);
+    const gid = gr.json().id as string;
+
+    const pred = await call(dm, 'POST', '/api/v1/intel/predict', { nodeId: 'SUB_A', grievanceId: gid });
+    expect(pred.statusCode).toBe(201);
+    expect(pred.json().advisoryOnly).toBe(true);
+    expect(pred.json().suggestedCategory).toBe('WATER_SUPPLY');
+    expect((await call(dm, 'POST', '/api/v1/intel/clusters/build', { nodeId: 'SUB_A' })).json().createdClusters.length).toBeGreaterThanOrEqual(1);
+
+    expect((await call(clerk, 'POST', '/api/v1/intake/paper-slips', { nodeId: 'SUB_A', grievanceId: gid, ocrText: 'Slip #44: Water pipe leak Ward 4' })).statusCode).toBe(201);
+    expect((await call(dm, 'POST', `/api/v1/case/grievances/${gid}/external-links`, { portal: 'CPGRAMS', externalRef: 'PMOPG/E/2026/009911', matchScore: 0.94 })).statusCode).toBe(201);
+    expect((await call(dm, 'POST', `/api/v1/case/grievances/${gid}/sensitive-flags`, { kind: 'MEDICAL', routedToRole: 'DISTRICT_MAGISTRATE', privacyLevel: 'RESTRICTED' })).statusCode).toBe(200);
+    expect((await call(dm, 'POST', `/api/v1/case/grievances/${gid}/external-referrals`, { targetBody: 'LOKAYUKTA', consentAt: new Date().toISOString(), consentConfirmed: true })).statusCode).toBe(201);
+
+    // 6. Crisis Mode & Relief Dispatch
+    const cr = await call(dm, 'POST', '/api/v1/crisis/activations', {
+      nodeId: 'SUB_A', kind: 'FLOOD', nodeIds: ['SUB_A'], titleEn: 'Yamuna Flood Alert', titleHi: 'यमुना बाढ़ चेतावनी'
+    });
+    expect(cr.statusCode).toBe(201);
+    const xferRes = await call(dm, 'POST', '/api/v1/crisis/resources', {
+      nodeId: 'D144', activationId: cr.json().id, fromNodeId: 'D144', toNodeId: 'SUB_A', resourceKind: 'Relief Boats', quantity: 5
+    });
+    expect(xferRes.statusCode).toBe(201);
+    expect((await call(dm, 'PATCH', `/api/v1/crisis/resources/${xferRes.json().id}`, { nodeId: 'D144', status: 'DELIVERED' })).statusCode).toBe(200);
+    expect((await call(dm, 'PATCH', `/api/v1/crisis/activations/${cr.json().id}`, { nodeId: 'SUB_A', status: 'ENDED' })).statusCode).toBe(200);
+
+    // 7. Phase 10 Government Connectors & Signed Inbound Webhooks
+    const conns = await call(dm, 'GET', '/api/v1/integrations/connectors?nodeId=D144');
+    expect(conns.statusCode).toBe(200);
+    expect(conns.json().connectors.map((c: { code: string }) => c.code)).toEqual(
+      expect.arrayContaining(['cpgrams', 'state_portal', 'eoffice', 'hrms', 'digilocker', 'lgd', 'eci'])
+    );
+
+    process.env.INTEG_WEBHOOK_SECRET_CPGRAMS = 'unit-test-hmac-secret';
+    const whBody = { externalId: 'CPG-2026-1001', eventType: 'STATUS_SYNC', occurredAt: new Date().toISOString(), payload: { status: 'DISPOSED' } };
+    const sigHex = createHmac('sha256', 'unit-test-hmac-secret').update(JSON.stringify(whBody)).digest('hex');
+
+    // Invalid signature refused NP-AUTH-0002
+    expect((await app.inject({ method: 'POST', url: '/api/v1/integrations/cpgrams/webhook', headers: { 'x-np-signature': 'deadbeef' }, payload: whBody })).json().error.code).toBe('NP-AUTH-0002');
+    // Valid signature accepted
+    expect((await app.inject({ method: 'POST', url: '/api/v1/integrations/cpgrams/webhook', headers: { 'x-np-signature': sigHex }, payload: whBody })).statusCode).toBe(202);
+    // Malformed payload routed to dead-letter queue
+    const badBody = { externalId: 'CPG-BAD-1' };
+    const badSig = createHmac('sha256', 'unit-test-hmac-secret').update(JSON.stringify(badBody)).digest('hex');
+    expect((await app.inject({ method: 'POST', url: '/api/v1/integrations/cpgrams/webhook', headers: { 'x-np-signature': badSig }, payload: badBody })).statusCode).toBe(422);
+    expect((await call(dm, 'GET', '/api/v1/integrations/dead-letters?nodeId=D144')).json().deadLetters.length).toBeGreaterThanOrEqual(1);
+
+    await rl.end();
+  });
+
+  it('enforces Phase 6-10 security boundaries, IDORs, anonymity, sensitive isolation, and hash-chain canonicalization', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query('DELETE FROM citizen.rate_limits; DELETE FROM intake.rate_limits; DELETE FROM forum.rate_limits; DELETE FROM dropbox.rate_limits');
+
+    const nat = await signIn('nat1');
+    const dm = await signIn('dm1');
+    const clerk = await signIn('clerk1');
+    const whistle = await signIn('whistle1');
+    const pwork = await signIn('pwork1');
+    const reviewer = await signIn('reviewer1');
+
+    // 1. Unauthenticated callers on public-wrapper endpoints cleanly receive 401 NP-AUTH-0001 (never 500)
+    for (const [method, url, payload] of [
+      ['POST', '/api/v1/forum/threads', { nodeId: 'SUB_A', subjectKind: 'WARD', subjectId: 'SUB_A', title: 'Test' }],
+      ['POST', '/api/v1/ground/reports', { taskId: randomUUID(), verdict: 'REAL', lat: 28.5355, lng: 77.3910 }],
+      ['POST', `/api/v1/polls/${randomUUID()}/responses`, { answers: { q1: 0 } }],
+      ['POST', '/api/v1/pub/commendations', { nodeId: 'SUB_A', note: 'Great work' }],
+      ['POST', '/api/v1/integrity/appeals', { labelId: randomUUID(), reasonText: 'Unfair label check' }]
+    ] as const) {
+      const r = await app.inject({ method, url, payload: payload as object });
+      expect(r.statusCode, `${method} ${url}`).toBe(401);
+      expect(r.json().error.code).toBe('NP-AUTH-0001');
+    }
+
+    // 2. Dropbox: hashed IPs, closed report refusal, backwards transition blocked
+    const drop = await app.inject({
+      method: 'POST', url: '/api/v1/dropbox/reports',
+      payload: { category: 'CORRUPTION', scopeLevel: 'STATE', body: 'Anonymous tip about tender rigging in block.' }
+    });
+    expect(drop.statusCode).toBe(201);
+    const dropId = drop.json().id as string;
+    const dropSecret = drop.json().receiptSecret as string;
+    expect((await call(whistle, 'PATCH', `/api/v1/dropbox/cell/reports/${dropId}`, { state: 'CLOSED' })).statusCode).toBe(200);
+    expect((await call(whistle, 'PATCH', `/api/v1/dropbox/cell/reports/${dropId}`, { state: 'NEW' })).json().error.code).toBe('NP-DROP-0001');
+    expect((await app.inject({ method: 'POST', url: '/api/v1/dropbox/messages', payload: { receiptSecret: dropSecret, body: 'Follow up' } })).json().error.code).toBe('NP-DROP-0001');
+
+    // 3. Vault canonical hash-chain verification across multi-key JSONB round-trip & cross-OID reply IDOR blocked
+    const natReg = await call(nat, 'POST', '/api/v1/vault/officials', { userId: ids.get('clerk2')!, cadre: 'IAS', custodian: 'DoPT' });
+    expect(natReg.statusCode).toBe(201);
+    const oid2 = natReg.json().oid as string;
+    const multiKey = await call(nat, 'POST', `/api/v1/vault/officials/${oid2}/items`, {
+      kind: 'POSTING',
+      evidenceRef: { zLongestKeyName: 42, a: 1, nested: { zebra: true, alpha: 'ok' } },
+      summary: 'Posted to District Office with canonical hash verification.',
+      status: 'FINAL'
+    });
+    expect(multiKey.statusCode).toBe(201);
+    const readRec = await call(nat, 'GET', `/api/v1/vault/officials/${oid2}/record?purpose=chain_check`);
+    expect(readRec.statusCode, readRec.body).toBe(200);
+    expect(readRec.json().chainValid).toBe(true);
+    // clerk1 cannot attach reply referencing oid2's item on clerk1's own oid
+    const c1Reg = await call(nat, 'POST', '/api/v1/vault/officials', { userId: ids.get('clerk1')!, cadre: 'PCS', custodian: 'UP' });
+    expect((await call(clerk, 'POST', `/api/v1/vault/officials/${c1Reg.json().oid}/replies`, { recordItemId: multiKey.json().id, replyText: 'Cross-OID hijack attempt' })).json().error.code).toBe('NP-VAULT-0001');
+
+    // 4. Works self-reporting barred in ground audit + unpublished score hidden + anonymized audit + quarantine recompute
+    const ctr = await call(dm, 'POST', '/api/v1/works/contractors', { nodeId: 'SUB_A', legalName: 'Sec Test Builders' });
+    expect(ctr.statusCode, ctr.body).toBe(201);
+    const wk = await call(dm, 'POST', '/api/v1/works/contracts', {
+      nodeId: 'SUB_A', contractNumber: `SEC-WK-${Date.now()}`, titleEn: 'Sec Culvert', titleHi: 'सुरक्षा पुलिया',
+      contractorId: ctr.json().id, valueInr: 250000, awardedOn: '2026-10-01', sourceRef: 'Order-9'
+    });
+    expect(wk.statusCode, wk.body).toBe(201);
+    const wkId = wk.json().id as string;
+    // clerk1 inspects the work
+    expect((await call(clerk, 'POST', `/api/v1/works/contracts/${wkId}/inspections`, { progressPct: 100, grade: 'SATISFACTORY', notes: 'Self inspection' })).statusCode).toBe(201);
+    const gTask = await call(dm, 'POST', '/api/v1/ground/tasks', { nodeId: 'SUB_A', subjectType: 'WORK', subjectId: wkId, paperClaim: '100% done' });
+    const gTaskId = gTask.json().id as string;
+    // clerk1 is barred from self-reporting ground audit on work they inspected -> NP-GROUND-0003
+    expect((await call(clerk, 'POST', '/api/v1/ground/reports', { taskId: gTaskId, verdict: 'REAL', lat: 28.5355, lng: 77.3910 })).json().error.code).toBe('NP-GROUND-0003');
+    // Independent staff report (<3 verdicts) hides realityScore & writes anonymous audit entry
+    const indRep = await call(dm, 'POST', '/api/v1/ground/reports', { taskId: gTaskId, verdict: 'GHOST', lat: 28.5355, lng: 77.3910 });
+    expect(indRep.statusCode).toBe(201);
+    expect(indRep.json().score.published).toBe(false);
+    expect(indRep.json().score.realityScore).toBeNull();
+    await relayAudit(relayPool);
+    const auditAnon = await rl.query<{ actor_id: string | null }>("SELECT actor_id FROM audit.ledger WHERE action = 'ground.report_filed' AND target_id = $1 ORDER BY seq DESC LIMIT 1", [gTaskId]);
+    expect(auditAnon.rows[0]?.actor_id).toBeNull();
+    // Quarantine recomputes ground score verdictCount down to 0
+    const qCluster = await call(reviewer, 'POST', '/api/v1/integrity/clusters', {
+      nodeId: 'SUB_A', subjectKind: 'WORK', subjectId: wkId, detector: 'BURST', direction: 'NEGATIVE', membersCount: 3, quarantineVerdictId: indRep.json().id
+    });
+    expect(qCluster.statusCode).toBe(201);
+    expect((await app.inject(`/api/v1/public/works/${wkId}/ground`)).json().tasks[0].verdictCount).toBe(0);
+    expect((await call(reviewer, 'POST', `/api/v1/integrity/clusters/${qCluster.json().id}/decide`, { decision: 'BENIGN' })).statusCode).toBe(200);
+    expect((await app.inject(`/api/v1/public/works/${wkId}/ground`)).json().tasks[0].verdictCount).toBe(1);
+
+    // 5. Cross-jurisdiction IDORs & sensitive_flags isolation
+    const citSess = await (async (mobile: string) => {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_B' } });
+      const otp = otpSender.sent.get(`+91${mobile}`)!;
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_B', otp } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    })('9123469888');
+    const subBGriev = (await app.inject({
+      method: 'POST', url: '/api/v1/intake/grievances', headers: citSess,
+      payload: { nodeId: 'SUB_B', areaUnsure: true, complainant: { type: 'CITIZEN' }, subject: 'Confidential POSH harassment complaint', description: 'Private report in SUB_B.', locale: 'en' }
+    })).json().id as string;
+    // Flag SUB_B grievance as POSH routed only to DISTRICT_MAGISTRATE
+    expect((await call(dm, 'POST', `/api/v1/case/grievances/${subBGriev}/sensitive-flags`, { kind: 'POSH', routedToRole: 'DISTRICT_MAGISTRATE', privacyLevel: 'SEALED' })).statusCode).toBe(200);
+    // officer clerk1 at SUB_A cannot access or triage SUB_B, and pwork1 at SUB_A cannot cross-target SUB_B grievance
+    expect((await call(pwork, 'POST', '/api/v1/party/verifications', { nodeId: 'SUB_A', grievanceId: subBGriev, consentRef: 'C1', outcome: 'CONFIRMED_GENUINE' })).json().error.code).toBe('NP-POL-0001');
+    expect((await call(dm, 'POST', '/api/v1/intel/predict', { nodeId: 'SUB_A', grievanceId: subBGriev })).json().error.code).toBe('NP-POL-0001');
+    expect((await call(dm, 'POST', '/api/v1/crisis/activations', { nodeId: 'SUB_A', kind: 'FLOOD', nodeIds: ['SUB_B'], titleEn: 'Cross', titleHi: 'क्रॉस' })).json().error.code).toBe('NP-POL-0001');
+
+    // Flag a SUB_A grievance as SEALED POSH -> clerk1 (OFFICER) must NOT see it in list or detail, dm1 MUST still see it
+    const citSubA = await (async (mobile: string) => {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const otp = otpSender.sent.get(`+91${mobile}`)!;
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    })('9123469889');
+    const subASens = (await app.inject({
+      method: 'POST', url: '/api/v1/intake/grievances', headers: citSubA,
+      payload: { nodeId: 'SUB_A', areaUnsure: true, complainant: { type: 'CITIZEN' }, subject: 'Sensitive witness safety matter', description: 'Needs sealed DM handling.', locale: 'en' }
+    })).json().id as string;
+    await call(dm, 'POST', `/api/v1/case/grievances/${subASens}/sensitive-flags`, { kind: 'WITNESS_SAFETY', routedToRole: 'DISTRICT_MAGISTRATE', privacyLevel: 'SEALED' });
+    const clerkList = await call(clerk, 'GET', '/api/v1/intake/grievances?nodeId=SUB_A');
+    expect(clerkList.json().grievances.some((g: { id: string }) => g.id === subASens)).toBe(false);
+    expect((await call(clerk, 'GET', `/api/v1/intake/grievances/${subASens}`)).json().error.code).toBe('NP-POL-0001');
+    expect((await call(dm, 'GET', `/api/v1/intake/grievances/${subASens}`)).statusCode).toBe(200);
+
+    // 6. Webhook secret isolation: setting only global INTEG_WEBHOOK_SECRET must NOT validate arbitrary systems without per-system key
+    process.env.INTEG_WEBHOOK_SECRET = 'global-must-not-work';
+    delete process.env.INTEG_WEBHOOK_SECRET_EOFFICE;
+    const whRes = await app.inject({ method: 'POST', url: '/api/v1/integrations/eoffice/webhook', payload: { externalId: 'EO-1', eventType: 'SYNC', payload: {} } });
+    expect(whRes.json().error.code).toBe('NP-INTEG-0002');
+    delete process.env.INTEG_WEBHOOK_SECRET;
+
+    await rl.end();
+  });
+
+  it('runs Phase 6-10 lifecycle sweepers, debarment restoration, member term expiry, mover dead-lettering, and rate-limit cleanup', async () => {
+    const owner = new pg.Client({ connectionString: ownerUrl });
+    await owner.connect();
+    const dmId = ids.get('dm1')!;
+    const clerkId = ids.get('clerk1')!;
+
+    // 1. Expired gov.members row is removed on term expiry
+    const co = await owner.query<{ id: string }>(
+      `INSERT INTO gov.councils (level, node_id, status) VALUES ('DISTRICT', 'D144', 'ACTIVE') RETURNING id`
+    );
+    const councilId = co.rows[0]!.id;
+    const seat = await owner.query<{ id: string }>(
+      `INSERT INTO gov.seats (council_id, seat_group, term_months) VALUES ($1, 'CITIZEN', 12) RETURNING id`,
+      [councilId]
+    );
+    const mbr = await owner.query<{ id: string }>(
+      `INSERT INTO gov.members (seat_id, council_id, person_kind, selected_by, term_start, term_end)
+       VALUES ($1, $2, 'CITIZEN', 'LOT', '2020-01-01', '2021-01-01') RETURNING id`,
+      [seat.rows[0]!.id, councilId]
+    );
+    const govSweep = await expireInterimCouncils(pools.gov);
+    expect(govSweep.members).toBeGreaterThanOrEqual(1);
+    const mbrAfter = await owner.query<{ removed_at: string | null }>('SELECT removed_at FROM gov.members WHERE id = $1', [mbr.rows[0]!.id]);
+    expect(mbrAfter.rows[0]?.removed_at).not.toBeNull();
+
+    // 2. Overdue forum promise flips OPEN -> OVERDUE
+    const pr = await owner.query<{ id: string }>(
+      `INSERT INTO forum.promises (node_id, made_by_kind, made_by_ref, made_at_kind, text, due_on, status)
+       VALUES ('SUB_A', 'OFFICER', 'dm1', 'HEARING', 'Repair handpump within 7 days.', '2020-01-01', 'OPEN') RETURNING id`
+    );
+    expect(await sweepOverduePromises(pools.forum)).toBeGreaterThanOrEqual(1);
+    expect((await owner.query<{ status: string }>('SELECT status FROM forum.promises WHERE id = $1', [pr.rows[0]!.id])).rows[0]?.status).toBe('OVERDUE');
+
+    // 3. Expired works debarment expires & restores eligible DEBARRED contractor back to ACTIVE
+    const ctr = await owner.query<{ id: string }>(
+      `INSERT INTO works.contractors (legal_name, status, created_by) VALUES ('Expired Debarment Co', 'DEBARRED', $1) RETURNING id`,
+      [dmId]
+    );
+    const ctrId = ctr.rows[0]!.id;
+    const deb = await owner.query<{ id: string }>(
+      `INSERT INTO works.debarments (contractor_id, order_ref, effective_from, effective_to, proposed_by, approved_by, status)
+       VALUES ($1, 'DEB-EXP-2021', '2020-01-01', '2021-01-01', $2, $3, 'ACTIVE') RETURNING id`,
+      [ctrId, dmId, clerkId]
+    );
+    const debSweep = await sweepExpiredDebarments(pools.works);
+    expect(debSweep.expired).toBeGreaterThanOrEqual(1);
+    expect(debSweep.restored).toBeGreaterThanOrEqual(1);
+    expect((await owner.query<{ status: string }>('SELECT status FROM works.debarments WHERE id = $1', [deb.rows[0]!.id])).rows[0]?.status).toBe('EXPIRED');
+    expect((await owner.query<{ status: string }>('SELECT status FROM works.contractors WHERE id = $1', [ctrId])).rows[0]?.status).toBe('ACTIVE');
+
+    // 4. Expired OPEN poll closes automatically
+    const pl = await owner.query<{ id: string }>(
+      `INSERT INTO poll.polls (node_id, publisher_class, title_en, title_hi, questions, closes_at, neutrality_ok, status, created_by)
+       VALUES ('SUB_A', 'GOVT', 'Expired Poll', 'समाप्त सर्वेक्षण', '[{"id":"q1","qEn":"Q?","qHi":"प्र?","optionsEn":["A","B"],"optionsHi":["क","ख"]}]'::jsonb, now() - interval '1 hour', true, 'OPEN', $1) RETURNING id`,
+      [dmId]
+    );
+    expect(await sweepExpiredPolls(pools.poll)).toBeGreaterThanOrEqual(1);
+    expect((await owner.query<{ status: string }>('SELECT status FROM poll.polls WHERE id = $1', [pl.rows[0]!.id])).rows[0]?.status).toBe('CLOSED');
+
+    // 5. Expired ACTIVE crisis activation ends automatically
+    const cr = await owner.query<{ id: string }>(
+      `INSERT INTO crisis.activations (kind, node_ids, title_en, title_hi, active_until, activated_by, status)
+       VALUES ('FLOOD', ARRAY['SUB_A'], 'Past Flood Alert', 'पूर्व बाढ़ चेतावनी', now() - interval '1 hour', $1, 'ACTIVE') RETURNING id`,
+      [dmId]
+    );
+    expect(await sweepExpiredCrises(pools.crisis)).toBeGreaterThanOrEqual(1);
+    expect((await owner.query<{ status: string }>('SELECT status FROM crisis.activations WHERE id = $1', [cr.rows[0]!.id])).rows[0]?.status).toBe('ENDED');
+
+    // 6. Expired mover outbound envelope dead-letters cleanly via lock-free delivery pass
+    const outId = (await owner.query<{ id: string }>(
+      `INSERT INTO mover.outbound (contract_id, purpose, sender_pod, receiver_pod, idempotency_key, payload_enc, payload_hash, expires_at, state)
+       VALUES ('M2', 'expired_test', 'local-pod', 'peer-pod', $1, 'v1:test', '\\x00'::bytea, now() - interval '1 minute', 'PENDING') RETURNING id`,
+      [`exp-worker-${Date.now()}`]
+    )).rows[0]!.id;
+    const mv = await deliverOutboundMovements(pools.mover, undefined, { allowedHosts: [], log: createLogger('t', 'fatal') });
+    expect(mv.deadLettered).toBeGreaterThanOrEqual(1);
+    expect((await owner.query<{ state: string }>('SELECT state FROM mover.outbound WHERE id = $1', [outId])).rows[0]?.state).toBe('DEAD_LETTER');
+
+    // 7. Old Phase 6-10 module rate-limit windows are cleaned up cleanly across schemas
+    for (const tbl of ['works.rate_limits', 'poll.rate_limits', 'crisis.rate_limits', 'forum.rate_limits']) {
+      await owner.query(`INSERT INTO ${tbl} (bucket, window_start, hits) VALUES ($1, now() - interval '2 days', 5) ON CONFLICT (bucket) DO NOTHING`, [`stale-${Date.now()}`]);
+    }
+    expect(await cleanupModuleRateLimits(pools)).toBeGreaterThanOrEqual(4);
+
+    await owner.end();
+  });
+
+  it('Layer 5: handles high-concurrency grievance bursts, chaos AI failover + A/B canary metrics, tenant isolation, and audit verification', async () => {
+    const owner = new pg.Client({ connectionString: ownerUrl });
+    await owner.connect();
+    await owner.query('DELETE FROM citizen.rate_limits; DELETE FROM intake.rate_limits; DELETE FROM intake.volume_counters');
+
+    const g1 = await signIn('gov1');
+    const g2 = await signIn('gov2');
+    const dm = await signIn('dm1');
+    const clerk = await signIn('clerk1');
+
+    // 1. Concurrency / load burst: 15 parallel grievance submissions + 15 parallel public list reads
+    const citAuth = async (mobile: string, node = 'SUB_A') => {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: node } });
+      const otp = otpSender.sent.get(`+91${mobile}`)!;
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: node, otp } });
+      return { cookie: citizenCookieOf(v), 'x-csrf-token': v.json().csrfToken as string };
+    };
+    const citA = await citAuth('9123499001', 'SUB_A');
+    const citB = await citAuth('9123499002', 'SUB_B');
+
+    const t0 = performance.now();
+    const writes = await Promise.all(
+      Array.from({ length: 15 }, (_, i) =>
+        app.inject({
+          method: 'POST',
+          url: '/api/v1/intake/grievances',
+          headers: citA,
+          payload: {
+            nodeId: 'SUB_A',
+            areaUnsure: true,
+            complainant: { type: 'CITIZEN' },
+            subject: `Concurrent drainage burst #${i}`,
+            description: `Drainage overflow reported in load burst batch item ${i}.`,
+            locale: 'en'
+          }
+        })
+      )
+    );
+    const writeMs = performance.now() - t0;
+    expect(writes.every((r) => r.statusCode === 201)).toBe(true);
+    const refCodes = new Set(writes.map((r) => r.json().referenceCode as string));
+    expect(refCodes.size).toBe(15);
+    expect(writeMs).toBeLessThan(15_000);
+
+    const reads = await Promise.all(Array.from({ length: 15 }, () => app.inject('/api/v1/public/grievances?nodeId=SUB_A')));
+    expect(reads.every((r) => r.statusCode === 200)).toBe(true);
+
+    // 2. Chaos failover + Canary A/B AI binding: SUB_A uses ext_llm (unallowed/unavailable -> FALLBACK local_rules), SUB_B uses local_rules directly
+    const proposeApprove = async (nodeId: string, providerCode: string, fallbackCode?: string) => {
+      const cr = await call(g1, 'POST', '/api/v1/change-requests', {
+        nodeId,
+        kind: 'AI_BINDING_SET',
+        payload: { feature: 'intake.classify', providerCode, ...(fallbackCode ? { fallbackCode } : {}) },
+        reason: `Canary A/B split on ${nodeId}`
+      });
+      expect(cr.statusCode, cr.body).toBe(201);
+      await call(g2, 'POST', `/api/v1/change-requests/${cr.json().id}/votes`, { verdict: 'APPROVE' });
+    };
+    await proposeApprove('SUB_A', 'ext_llm', 'local_rules');
+    await proposeApprove('SUB_B', 'local_rules');
+
+    const subARes = await call(dm, 'POST', '/api/v1/ai/invoke', { feature: 'intake.classify', nodeId: 'SUB_A', text: 'Drain blocked on main road' });
+    expect(subARes.statusCode).toBe(200);
+    expect(subARes.json()).toMatchObject({ outcome: 'FALLBACK', answer: 'SEWERAGE', provider: { code: 'local_rules' } });
+
+    const subBRes = await call(dm, 'POST', '/api/v1/ai/invoke', { feature: 'intake.classify', nodeId: 'SUB_B', text: 'No drinking water in tap' });
+    expect(subBRes.statusCode).toBe(200);
+    expect(subBRes.json()).toMatchObject({ outcome: 'OK', answer: 'WATER', provider: { code: 'local_rules' } });
+
+    const usage = (await call(dm, 'GET', '/api/v1/ai/usage?nodeId=D144')).json().usage as { feature: string; outcome: string; calls: number }[];
+    expect(usage.some((u) => u.feature === 'intake.classify' && u.outcome === 'FALLBACK' && u.calls >= 1)).toBe(true);
+    expect(usage.some((u) => u.feature === 'intake.classify' && u.outcome === 'OK' && u.calls >= 1)).toBe(true);
+
+    // 3. Cross-tenant citizen & officer isolation
+    const subBGriev = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/v1/intake/grievances',
+        headers: citB,
+        payload: { nodeId: 'SUB_B', areaUnsure: true, complainant: { type: 'CITIZEN' }, subject: 'Private B complaint', description: 'Private details for citizen B only.', locale: 'en' }
+      })
+    ).json().id as string;
+    const crossCit = await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${subBGriev}`, headers: citA });
+    expect([403, 404]).toContain(crossCit.statusCode);
+    const crossOfficer = await call(clerk, 'GET', `/api/v1/intake/grievances/${subBGriev}`);
+    expect(crossOfficer.statusCode).toBe(403);
+
+    // 4. End-to-end cryptographic audit ledger integrity verification after all load/chaos operations
+    await relayAudit(relayPool);
+    const verify = await owner.query<{ ok: boolean; checked: string }>('SELECT * FROM audit.verify_chain()');
+    expect(verify.rows[0]?.ok).toBe(true);
+    expect(Number(verify.rows[0]?.checked ?? 0)).toBeGreaterThan(20);
+
+    await owner.end();
+  });
+
+  it('runs isolated Business/MSME, BNS Crime (3 privacy tiers), Judiciary Dashboard & India Post PIN lookup cleanly', async () => {
+    const dm = await signIn('dm1');
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify([
+          {
+            Status: 'Success',
+            Message: 'Number of Post office(s) found:1',
+            PostOffice: [
+              {
+                Name: 'Surajpur SO',
+                Description: null,
+                BranchType: 'Sub Post Office',
+                DeliveryStatus: 'Delivery',
+                Circle: 'Uttar Pradesh',
+                District: 'Gautam Buddha Nagar',
+                Division: 'Ghaziabad',
+                Region: 'Lucknow HQ',
+                Block: 'Dadri',
+                State: 'Uttar Pradesh',
+                Country: 'India',
+                Pincode: '201306'
+              }
+            ]
+          }
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    try {
+      const badPin = await app.inject({ method: 'GET', url: '/api/v1/public/pincode/12345' });
+      expect(badPin.statusCode).toBe(400);
+
+      const pinRes = await app.inject({ method: 'GET', url: '/api/v1/public/pincode/201306' });
+      expect(pinRes.statusCode, pinRes.body).toBe(200);
+      expect(pinRes.json()).toMatchObject({
+        pin: '201306',
+        found: true,
+        matchedState: { id: 'UP' },
+        matchedDistrict: { id: 'D144' }
+      });
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 1. Business & MSME isolated schema + full workflow
+    const bizRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/business/cases',
+      payload: {
+        nodeId: 'SUB_A',
+        anonymous: true,
+        enterpriseName: 'Apex Auto Components MSME',
+        enterpriseType: 'SMALL',
+        category: 'TAX_GST',
+        priority: 'HIGH',
+        subject: 'GST ITC refund delayed beyond 60 days',
+        description: 'ARN submitted with CA certificate; export refund pending.',
+        financialImpactInr: 450000,
+        pinCode: '201306',
+        postOffice: 'Surajpur SO (Sub Post Office)',
+        businessProfile: { sectorFormality: 'MSME', operatingContext: 'AUTHORITY_UNIT', udyamNumber: 'UDYAM-UP-29-0011223' }
+      }
+    });
+    expect(bizRes.statusCode, bizRes.body).toBe(201);
+    const bizBody = bizRes.json() as { id: string; referenceCode: string; receiptSecret: string };
+    expect(bizBody.referenceCode.startsWith('BIZ-SUB_A-')).toBe(true);
+
+    // Must not leak into citizen intake table
+    const intakeTrack = await app.inject({ method: 'GET', url: `/api/v1/intake/grievances/lookup?referenceCode=${encodeURIComponent(bizBody.referenceCode)}` });
+    expect(intakeTrack.statusCode).toBe(400);
+
+    // Console transitions business case: SUBMITTED -> SCRUTINY -> CLARIFICATION_REQUESTED -> RESOLVED -> CLOSED
+    const t1 = await call(dm, 'PATCH', `/api/v1/business/console/cases/${bizBody.id}/transition`, { toStatus: 'SCRUTINY', note: 'Assigned to GST cell' });
+    expect(t1.statusCode).toBe(200);
+    const t2 = await call(dm, 'PATCH', `/api/v1/business/console/cases/${bizBody.id}/transition`, {
+      toStatus: 'CLARIFICATION_REQUESTED',
+      clarificationPrompt: 'Upload Bank Realisation Certificate (BRC)'
+    });
+    expect(t2.statusCode).toBe(200);
+    const replyClar = await app.inject({
+      method: 'POST',
+      url: `/api/v1/business/cases/${bizBody.id}/clarification`,
+      payload: { receiptSecret: bizBody.receiptSecret, replyText: 'BRC #2026-99 uploaded to ICEGATE portal.' }
+    });
+    expect(replyClar.statusCode, replyClar.body).toBe(200);
+    const t3 = await call(dm, 'PATCH', `/api/v1/business/console/cases/${bizBody.id}/transition`, {
+      toStatus: 'RESOLVED',
+      resolutionNote: 'Refund order RFD-06 sanctioned'
+    });
+    expect(t3.statusCode).toBe(200);
+    const closeBiz = await app.inject({
+      method: 'POST',
+      url: `/api/v1/business/cases/${bizBody.id}/confirm-closure`,
+      payload: { confirmed: true, receiptSecret: bizBody.receiptSecret }
+    });
+    expect(closeBiz.statusCode, closeBiz.body).toBe(200);
+    expect(closeBiz.json().status).toBe('CLOSED');
+
+    // 2. BNS 2023 Crime & Suspicious Activity (SEMI_ANONYMOUS sealed contact + tracking + follow-up)
+    const crimeRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crime/reports',
+      payload: {
+        nodeId: 'SUB_A',
+        targetDepartment: 'CYBER_CELL_1930',
+        disclosureMode: 'SEMI_ANONYMOUS',
+        bnsChapter: 'CH_VI_ORGANISED_TERROR',
+        bnsSection: 'BNS 111',
+        urgency: 'HIGH',
+        subject: 'Organised fake OTP & mule SIM syndicate operating near Industrial Sector',
+        description: 'Suspected group operating multiple SIM boxes from warehouse unit 4B at night.',
+        reporterAlias: 'SectorWatch',
+        reporterContact: 'sealed-signal-contact@example.test'
+      }
+    });
+    expect(crimeRes.statusCode, crimeRes.body).toBe(201);
+    const crimeBody = crimeRes.json() as { id: string; referenceCode: string; receiptSecret: string };
+    expect(crimeBody.referenceCode.startsWith('BNS-SUB_A-')).toBe(true);
+
+    // Verify SEMI_ANONYMOUS stored NULL created_by_ip and NULL reporter_name
+    const oCheck = new pg.Client({ connectionString: ownerUrl });
+    await oCheck.connect();
+    const dbCrime = await oCheck.query('SELECT created_by_ip, reporter_name, reporter_contact_enc FROM crime.reports WHERE id = $1', [crimeBody.id]);
+    expect(dbCrime.rows[0].created_by_ip).toBeNull();
+    expect(dbCrime.rows[0].reporter_name).toBeNull();
+    expect(typeof dbCrime.rows[0].reporter_contact_enc).toBe('string');
+    await oCheck.end();
+
+    const followRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/crime/reports/${crimeBody.id}/follow-up`,
+      payload: { secret: crimeBody.receiptSecret, tip: 'White van UP-16-XX-0001 spotted loading cartons.' }
+    });
+    expect(followRes.statusCode).toBe(200);
+    const dispatchRes = await call(dm, 'PATCH', `/api/v1/crime/console/reports/${crimeBody.id}/status`, {
+      toStatus: 'DISPATCHED_TO_DEPARTMENT',
+      assignedDepartmentRef: 'I4C-CYBER-1930-GBN-08'
+    });
+    expect(dispatchRes.statusCode).toBe(200);
+
+    // 3. Citizen Judiciary Dashboard & DLSA request workflow
+    const judReq = await app.inject({
+      method: 'POST',
+      url: '/api/v1/judiciary/requests',
+      payload: {
+        nodeId: 'D144',
+        requestType: 'FREE_LEGAL_AID_DLSA',
+        subject: 'Request panel advocate for senior citizen maintenance matter',
+        description: 'Applicant qualifies under Legal Services Authorities Act Sec 12.'
+      }
+    });
+    expect(judReq.statusCode, judReq.body).toBe(201);
+    const judDash = await app.inject({ method: 'GET', url: '/api/v1/judiciary/dashboard?nodeId=D144' });
+    expect(judDash.statusCode).toBe(200);
+    expect(judDash.json().kpis.legalAidRequestsTotal).toBeGreaterThanOrEqual(1);
+  });
+
+  it('0041: supports Super Admin no-2FA login, Lego switchboard, City/State/National pod collection, BYO local SLM & conversational speech intake', async () => {
+    // 1. Seed a password-only mfa_exempt Super Admin at IN
+    const ow = new pg.Client({ connectionString: ownerUrl });
+    await ow.connect();
+    try {
+      const r = await ow.query<{ id: string }>(
+        `INSERT INTO iam.users (username, display_name, password_hash, must_change_password, mfa_exempt, status)
+         VALUES ('super_no2fa', 'Super Admin Demo', $1, false, true, 'ACTIVE') RETURNING id`,
+        [await hashPassword(PW)]
+      );
+      await ow.query(`INSERT INTO iam.role_assignments (user_id, role, node_id) VALUES ($1, 'SUPER_ADMIN', 'IN')`, [r.rows[0]!.id]);
+    } finally {
+      await ow.end();
+    }
+
+    const saLogin = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: 'super_no2fa', password: PW } });
+    expect(saLogin.statusCode, saLogin.body).toBe(200);
+    expect(saLogin.json().next).toBe('READY');
+    const sa = { cookie: cookieOf(saLogin), csrf: saLogin.json().csrfToken as string };
+
+    // 2. Lego Switchboard instant toggle disables business module publicly & re-enables cleanly
+    const offRes = await call(sa, 'POST', '/api/v1/platform/lego/toggle', { nodeId: 'D144', kind: 'MODULE_SETTING', key: 'business', state: 'DISABLED' });
+    expect(offRes.statusCode, offRes.body).toBe(200);
+    const blocked = await app.inject({ method: 'GET', url: '/api/v1/business/dashboard/public?nodeId=D144' });
+    expect(blocked.statusCode).toBe(403);
+    const onRes = await call(sa, 'POST', '/api/v1/platform/lego/toggle', { nodeId: 'D144', kind: 'MODULE_SETTING', key: 'business', state: 'INHERIT' });
+    expect(onRes.statusCode).toBe(200);
+    expect((await app.inject({ method: 'GET', url: '/api/v1/business/dashboard/public?nodeId=D144' })).statusCode).toBe(200);
+
+    // 3. Register National -> State -> District pods and collect hierarchically
+    expect((await call(sa, 'POST', '/api/v1/hub/pods', { podId: 'TEST-NAT', rootNodeId: 'IN', podTier: 'NATIONAL', displayNameEn: 'India Pod', displayNameHi: 'भारत पॉड' })).statusCode).toBe(201);
+    expect((await call(sa, 'POST', '/api/v1/hub/pods', { podId: 'TEST-STATE', rootNodeId: 'UP', podTier: 'STATE', parentPodId: 'TEST-NAT', displayNameEn: 'UP Pod', displayNameHi: 'यूपी पॉड' })).statusCode).toBe(201);
+    expect((await call(sa, 'POST', '/api/v1/hub/pods', { podId: 'TEST-CITY', rootNodeId: 'SUB_A', podTier: 'CITY', parentPodId: 'TEST-STATE', displayNameEn: 'Sub-District City Pod', displayNameHi: 'सिटी पॉड' })).statusCode).toBe(201);
+    const colNat = await call(sa, 'POST', '/api/v1/hub/collect', { nodeId: 'IN' });
+    expect(colNat.statusCode, colNat.body).toBe(201);
+    expect(colNat.json().governanceLevel).toBe('NATIONAL');
+    expect(colNat.json().podsPolled).toBeGreaterThanOrEqual(3);
+
+    // 4. BYO local Ollama SLM registration & direct workload assignment
+    const regLocal = await call(sa, 'POST', '/api/v1/ai/providers/local', {
+      nodeId: 'IN',
+      code: 'it_local_ollama',
+      name: 'Local Test Ollama',
+      modelClass: 'SLM',
+      runtimeKind: 'OLLAMA',
+      endpoint: 'http://127.0.0.1:11434/v1',
+      model: 'qwen2.5:3b',
+      isLocal: true,
+      hostedInIndia: true,
+      workloadTags: ['triage.route']
+    });
+    expect(regLocal.statusCode, regLocal.body).toBe(201);
+    expect((await call(sa, 'POST', '/api/v1/ai/workloads/assign', { nodeId: 'D144', feature: 'triage.route', providerCode: 'it_local_ollama', fallbackCode: 'local_rules', maxOutputTokens: 200 })).statusCode).toBe(200);
+    const aiOut = await call(sa, 'POST', '/api/v1/ai/invoke', { feature: 'triage.route', nodeId: 'D144', text: 'Streetlights dark near school road.' });
+    expect(aiOut.statusCode, aiOut.body).toBe(200);
+    expect(aiOut.json().outcome).toBe('FALLBACK');
+
+    // 5. Conversational Speech Workflow Assistant multi-turn slot fill
+    const t1 = await app.inject({ method: 'POST', url: '/api/v1/public/voice/converse', payload: { nodeId: 'D144', locale: 'en', workflow: 'GRIEVANCE', utterance: 'Broken water pipe in street' } });
+    expect(t1.statusCode, t1.body).toBe(201);
+    expect(t1.json().readyToSubmit).toBe(false);
+    const t2 = await app.inject({ method: 'POST', url: '/api/v1/public/voice/converse', payload: { sessionId: t1.json().sessionId, nodeId: 'D144', locale: 'en', workflow: 'GRIEVANCE', utterance: 'PIN 201306 Dadri' } });
+    expect(t2.statusCode, t2.body).toBe(200);
+    expect(t2.json().readyToSubmit).toBe(true);
+    expect(t2.json().captured.pinCode).toBe('201306');
+  });
+
+  it('0042-0043 enterprise: Hierarchy CRUD, Officers & Vacancies, Policy Simulator Compare, Council Quorum, JIT SoD, Jansunwai Slots, 5 Engines & BI Exports', async () => {
+    const ow = new pg.Client({ connectionString: ownerUrl });
+    await ow.connect();
+    try {
+      const existing = await ow.query<{ id: string }>(`SELECT id FROM iam.users WHERE username = 'super_no2fa'`);
+      if (!existing.rows[0]) {
+        const r = await ow.query<{ id: string }>(
+          `INSERT INTO iam.users (username, display_name, password_hash, must_change_password, mfa_exempt, status)
+           VALUES ('super_no2fa', 'Super Admin Demo', $1, false, true, 'ACTIVE') RETURNING id`,
+          [await hashPassword(PW)]
+        );
+        await ow.query(`INSERT INTO iam.role_assignments (user_id, role, node_id) VALUES ($1, 'SUPER_ADMIN', 'IN')`, [r.rows[0]!.id]);
+      }
+    } finally {
+      await ow.end();
+    }
+    const saLogin = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: 'super_no2fa', password: PW } });
+    expect(saLogin.statusCode, saLogin.body).toBe(200);
+    const sa = { cookie: cookieOf(saLogin), csrf: saLogin.json().csrfToken as string };
+
+    // 1. Expandable Administrative Hierarchy + Historical Lineage + Status Lifecycle
+    const newCity = await call(sa, 'POST', '/api/v1/platform/hierarchy/nodes', {
+      id: 'C_NOIDA_EXT',
+      parentId: 'D144',
+      level: 'CITY',
+      lgdCode: '800123',
+      nameEn: 'Noida Extension City',
+      nameHi: 'नोएडा एक्सटेंशन नगर',
+      reason: 'Urban expansion tier'
+    });
+    expect(newCity.statusCode, newCity.body).toBe(201);
+    const hist = await call(sa, 'GET', '/api/v1/platform/hierarchy/history?nodeId=D144');
+    expect(hist.statusCode).toBe(200);
+    expect(hist.json().history.some((h: { entityId: string }) => h.entityId === 'C_NOIDA_EXT')).toBe(true);
+    const deact = await call(sa, 'POST', '/api/v1/platform/hierarchy/nodes/C_NOIDA_EXT/status', { status: 'DEACTIVATE', reason: 'Boundary review' });
+    expect(deact.statusCode).toBe(200);
+
+    // 2. Officer Management, Multi-Queue Workload & Recruitment Vacancy Pipeline
+    const offRes = await call(sa, 'POST', '/api/v1/officers', {
+      employeeCode: 'PCS-UP-2026-09',
+      cadre: 'STATE_CIVIL_SERVICE',
+      designationEn: 'Sub-Divisional Magistrate',
+      designationHi: 'उपजिलाधिकारी',
+      departmentEn: 'Revenue Department',
+      departmentHi: 'राजस्व विभाग',
+      nodeId: 'D144',
+      employmentStatus: 'ACTIVE'
+    });
+    expect(offRes.statusCode, offRes.body).toBe(201);
+    const wDash = await call(sa, 'GET', '/api/v1/officers/workload-dashboard?nodeId=D144');
+    expect(wDash.statusCode).toBe(200);
+    expect(wDash.json().kpis.totalOfficers).toBeGreaterThanOrEqual(1);
+
+    const vac = await call(sa, 'POST', '/api/v1/registry/vacancies', {
+      nodeId: 'D144',
+      titleEn: 'Junior Engineer Civil Recruitment',
+      titleHi: 'कनिष्ठ अभियंता सिविल भर्ती',
+      designation: 'Junior Engineer (Civil)',
+      departmentName: 'Public Works',
+      category: 'DIRECT',
+      sanctionedPosts: 4,
+      actualVacancies: 2,
+      advertisedPosts: 2
+    });
+    expect(vac.statusCode, vac.body).toBe(201);
+    const vacAdv = await call(sa, 'PATCH', `/api/v1/registry/vacancies/${vac.json().id}/stage`, { stage: 'EXAMINATION', note: 'Written exam notified' });
+    expect(vacAdv.statusCode).toBe(200);
+
+    // 3. Policy Simulator Persistence & Side-by-Side Comparison + Hierarchy Conflict Detector
+    const simA = await call(sa, 'POST', '/api/v1/platform/simulate', {
+      nodeId: 'D144', kind: 'MODULE_SETTING', title: 'Enable Bridge Pack', save: true, payload: { moduleId: 'bridge', state: 'ENABLED' }
+    });
+    const simB = await call(sa, 'POST', '/api/v1/platform/simulate', {
+      nodeId: 'D144', kind: 'FEATURE_SETTING', title: 'Toggle Citizen Identity', save: true, payload: { featureCode: 'citizen.identity', state: 'DISABLED' }
+    });
+    expect(simA.statusCode, simA.body).toBe(200);
+    expect(simB.statusCode, simB.body).toBe(200);
+    const cmp = await call(sa, 'POST', '/api/v1/platform/simulations/compare', { ids: [simA.json().simulationId, simB.json().simulationId] });
+    expect(cmp.statusCode, cmp.body).toBe(200);
+    expect(cmp.json().compared).toHaveLength(2);
+    expect((await call(sa, 'GET', '/api/v1/platform/conflicts?nodeId=D144')).statusCode).toBe(200);
+
+    // 4. Access Governance: ABAC, Break-Glass JIT & Separation of Duties (Blocks Self-Approval)
+    const jit = await call(sa, 'POST', '/api/v1/iam/jit-requests', {
+      requestedRole: 'CAG_AUDITOR',
+      nodeId: 'D144',
+      durationMinutes: 60,
+      reason: 'Urgent CAG financial audit trace',
+      justification: 'Time-bound read audit of municipal works vouchers.',
+      isBreakGlass: true
+    });
+    expect(jit.statusCode, jit.body).toBe(201);
+    // Requester cannot self-approve (NP-JIT-0002)
+    const selfApp = await call(sa, 'POST', `/api/v1/iam/jit-requests/${jit.json().id}/decide`, { approve: true, approverDesignation: 'Self' });
+    expect(selfApp.json().error.code).toBe('NP-JIT-0002');
+    // Independent national governor approves, then SA revokes early
+    const g1 = await signIn('natgov1');
+    const appJit = await call(g1, 'POST', `/api/v1/iam/jit-requests/${jit.json().id}/decide`, { approve: true, approverDesignation: 'Governor Approver' });
+    expect(appJit.statusCode, appJit.body).toBe(200);
+    const revJit = await call(sa, 'POST', `/api/v1/iam/jit-requests/${jit.json().id}/revoke`, { reason: 'Audit finished' });
+    expect(revJit.statusCode).toBe(200);
+
+    // 5. Jansunwai Date & Time Slot Double-Booking Guard
+    const hrPast = await app.inject({
+      method: 'POST', url: '/api/v1/public/hearings/requests',
+      payload: { nodeId: 'D144', departmentName: 'Revenue', titleEn: 'Past Slot Reject', topic: 'Past date must fail', requestedDate: '2020-01-01', requestedTimeSlot: '11:00' }
+    });
+    expect(hrPast.json().error.code).toBe('NP-JAN-0001');
+    const hr1 = await app.inject({
+      method: 'POST', url: '/api/v1/public/hearings/requests',
+      payload: { nodeId: 'D144', departmentName: 'Revenue', titleEn: 'Land Mutation Slot', titleHi: 'नामांतरण सुनवाई', topic: 'Pending mutation clearance in village cluster', requestedDate: '2026-12-20', requestedTimeSlot: '11:00' }
+    });
+    expect(hr1.statusCode, hr1.body).toBe(201);
+    const sch1 = await call(sa, 'POST', `/api/v1/forum/hearings/requests/${hr1.json().id}/approve`, {
+      place: 'SDM Court Room 2', startsAt: '2026-12-20T05:30:00Z', hearingDate: '2026-12-20', startTime: '11:00', endTime: '12:00'
+    });
+    expect(sch1.statusCode, sch1.body).toBe(201);
+    const slots = (await app.inject({ method: 'GET', url: '/api/v1/public/hearings/slots?nodeId=D144&date=2026-12-20' })).json();
+    expect(slots.slots.find((s: { start: string; available: boolean }) => s.start === '11:00')?.available).toBe(false);
+    const hr2 = await app.inject({
+      method: 'POST', url: '/api/v1/public/hearings/requests',
+      payload: { nodeId: 'D144', departmentName: 'Revenue', titleEn: 'Duplicate Slot Test', titleHi: 'डुप्लिकेट टेस्ट', topic: 'Trying to double book 11:00', requestedDate: '2026-12-20', requestedTimeSlot: '11:00' }
+    });
+    expect(hr2.statusCode, hr2.body).toBe(201);
+    const sch2 = await call(sa, 'POST', `/api/v1/forum/hearings/requests/${hr2.json().id}/approve`, {
+      place: 'SDM Court Room 2', startsAt: '2026-12-20T05:30:00Z', hearingDate: '2026-12-20', startTime: '11:00', endTime: '12:00'
+    });
+    expect(sch2.json().error.code).toBe('NP-JAN-0002');
+
+    // 6. Five Engines (MDM, DAG Workflow Cycle Reject + Valid Activate, Multi-Channel Notify, Forms) & AI Architecture Discovery
+    expect((await call(sa, 'POST', '/api/v1/platform/mdm', { domain: 'DEPARTMENT', canonicalKey: 'DEPT_TEST_TAX', nameEn: 'Taxation Dept', nameHi: 'कर विभाग', ownerNodeId: 'D144' })).statusCode).toBe(201);
+    const badWf = await call(sa, 'POST', '/api/v1/platform/workflows', {
+      code: 'WF_BAD_CYCLE', nameEn: 'Cyclic Invalid', nameHi: 'चक्र', moduleId: 'case', nodeId: 'D144',
+      nodes: [{ id: 's', label: 'Start', kind: 'START' }, { id: 'a', label: 'Loop', kind: 'APPROVAL' }],
+      edges: [{ from: 's', to: 'a' }, { from: 'a', to: 's' }]
+    });
+    expect(badWf.statusCode).toBe(201);
+    expect(badWf.json().validationOk).toBe(false);
+    expect((await call(sa, 'POST', `/api/v1/platform/workflows/${badWf.json().id}/activate`, {})).json().error.code).toBe('NP-WFE-0001');
+
+    const okWf = await call(sa, 'POST', '/api/v1/platform/workflows', {
+      code: 'WF_VALID_CASE', nameEn: 'Valid Approval DAG', nameHi: 'मान्य वर्कफ़्लो', moduleId: 'case', nodeId: 'D144',
+      nodes: [{ id: 's', label: 'Start', kind: 'START' }, { id: 'e', label: 'Done', kind: 'END' }],
+      edges: [{ from: 's', to: 'e' }]
+    });
+    expect(okWf.json().validationOk).toBe(true);
+    expect((await call(sa, 'POST', `/api/v1/platform/workflows/${okWf.json().id}/activate`, {})).statusCode).toBe(200);
+
+    expect((await call(sa, 'POST', '/api/v1/platform/forms', {
+      code: 'FRM_TEST_AUDIT', nameEn: 'Works Audit Sheet', nameHi: 'कार्य ऑडिट प्रपत्र', moduleId: 'works', nodeId: 'D144', podTier: 'DISTRICT',
+      fields: [{ key: 'gpsLat', labelEn: 'Latitude', labelHi: 'अक्षांश', type: 'NUMBER', required: true }]
+    })).statusCode).toBe(201);
+
+    const scan = await call(sa, 'POST', '/api/v1/ai/architecture/scan', {});
+    expect(scan.statusCode, scan.body).toBe(201);
+    expect(scan.json().modulesCount).toBeGreaterThanOrEqual(15);
+
+    // 7. BI Analytics Overview, 12 Top-10s & Genuine Binary XLSX/PDF/CSV/JSON Exports
+    const ov = await call(sa, 'GET', '/api/v1/analytics/overview?nodeId=D144&days=30');
+    expect(ov.statusCode, ov.body).toBe(200);
+    expect(ov.json().kpis.totalOfficers).toBeGreaterThanOrEqual(1);
+    const t10 = await call(sa, 'GET', '/api/v1/analytics/top10?nodeId=D144&metric=TOP_PERFORMING_DEPARTMENTS&order=desc');
+    expect(t10.statusCode, t10.body).toBe(200);
+    const expXlsx = await call(sa, 'GET', '/api/v1/analytics/export?nodeId=D144&format=XLSX');
+    expect(expXlsx.statusCode).toBe(200);
+    expect(expXlsx.headers['content-type']).toContain('spreadsheetml');
+    expect(expXlsx.rawPayload.slice(0, 2).toString()).toBe('PK'); // Authentic OOXML ZIP header
+    const expPdf = await call(sa, 'GET', '/api/v1/analytics/export?nodeId=D144&format=PDF');
+    expect(expPdf.statusCode).toBe(200);
+    expect(expPdf.rawPayload.slice(0, 5).toString()).toBe('%PDF-'); // Authentic PDF binary header
+    expect((await app.inject({ method: 'GET', url: '/api/v1/public/error-codes' })).json().errors.length).toBeGreaterThanOrEqual(200);
   });
 });

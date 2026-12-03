@@ -230,7 +230,7 @@ export function registerCitizenRoutes(app: App, deps: AppDeps): void {
       await revokeCitizenSession(c, auth.sessionId, 'logout');
       await writeAudit(c, 'citizen', { action: 'citizen.logout', actorId: auth.citizenId, targetType: 'session', targetId: auth.sessionId, ip: req.ip });
     });
-    void reply.clearCookie(cookieName, { path: '/' });
+    void reply.clearCookie(cookieName, { path: '/', httpOnly: true, sameSite: 'strict', secure: cfg.COOKIE_SECURE });
     return { ok: true };
   });
 

@@ -7,7 +7,7 @@
 import type pg from 'pg';
 import { AppError } from '../core/errors.js';
 
-export type RateLimitedSchema = 'media' | 'notify' | 'consent' | 'appeal' | 'ai' | 'integ';
+export type RateLimitedSchema = 'media' | 'notify' | 'consent' | 'appeal' | 'ai' | 'integ' | 'mover' | 'hub' | 'bridge' | 'geo' | 'party' | 'mcc' | 'gov' | 'forum' | 'learn' | 'works' | 'audit_ground' | 'integrity' | 'emergency' | 'dropbox' | 'files' | 'vault' | 'poll' | 'pub' | 'channel' | 'intel' | 'crisis' | 'business' | 'crime' | 'judiciary';
 
 export async function moduleRateLimit(db: pg.Pool | pg.PoolClient, schema: RateLimitedSchema, bucket: string, limit: number, windowSeconds: number): Promise<void> {
   const t = `${schema}.rate_limits`;

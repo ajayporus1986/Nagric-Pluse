@@ -50,9 +50,18 @@ export function registerCaseRoutes(app: App, deps: AppDeps): void {
     async (req, reply) => {
       const auth = authOf(req);
       const b = req.body;
-      const { nodeId } = await grievanceNode(b.grievanceId);
 
       const id = await withTx(pools.case, async (c) => {
+        const g = await c.query<{ node_id: string; status: string }>(
+          'SELECT node_id, status FROM intake.grievances WHERE id = $1 FOR UPDATE',
+          [b.grievanceId]
+        );
+        if (!g.rows[0]) throw new AppError('NP-CASE-0001', { id: b.grievanceId });
+        if (['CLOSED', 'REJECTED', 'MERGED', 'TRANSFERRED'].includes(g.rows[0].status)) {
+          throw new AppError('NP-CASE-0003', { status: g.rows[0].status });
+        }
+        const nodeId = g.rows[0].node_id;
+
         const u = await c.query<{ status: string }>('SELECT status FROM iam.users WHERE id = $1', [b.assigneeUserId]);
         if (!u.rows[0] || u.rows[0].status !== 'ACTIVE') throw new AppError('NP-CASE-0002', { assigneeUserId: b.assigneeUserId });
 
@@ -113,14 +122,14 @@ export function registerCaseRoutes(app: App, deps: AppDeps): void {
         pools.case,
         `SELECT ${cols} FROM intake.grievances g
            JOIN "case".assignments a ON a.grievance_id = g.id AND a.unassigned_at IS NULL
-           WHERE g.node_id = ANY($1::text[]) AND a.assignee_user_id = $2
+           WHERE g.node_id = ANY($1::text[]) AND g.status NOT IN ('CLOSED','REJECTED','MERGED','TRANSFERRED') AND a.assignee_user_id = $2
            ORDER BY g.escalation_level DESC, g.sla_due_at ASC NULLS LAST LIMIT 500`,
         [subtree, auth.userId]
       );
       const unassigned = await query(
         pools.case,
         `SELECT ${cols} FROM intake.grievances g
-           WHERE g.node_id = ANY($1::text[]) AND g.status NOT IN ('CLOSED','REJECTED')
+           WHERE g.node_id = ANY($1::text[]) AND g.status NOT IN ('CLOSED','REJECTED','MERGED','TRANSFERRED')
              AND NOT EXISTS (SELECT 1 FROM "case".assignments a WHERE a.grievance_id = g.id AND a.unassigned_at IS NULL)
            ORDER BY g.escalation_level DESC, g.sla_due_at ASC NULLS LAST LIMIT 500`,
         [subtree]
@@ -150,7 +159,7 @@ export function registerCaseRoutes(app: App, deps: AppDeps): void {
       const b = req.body;
       await withTx(pools.case, async (c) => {
         const g = await c.query<{ status: string; citizen_id: string | null; node_id: string }>(
-          'SELECT status, citizen_id, node_id FROM intake.grievances WHERE id = $1', [req.params.id]
+          'SELECT status, citizen_id, node_id FROM intake.grievances WHERE id = $1 FOR UPDATE', [req.params.id]
         );
         if (!g.rows[0]) throw new AppError('NP-CASE-0001', { id: req.params.id });
         if (g.rows[0].citizen_id !== citizen.citizenId) throw new AppError('NP-CASE-0004', {});
@@ -171,10 +180,10 @@ export function registerCaseRoutes(app: App, deps: AppDeps): void {
           [req.params.id, toStatus]
         );
         await c.query('INSERT INTO intake.grievance_events (grievance_id, from_status, to_status, note) VALUES ($1, $2, $3, $4)', [
-          req.params.id, 'RESOLVED', toStatus, b.confirmed ? 'Citizen confirmed resolution' : (b.note ?? 'Citizen disputed resolution')
+          req.params.id, 'RESOLVED', toStatus, b.confirmed ? 'Citizen confirmed resolution' : (b.note || 'Citizen disputed resolution')
         ]);
         await c.query('UPDATE "case".closure_confirmations SET confirmed = $2, confirmed_at = now(), dispute_note = $3 WHERE grievance_id = $1', [
-          req.params.id, b.confirmed, b.confirmed ? null : (b.note ?? null)
+          req.params.id, b.confirmed, b.confirmed ? null : (b.note || null)
         ]);
         await writeAudit(c, 'case', {
           action: 'case.closure.confirmed', actorId: citizen.citizenId, featureCode: 'case.assignments', ip: req.ip,
