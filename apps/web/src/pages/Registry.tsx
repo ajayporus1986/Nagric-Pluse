@@ -12,6 +12,7 @@ import { ConfirmButton, Dialog, ErrorBox, Field, useAction, useAsync } from '../
 import { useT } from '../i18n';
 import type { Capabilities, NotifiedService, Office, OrgEntity, Post } from '../types';
 import { ProposeDialog, type Proposal } from './Propose';
+import { RegistryExtendedPanels } from './Phase2Panels';
 
 export function RegistryPage({ nodeId, caps }: { nodeId: string; caps: Capabilities }) {
   const { t, locale } = useT();
@@ -63,6 +64,7 @@ export function RegistryPage({ nodeId, caps }: { nodeId: string; caps: Capabilit
       />
 
       <ProposeDialog proposal={proposal} onClose={() => { setProposal(null); services.reload(); }} />
+      <RegistryExtendedPanels nodeId={nodeId} services={services.data?.services ?? []} onReloadOffices={() => offices.reload()} />
     </section>
   );
 }

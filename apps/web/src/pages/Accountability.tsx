@@ -13,6 +13,7 @@ import { get, post } from '../api';
 import { ErrorBox, Field, useAction, useAsync } from '../components';
 import { useT, type TKey } from '../i18n';
 import type { Capabilities, LeadershipPull, NoticeDetail, NoticeListItem, OfficerMetricRow, ProcessMetricRow } from '../types';
+import { LeadershipPullsPanel } from './Phase2Panels';
 
 type SubTab = 'dashboard' | 'officers' | 'notices' | 'pulls';
 
@@ -520,12 +521,13 @@ function PullsTab({ nodeId, caps }: { nodeId: string; caps: Capabilities }) {
                 <td>{t(`reasonCode_${p.reasonCode}` as TKey)}</td>
                 <td>{p.note ?? '—'}</td>
                 <td>{p.requestedBy}</td>
-                <td>{new Date(p.requestedAt).toLocaleString(locale)}</td>
+                <td>{new Date(p.requestedAt).toLocaleString(locale)} · <a href={`/api/v1/accountability/pulls/${encodeURIComponent(p.id)}/export?format=csv`} target="_blank" rel="noreferrer">CSV</a> · <a href={`/api/v1/accountability/pulls/${encodeURIComponent(p.id)}/export?format=pdf`} target="_blank" rel="noreferrer">PDF</a></td>
               </tr>
             ))}
           </tbody>
         </table>
       ))}
+      {canCreate && <LeadershipPullsPanel nodeId={nodeId} onPulled={() => pulls.reload()} />}
     </div>
   );
 }

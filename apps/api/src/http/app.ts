@@ -21,7 +21,7 @@ import fastifyHelmet from '@fastify/helmet';
 import Fastify, { type FastifyBaseLogger, type FastifyInstance, type FastifyRequest } from 'fastify';
 import { serializerCompiler, validatorCompiler, type ZodTypeProvider } from 'fastify-type-provider-zod';
 import type { Logger } from 'pino';
-import { ERRORS, negotiateLocale, type Action, type ApiErrorBody, type ErrorCode, type Locale } from '@np/shared';
+import { ERRORS, describeError, negotiateLocale, type Action, type ApiErrorBody, type ErrorCode, type Locale } from '@np/shared';
 import { featureAvailability, type PolicyResult } from '@np/policy';
 import type { Config } from '../core/config.js';
 import { AppError, fromPgError, isAppError } from '../core/errors.js';
@@ -88,9 +88,20 @@ export type App = FastifyInstance<
 /** Methods that change state and therefore need CSRF and Origin checks. */
 const UNSAFE = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-/** Builds a localised error body. */
+/** Builds a localised error body with structured diagnostic identifier & safe user guidance. */
 function errorBody(code: ErrorCode, locale: Locale, requestId: string, fields?: { path: string; message: string }[]): ApiErrorBody {
-  return { error: { code, message: ERRORS[code][locale], requestId, ...(fields ? { fields } : {}) } };
+  const spec = describeError(code);
+  const diagnosticId = `DIAG-${requestId}`;
+  return {
+    error: {
+      code,
+      message: ERRORS[code][locale],
+      requestId,
+      diagnosticId,
+      guidance: spec.recommendedAction,
+      ...(fields ? { fields } : {})
+    }
+  };
 }
 
 /** Maps public Lego portal route prefixes to their governing policy feature code. */

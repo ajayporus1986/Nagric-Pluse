@@ -456,12 +456,189 @@ Every failure carries one of these codes in the API response (`error.code`), in 
 | --- | --- | --- | --- | --- |
 | `NP-CRISIS-0001` | 404 | info | Crisis activation or relief transfer not found. | आपदा सक्रियण या राहत अंतरण नहीं मिला। |
 
+## BIZ
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-BIZ-0001` | 404 | info | Business or MSME case not found. | व्यापार या MSME मामला नहीं मिला। |
+| `NP-BIZ-0002` | 409 | info | This status change is not allowed for the current business case state. | वर्तमान व्यापार मामले की स्थिति में यह परिवर्तन अनुमत नहीं है। |
+| `NP-BIZ-0003` | 502 | warn | India Post PIN code lookup failed or returned no post offices. | इंडिया पोस्ट पिन कोड खोज विफल रही या कोई डाकघर नहीं मिला। |
+| `NP-BIZ-0004` | 403 | info | Only the business filer may submit clarification or confirm closure. | केवल दर्ज करने वाला व्यवसाय ही स्पष्टीकरण दे या समापन की पुष्टि कर सकता है। |
+
+## CRIME
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-CRIME-0001` | 404 | info | Crime or suspicious activity report not found. | अपराध या संदिग्ध गतिविधि रिपोर्ट नहीं मिली। |
+| `NP-CRIME-0002` | 409 | info | This status change is not allowed for the current crime report state. | वर्तमान रिपोर्ट स्थिति में यह परिवर्तन अनुमत नहीं है। |
+
+## JUD
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-JUD-0001` | 404 | info | Court or legal aid request not found. | न्यायालय या विधिक सहायता अनुरोध नहीं मिला। |
+
+## SIM
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-SIM-0001` | 400 | info | Simulation payload or target configuration is invalid. | सिमुलेशन पेलोड या लक्ष्य कॉन्फ़िगरेशन अमान्य है। |
+| `NP-SIM-0002` | 404 | info | Simulation scenario not found. | सिमुलेशन परिदृश्य नहीं मिला। |
+| `NP-SIM-0003` | 409 | warn | Simulation or configuration change conflicts with parent mandate or module dependencies. | सिमुलेशन या कॉन्फ़िगरेशन परिवर्तन अभिभावक आदेश या मॉड्यूल निर्भरताओं से टकराता है। |
+
+## RET
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-RET-0001` | 409 | warn | Legal hold or active preservation order blocks disposal of this record. | विधिक होल्ड या संरक्षण आदेश के कारण इस अभिलेख का निपटान अवरुद्ध है। |
+| `NP-RET-0002` | 403 | warn | Disposal requires an independent approver (separation of duties). | निपटान के लिए एक स्वतंत्र अनुमोदक आवश्यक है (कर्तव्यों का पृथक्करण)। |
+| `NP-RET-0003` | 404 | info | Retention item or disposal request not found. | धारण अभिलेख या निपटान अनुरोध नहीं मिला। |
+
+## OFF
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-OFF-0001` | 404 | info | Officer profile or posting record not found. | अधिकारी प्रोफ़ाइल या पदस्थापन अभिलेख नहीं मिला। |
+| `NP-OFF-0002` | 409 | info | Duplicate employee code or cyclic reporting officer hierarchy detected. | डुप्लिकेट कर्मचारी कोड या चक्रीय रिपोर्टिंग अधिकारी पदानुक्रम पाया गया। |
+
+## VAC
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-VAC-0001` | 404 | info | Vacancy notification record not found. | रिक्ति अधिसूचना अभिलेख नहीं मिला। |
+| `NP-VAC-0002` | 400 | info | Advertised vacancies cannot exceed sanctioned strength, or closing date is invalid. | विज्ञापित रिक्तियाँ स्वीकृत पदों से अधिक नहीं हो सकतीं, या अंतिम तिथि अमान्य है। |
+
+## COC
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-COC-0001` | 409 | warn | Council decisions cannot be marked valid until mandatory quorum is achieved. | अनिवार्य कोरम पूरा होने तक परिषद के निर्णय वैध नहीं माने जा सकते। |
+| `NP-COC-0002` | 404 | info | Council member, meeting, attendance, or decision action record not found. | परिषद सदस्य, बैठक, उपस्थिति या निर्णय कार्यवाही अभिलेख नहीं मिला। |
+| `NP-COC-0003` | 403 | warn | Vote records are immutable and can only be amended through an authorised correction record. | मतदान अभिलेख अपरिवर्तनीय हैं और केवल अधिकृत सुधार प्रविष्टि द्वारा संशोधित किए जा सकते हैं। |
+
+## JAN
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-JAN-0001` | 400 | info | Selected hearing date or time slot is in the past or invalid. | चयनित जनसुनवाई तिथि या समय स्लॉट अतीत में है या अमान्य है। |
+| `NP-JAN-0002` | 409 | info | Selected hearing slot or presiding officer is already booked at that time. | चयनित जनसुनवाई स्लॉट या पीठासीन अधिकारी उस समय पहले से आरक्षित हैं। |
+
+## JIT
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-JIT-0001` | 400 | info | Reason, business justification, scope, and expiry duration are mandatory for JIT access. | JIT पहुँच के लिए कारण, व्यावसायिक औचित्य, क्षेत्र और अवधि अनिवार्य हैं। |
+| `NP-JIT-0002` | 403 | warn | Requesters cannot approve their own elevated or break-glass access request. | अनुरोधकर्ता स्वयं के उच्चाधिकार या ब्रेक-ग्लास अनुरोध को स्वीकृत नहीं कर सकते। |
+| `NP-JIT-0003` | 404 | info | JIT access request not found or already expired. | JIT पहुँच अनुरोध नहीं मिला या पहले ही समाप्त हो चुका है। |
+
+## MDM
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-MDM-0001` | 409 | info | Duplicate master data record detected; reference or merge the canonical record instead. | डुप्लिकेट मास्टर डेटा अभिलेख पाया गया; कृपया मानक अभिलेख संदर्भित या विलय करें। |
+| `NP-MDM-0002` | 404 | info | Master data record not found. | मास्टर डेटा अभिलेख नहीं मिला। |
+
+## WFE
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-WFE-0001` | 400 | info | Workflow validation failed (cycles, unreachable states, or missing approvals/completions). | वर्कफ़्लो सत्यापन विफल रहा (चक्र, अप्राप्य स्थितियाँ, या अनुपस्थित अनुमोदन/पूर्णता)। |
+| `NP-WFE-0002` | 404 | info | Workflow definition or instance not found. | वर्कफ़्लो परिभाषा या उदाहरण नहीं मिला। |
+
+## FRM
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-FRM-0001` | 400 | info | Dynamic form definition or field validation rules are invalid. | डायनामिक फ़ॉर्म परिभाषा या फ़ील्ड सत्यापन नियम अमान्य हैं। |
+| `NP-FRM-0002` | 404 | info | Form definition or version not found. | फ़ॉर्म परिभाषा या संस्करण नहीं मिला। |
+
+## ARCH
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-ARCH-0001` | 404 | info | Architecture diagram or change plan not found. | आर्किटेक्चर आरेख या परिवर्तन योजना नहीं मिली। |
+| `NP-ARCH-0002` | 409 | warn | Architecture change plan requires technical, business, and security approvals before deployment. | तैनाती से पहले तकनीकी, व्यावसायिक और सुरक्षा अनुमोदन आवश्यक हैं। |
+
+## ANA
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-ANA-0001` | 400 | info | Analytics filter window or export format is invalid. | विश्लेषण फ़िल्टर अवधि या निर्यात प्रारूप अमान्य है। |
+
 ## Web console (client side)
 
 | Code | HTTP | Log level | English | Hindi |
 | --- | --- | --- | --- | --- |
 | `NP-CLIENT-0001` | — | warn | The server could not be reached. Check your connection. | सर्वर से संपर्क नहीं हो सका। कनेक्शन जाँचें। |
-| `NP-CLIENT-0002` | — | error | Something went wrong on this page. | इस पृष्ठ पर कुछ गड़बड़ हुई। |
+| `NP-CLIENT-0002` | — | error | A UI rendering failure occurred on this view. Share the Diagnostic ID with support. | इस दृश्य में एक UI रेंडरिंग त्रुटि हुई। कृपया डायग्नोस्टिक आईडी सहायता टीम के साथ साझा करें। |
+
+## VAC
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-VAC-0003` | 409 | info | This recruitment stage transition is not permitted or mandatory prerequisites are missing. | यह भर्ती चरण परिवर्तन अनुमत नहीं है या अनिवार्य पूर्वापेक्षाएँ अधूरी हैं। |
+
+## JIT
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-JIT-0004` | 403 | warn | Selected or acting approver does not hold an authorized approver role for this JIT request. | चयनित या कार्यवाहक अनुमोदक के पास इस JIT अनुरोध के लिए अधिकृत भूमिका नहीं है। |
+
+## Organization directory
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-ORG-0004` | 409 | warn | Active dependent offices, services, vacancies, officers, or grievances block archival without reassignment. | सक्रिय आश्रित कार्यालय, सेवाएँ, रिक्तियाँ, अधिकारी या शिकायतें बिना पुनः आवंटन के अभिलेखन रोकती हैं। |
+
+## Office & service registry
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-REG-0007` | 409 | info | Closure location is outside the configured service geofence radius; supervisor exception approval is required. | समापन स्थान निर्धारित सेवा जियोफ़ेंस त्रिज्या से बाहर है; पर्यवेक्षक अपवाद स्वीकृति आवश्यक है। |
+| `NP-REG-0008` | 400 | info | Invalid Indian PIN code or jurisdiction hierarchy mismatch. | अमान्य भारतीय पिन कोड या क्षेत्राधिकार पदानुक्रम असंगति। |
+
+## Case engine
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-CASE-0011` | 409 | info | This responder task action or transition is invalid from the current workflow state. | वर्तमान कार्यप्रवाह स्थिति से यह उत्तरदायी कार्रवाई या परिवर्तन अमान्य है। |
+| `NP-CASE-0012` | 400 | info | Invalid escalation ladder configuration or circular routing detected. | अमान्य वृद्धि सीढ़ी कॉन्फ़िगरेशन या चक्रीय रूटिंग पाई गई। |
+
+## HIER
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-HIER-0001` | 400 | info | Invalid hierarchy parent-child relationship or tier boundary. | अमान्य पदानुक्रम माता-पिता/संतान संबंध या स्तर सीमा। |
+
+## Notifications
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-NOTIFY-0003` | 503 | warn | Notification channel provider is not configured or awaiting verified external credentials. | सूचना चैनल प्रदाता कॉन्फ़िगर नहीं है या बाह्य सत्यापित क्रेडेंशियल की प्रतीक्षा में है। |
+
+## AI gateway
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-AI-0005` | 403 | warn | AI guardrail or classification policy blocked external model egress for this request. | AI गार्डरेल या वर्गीकरण नीति ने इस अनुरोध के लिए बाह्य मॉडल प्रेषण को रोक दिया। |
+
+## Data sources and integrations
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-INTEG-0005` | 502 | warn | Integration health probe or external sync verification failed. | एकीकरण स्वास्थ्य जाँच या बाह्य सिंक सत्यापन विफल रहा। |
+
+## State and national hub
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-HUB-0005` | 400 | warn | POD onboarding certificate or mTLS trust configuration failed validation. | POD ऑनबोर्डिंग प्रमाणपत्र या mTLS विश्वास विन्यास सत्यापन विफल रहा। |
+
+## Citizen identity
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-CIT-0010` | 409 | warn | Civil death registration not found, duplicate certificate, or approval separation violated. | मृत्यु पंजीकरण नहीं मिला, डुप्लिकेट प्रमाणपत्र है, या अनुमोदन पृथक्करण नियम का उल्लंघन हुआ। |
 
 ## Unexpected
 

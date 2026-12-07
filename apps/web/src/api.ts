@@ -18,7 +18,9 @@ export class ApiError extends Error {
     message: string,
     readonly status: number,
     readonly requestId?: string,
-    readonly fields?: { path: string; message: string }[]
+    readonly fields?: { path: string; message: string }[],
+    readonly diagnosticId?: string,
+    readonly guidance?: string
   ) {
     super(message);
     this.name = 'ApiError';
@@ -87,10 +89,12 @@ export async function api<T>(
   }
   if (res.ok) return data as T;
 
-  // Error body: { error: { code, message, requestId, fields } }.
-  const err = (data as { error?: { code?: unknown; message?: string; requestId?: string; fields?: { path: string; message: string }[] } })?.error;
+  // Error body: { error: { code, message, requestId, diagnosticId, guidance, fields } }.
+  const err = (data as { error?: { code?: unknown; message?: string; requestId?: string; diagnosticId?: string; guidance?: string; fields?: { path: string; message: string }[] } })?.error;
   const code: ErrorCode = isErrorCode(err?.code) ? err.code : 'NP-INT-0001';
-  const apiErr = new ApiError(code, err?.message ?? ERRORS[code][locale], res.status, err?.requestId ?? res.headers.get('x-request-id') ?? undefined, err?.fields);
+  const reqId = err?.requestId ?? res.headers.get('x-request-id') ?? undefined;
+  const diagId = err?.diagnosticId ?? (reqId ? `DIAG-${reqId}` : undefined);
+  const apiErr = new ApiError(code, err?.message ?? ERRORS[code][locale], res.status, reqId, err?.fields, diagId, err?.guidance);
   if (SESSION_CODES.includes(code)) onSessionLost();
   // Server-side faults (5xx) are reported with the request id so logs can be correlated.
   if (res.status >= 500) reportClientError('error', code, `${method} ${path} failed with ${res.status}`, apiErr.requestId);

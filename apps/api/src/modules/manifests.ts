@@ -277,6 +277,23 @@ const RAW: unknown[] = [
         // future "what's switched on here" screen) can show this feature.
         actions: ['view'],
         defaultGrants: ALL_STAFF_VIEW
+      },
+      {
+        code: 'citizen.death_registry',
+        name: { en: 'Civil death registration & multi-ministry/UIDAI sync', hi: 'नागरिक मृत्यु पंजीकरण एवं बहु-मंत्रालय/यूआईडीएआई सिंक' },
+        actions: ['view', 'create', 'update', 'approve'],
+        auditedActions: ['create', 'update', 'approve'],
+        defaultGrants: {
+          ...ALL_STAFF_VIEW,
+          OFFICE_HEAD: ['view', 'create', 'update'],
+          PANCHAYAT_SECRETARY: ['view', 'create'],
+          ULB_COMMISSIONER: ['view', 'create', 'update'],
+          DEPARTMENT_HEAD: ['view', 'create', 'update'],
+          DISTRICT_MAGISTRATE: ['view', 'create', 'update', 'approve'],
+          STATE_LEADERSHIP: ['view', 'approve'],
+          NATIONAL_LEADERSHIP: ['view', 'approve'],
+          DATA_PROTECTION_OFFICER: ['view']
+        }
       }
     ]
   },
@@ -642,7 +659,22 @@ const RAW: unknown[] = [
         name: { en: 'Run a connector now', hi: 'कनेक्टर अभी चलाएँ' },
         actions: ['view', 'create'],
         auditedActions: ['create'],
-        defaultGrants: { PLATFORM_OPERATOR: ['view', 'create'] }
+        defaultGrants: { PLATFORM_OPERATOR: ['view', 'create'], DISTRICT_MAGISTRATE: ['view', 'create'], STATE_LEADERSHIP: ['view', 'create'], NATIONAL_LEADERSHIP: ['view', 'create'] }
+      },
+      {
+        code: 'integ.health',
+        name: { en: 'Integration Health Centre, Service Status & QA Release Gates', hi: 'एकीकरण स्वास्थ्य केंद्र, सेवा स्थिति एवं QA रिलीज़ गेट्स' },
+        actions: ['view', 'create', 'update', 'approve'],
+        auditedActions: ['create', 'update', 'approve'],
+        defaultGrants: {
+          ...ALL_STAFF_VIEW,
+          PLATFORM_OPERATOR: ['view', 'create', 'update', 'approve'],
+          REALM_GOVERNOR: ['view', 'approve'],
+          DISTRICT_MAGISTRATE: ['view', 'create'],
+          STATE_LEADERSHIP: ['view', 'create'],
+          NATIONAL_LEADERSHIP: ['view', 'create'],
+          DATA_PROTECTION_OFFICER: ['view']
+        }
       }
     ]
   },

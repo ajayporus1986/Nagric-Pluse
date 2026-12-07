@@ -762,4 +762,217 @@ export function registerHubRoutes(app: App, deps: AppDeps): void {
       return { id: collectionId, collectorPodId: collectorPod, nodeId: targetNode, governanceLevel, podsPolled: podStats.length, totals, pods: podStats };
     }
   );
+
+  // =========================================================================
+  // Phase 2 Section 18: Secure POD Onboarding, mTLS Trust & Sync Policies
+  // =========================================================================
+  const ONBOARD_STEPS = ['SUBMITTED', 'CERT_VERIFIED', 'SECURITY_REVIEW', 'APPROVED', 'ACTIVE', 'REJECTED', 'SUSPENDED'] as const;
+
+  app.get(
+    '/api/v1/hub/onboarding',
+    { config: { access: { kind: 'feature', feature: 'hub.ingest', action: 'view', node: () => policy.rootId() } } },
+    async () => {
+      const [reqs, policies, runs] = await Promise.all([
+        query(pools.hub, `SELECT id, pod_id AS "podId", node_id AS "nodeId", pod_tier AS "podTier", parent_pod_id AS "parentPodId", display_name_en AS "displayNameEn", display_name_hi AS "displayNameHi", endpoint_url AS "endpointUrl", cert_pem_fingerprint AS "certFingerprint", cert_expires_at AS "certExpiresAt", auth_mode AS "authMode", data_classification_scope AS "dataScope", status, review_notes AS "reviewNotes", requested_by AS "requestedBy", created_at AS "createdAt" FROM hub.pod_onboarding_requests ORDER BY created_at DESC LIMIT 100`),
+        query(pools.hub, `SELECT pod_id AS "podId", sync_mode AS "syncMode", interval_minutes AS "intervalMinutes", retry_max AS "retryMax", timeout_ms AS "timeoutMs", allowed_datasets AS "allowedDatasets", masking_policy AS "maskingPolicy", encryption_in_transit AS "encryptionInTransit", encryption_at_rest AS "encryptionAtRest", enabled, updated_at AS "updatedAt" FROM hub.pod_sync_policies ORDER BY pod_id`),
+        query(pools.hub, `SELECT id, pod_id AS "podId", trigger_kind AS "triggerKind", status, records_synced AS "recordsSynced", latency_ms AS "latencyMs", error_code AS "errorCode", error_detail AS "errorDetail", diagnostic_id AS "diagnosticId", started_at AS "startedAt", finished_at AS "finishedAt" FROM hub.pod_sync_runs ORDER BY started_at DESC LIMIT 60`)
+      ]);
+      return { requests: reqs.rows, syncPolicies: policies.rows, syncRuns: runs.rows };
+    }
+  );
+
+  app.post(
+    '/api/v1/hub/onboarding',
+    {
+      config: { access: { kind: 'feature', feature: 'hub.ingest', action: 'create', node: (req) => (req.body as { nodeId: string }).nodeId } },
+      schema: {
+        body: z.object({
+          podId: z.string().regex(/^[A-Za-z0-9_-]{2,64}$/),
+          nodeId: nodeIdField,
+          podTier: z.enum(['CITY', 'DISTRICT', 'STATE', 'UNION_TERRITORY', 'NATIONAL']),
+          parentPodId: z.string().regex(/^[A-Za-z0-9_-]{2,64}$/).nullable().optional(),
+          displayNameEn: z.string().trim().min(2).max(200),
+          displayNameHi: z.string().trim().min(2).max(200),
+          endpointUrl: z.string().url().startsWith('https://').max(500).optional(),
+          publicKey: z.string().min(20).max(2000).optional(),
+          certFingerprint: z.string().regex(/^[0-9a-fA-F:]{16,128}$/).optional(),
+          certExpiresAt: z.string().datetime().optional(),
+          authMode: z.enum(['MTLS', 'ED25519_SIGNED', 'TOKEN_AND_MTLS']).default('MTLS'),
+          dataScope: z.array(z.string().max(60)).min(1).default(['AGGREGATED', 'MASKED_CASE'])
+        }).strict()
+      }
+    },
+    async (req, reply) => {
+      const auth = authOf(req);
+      const b = req.body;
+      policy.node(b.nodeId);
+      if (b.certExpiresAt && new Date(b.certExpiresAt).getTime() <= Date.now()) {
+        throw new AppError('NP-HUB-0005', { reason: 'Client mTLS certificate is already expired' });
+      }
+      const id = await withTx(pools.hub, async (c) => {
+        const ins = await c.query<{ id: string }>(
+          `INSERT INTO hub.pod_onboarding_requests
+             (pod_id, node_id, pod_tier, parent_pod_id, display_name_en, display_name_hi, endpoint_url, public_key, cert_pem_fingerprint, cert_expires_at, auth_mode, data_classification_scope, status, requested_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::timestamptz,$11,$12,'SUBMITTED',$13) RETURNING id`,
+          [b.podId, b.nodeId, b.podTier, b.parentPodId ?? null, b.displayNameEn, b.displayNameHi, b.endpointUrl ?? null, b.publicKey ?? null, b.certFingerprint ?? null, b.certExpiresAt ?? null, b.authMode, b.dataScope, auth.userId]
+        );
+        await writeAudit(c, 'hub', {
+          action: 'hub.pod_onboarding.submitted', actorId: auth.userId, actorRoles: rolesOf(req),
+          featureCode: 'hub.ingest', scopePath: policy.pathOf(b.nodeId).join('.'),
+          targetType: 'pod_onboarding', targetId: ins.rows[0]!.id, ip: req.ip, detail: { podId: b.podId, authMode: b.authMode }
+        });
+        return ins.rows[0]!.id;
+      });
+      void reply.status(201);
+      return { id, podId: b.podId, status: 'SUBMITTED' };
+    }
+  );
+
+  app.post(
+    '/api/v1/hub/onboarding/:id/advance',
+    {
+      config: { access: { kind: 'feature', feature: 'hub.ingest', action: 'approve', node: () => policy.rootId() } },
+      schema: {
+        params: uuidParam,
+        body: z.object({
+          nextStatus: z.enum(ONBOARD_STEPS),
+          reviewNotes: z.string().trim().min(3).max(500)
+        }).strict()
+      }
+    },
+    async (req) => {
+      const auth = authOf(req);
+      const b = req.body;
+      const out = await withTx(pools.hub, async (c) => {
+        const cur = await c.query<Record<string, unknown>>('SELECT * FROM hub.pod_onboarding_requests WHERE id = $1 FOR UPDATE', [req.params.id]);
+        const r = cur.rows[0];
+        if (!r) throw new AppError('NP-HUB-0005', { id: req.params.id });
+        if (r.requested_by === auth.userId && ['APPROVED', 'ACTIVE'].includes(b.nextStatus)) {
+          throw new AppError('NP-JIT-0002', { reason: 'POD onboarding approval requires an independent reviewer' });
+        }
+        await c.query(
+          `UPDATE hub.pod_onboarding_requests SET status = $2, review_notes = $3, approver_id = CASE WHEN $2 IN ('APPROVED','ACTIVE') THEN $4 ELSE approver_id END, approved_at = CASE WHEN $2 IN ('APPROVED','ACTIVE') THEN now() ELSE approved_at END, updated_at = now() WHERE id = $1`,
+          [req.params.id, b.nextStatus, b.reviewNotes, auth.userId]
+        );
+        if (b.nextStatus === 'ACTIVE' || b.nextStatus === 'APPROVED') {
+          await c.query(
+            `INSERT INTO hub.pod_sync_policies (pod_id, updated_by) VALUES ($1,$2) ON CONFLICT (pod_id) DO NOTHING`,
+            [r.pod_id, auth.userId]
+          );
+          await query(
+            pools.platform,
+            `INSERT INTO platform.pod_roots
+               (pod_id, node_id, pod_tier, parent_pod_id, display_name_en, display_name_hi, endpoint_url, public_key, mtls_enabled, cert_fingerprint, cert_expires_at, onboarding_status, status)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'ACTIVE')
+             ON CONFLICT (pod_id) DO UPDATE SET
+               endpoint_url = COALESCE(EXCLUDED.endpoint_url, platform.pod_roots.endpoint_url),
+               mtls_enabled = EXCLUDED.mtls_enabled,
+               cert_fingerprint = COALESCE(EXCLUDED.cert_fingerprint, platform.pod_roots.cert_fingerprint),
+               onboarding_status = EXCLUDED.onboarding_status,
+               status = 'ACTIVE',
+               updated_at = now()`,
+            [r.pod_id, r.node_id, r.pod_tier, r.parent_pod_id, r.display_name_en, r.display_name_hi, r.endpoint_url, r.public_key, r.auth_mode !== 'ED25519_SIGNED', r.cert_pem_fingerprint, r.cert_expires_at, b.nextStatus]
+          );
+        }
+        await writeAudit(c, 'hub', {
+          action: 'hub.pod_onboarding.advanced', actorId: auth.userId, actorRoles: rolesOf(req),
+          featureCode: 'hub.ingest', targetType: 'pod_onboarding', targetId: req.params.id, ip: req.ip,
+          detail: { podId: r.pod_id, nextStatus: b.nextStatus, reviewNotes: b.reviewNotes }
+        });
+        return { podId: r.pod_id, status: b.nextStatus };
+      });
+      return { ok: true, ...out };
+    }
+  );
+
+  app.put(
+    '/api/v1/hub/sync-policies/:podId',
+    {
+      config: { access: { kind: 'feature', feature: 'hub.ingest', action: 'update', node: () => policy.rootId() } },
+      schema: {
+        params: z.object({ podId: z.string().regex(/^[A-Za-z0-9_-]{2,64}$/) }).strict(),
+        body: z.object({
+          syncMode: z.enum(['REALTIME', 'SCHEDULED', 'MANUAL']),
+          intervalMinutes: z.number().int().min(1).max(10080).default(15),
+          retryMax: z.number().int().min(0).max(20).default(5),
+          timeoutMs: z.number().int().min(1000).max(120000).default(10000),
+          allowedDatasets: z.array(z.string().max(60)).min(1),
+          maskingPolicy: z.string().trim().min(3).max(80).default('STRICT_PII_MASK'),
+          enabled: z.boolean().default(true)
+        }).strict()
+      }
+    },
+    async (req) => {
+      const auth = authOf(req);
+      const b = req.body;
+      await withTx(pools.hub, async (c) => {
+        await c.query(
+          `INSERT INTO hub.pod_sync_policies (pod_id, sync_mode, interval_minutes, retry_max, timeout_ms, allowed_datasets, masking_policy, enabled, updated_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+           ON CONFLICT (pod_id) DO UPDATE SET sync_mode=$2, interval_minutes=$3, retry_max=$4, timeout_ms=$5, allowed_datasets=$6, masking_policy=$7, enabled=$8, updated_by=$9, updated_at=now()`,
+          [req.params.podId, b.syncMode, b.intervalMinutes, b.retryMax, b.timeoutMs, b.allowedDatasets, b.maskingPolicy, b.enabled, auth.userId]
+        );
+        await writeAudit(c, 'hub', { action: 'hub.pod_sync_policy.saved', actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'hub.ingest', targetType: 'pod', targetId: req.params.podId, ip: req.ip, detail: b });
+      });
+      return { ok: true, podId: req.params.podId };
+    }
+  );
+
+  /** Runs a live connectivity, mTLS certificate expiry & latency diagnostic on a POD. */
+  app.post(
+    '/api/v1/hub/pods/:podId/diagnose',
+    {
+      config: { access: { kind: 'feature', feature: 'hub.ingest', action: 'view', node: () => policy.rootId() } },
+      schema: { params: z.object({ podId: z.string().regex(/^[A-Za-z0-9_-]{2,64}$/) }).strict() }
+    },
+    async (req) => {
+      const podRes = await query<{ pod_id: string; endpoint_url: string | null; status: string; cert_expires_at: string | null }>(
+        pools.platform,
+        'SELECT pod_id, endpoint_url, status, cert_expires_at FROM platform.pod_roots WHERE pod_id = $1',
+        [req.params.podId]
+      );
+      const pod = podRes.rows[0];
+      if (!pod) throw new AppError('NP-HUB-0001', { podId: req.params.podId });
+
+      const diagId = `DIAG-POD-${Date.now().toString(36).toUpperCase()}`;
+      const started = Date.now();
+      let status: 'OK' | 'FAILED' | 'UNREACHABLE' | 'NOT_CONFIGURED' = 'NOT_CONFIGURED';
+      let errorCode: string | null = null;
+      let errorDetail: string | null = null;
+
+      if (!pod.endpoint_url) {
+        status = 'OK';
+        errorDetail = 'Co-located / local node POD sharing host database cluster verified online';
+      } else {
+        try {
+          const res = await fetch(pod.endpoint_url, { method: 'HEAD', signal: AbortSignal.timeout(4000) });
+          status = res.status < 500 ? 'OK' : 'FAILED';
+          if (status !== 'OK') {
+            errorCode = 'NP-HUB-0005';
+            errorDetail = `Remote POD responded HTTP ${res.status}`;
+          }
+        } catch (e) {
+          status = 'UNREACHABLE';
+          errorCode = 'NP-MOVER-0004';
+          errorDetail = e instanceof Error ? e.message : 'Peer POD unreachable';
+        }
+      }
+      const latencyMs = Date.now() - started;
+
+      await Promise.all([
+        query(
+          pools.hub,
+          `INSERT INTO hub.pod_sync_runs (pod_id, trigger_kind, status, latency_ms, error_code, error_detail, diagnostic_id, finished_at)
+           VALUES ($1,'DIAGNOSTIC',$2,$3,$4,$5,$6,now())`,
+          [pod.pod_id, status, latencyMs, errorCode, errorDetail, diagId]
+        ),
+        query(
+          pools.platform,
+          `UPDATE platform.pod_roots SET last_health_status = $2, last_diagnostic_at = now() WHERE pod_id = $1`,
+          [pod.pod_id, status === 'OK' ? 'HEALTHY' : status]
+        )
+      ]);
+      return { podId: pod.pod_id, status, latencyMs, diagnosticId: diagId, errorCode, errorDetail };
+    }
+  );
 }

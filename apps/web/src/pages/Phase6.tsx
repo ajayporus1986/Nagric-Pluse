@@ -16,6 +16,7 @@ import { get, patch, post } from '../api';
 import { ConfirmButton, ErrorBox, Field, Pill, useAction, useAsync } from '../components';
 import { useT } from '../i18n';
 import type { Capabilities } from '../types';
+import { HubPodEnterprisePanel } from './Phase2Panels';
 
 function useL() {
   const { locale } = useT();
@@ -579,6 +580,7 @@ export function FederationPage({ nodeId, caps }: { nodeId: string; caps: Capabil
           )}
         </Card>
       )}
+      <HubPodEnterprisePanel nodeId={nodeId} />
     </div>
   );
 }

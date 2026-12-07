@@ -1,915 +1,1390 @@
-/**
- * Enterprise Governance Consoles:
- *  1. HierarchyConsolePage : Expandable Admin Hierarchy, Boundary Lineage, Classification Axis Values & Hierarchical LEGO/POD Matrix
- *  2. OfficersConsolePage  : Officer Lifecycle Directory, Multi-Queue Workload Dashboard & Recruitment Vacancy Pipeline
- *  3. AccessGovernancePage : ABAC Attributes, Break-Glass JIT Emergency Access (SoD/Expiry/Post-Review) & Approval Register
- *  4. EnginesAndArchPage   : MDM Registry & Merge, Visual Workflow Engine, Multi-Channel Notify Engine, Form Builder & AI Architecture / SVG DFD Studio
- */
-import { useState, type FormEvent } from 'react';
+import React, { useMemo, useState } from 'react';
 import { get, patch, post, put } from '../api';
-import { ConfirmButton, ErrorBox, Field, Pill, useAction, useAsync } from '../components';
-import { useT } from '../i18n';
+import { ConfirmButton, Dialog, Empty, ErrorBox, Field, Pill, useAction, useAsync } from '../components';
 import type { Capabilities } from '../types';
-import { SCOPE_LEVELS } from '@np/shared';
 
-function useL() {
-  const { locale } = useT();
-  return { locale, L: (en: string, hi: string) => (locale === 'hi' ? hi : en) };
+interface ConsoleProps {
+  nodeId: string;
+  caps?: Capabilities;
+  myUserId?: string;
 }
 
-// ===========================================================================
-// 1. Expandable Administrative Hierarchy & LEGO/POD Governance Console
-// ===========================================================================
-export function HierarchyConsolePage({ nodeId, caps }: { nodeId: string; caps: Capabilities }) {
-  const { L, locale } = useL();
-  const canManage = Boolean(caps['platform.scope']?.create || caps['platform.modules']?.update);
-  const [includeInactive, setIncludeInactive] = useState(true);
-  const [searchQ, setSearchQ] = useState('');
+const VALID_JIT_ROLES = [
+  { value: 'SUPER_ADMIN', label: 'Super Administrator (National/Root)' },
+  { value: 'NATIONAL_LEADERSHIP', label: 'National Leadership' },
+  { value: 'MINISTRY_NODAL_OFFICER', label: 'Central Ministry Nodal Officer' },
+  { value: 'STATE_LEADERSHIP', label: 'State / UT Leadership' },
+  { value: 'STATE_DEPARTMENT_HEAD', label: 'State Department Head / Secretary' },
+  { value: 'DISTRICT_MAGISTRATE', label: 'District Magistrate' },
+  { value: 'DEPARTMENT_HEAD', label: 'Department Head (District)' },
+  { value: 'OFFICE_HEAD', label: 'Office Head' },
+  { value: 'OFFICER', label: 'Office Clerk / Officer' },
+  { value: 'PLATFORM_OPERATOR', label: 'Platform Operator (SRE / SecOps)' },
+  { value: 'REALM_GOVERNOR', label: 'Realm Governor' },
+  { value: 'DATA_PROTECTION_OFFICER', label: 'Data Protection Officer' },
+  { value: 'OBSERVER', label: 'Observer / Auditor' }
+];
 
-  // Create node form
-  const [newId, setNewId] = useState('');
-  const [newParentId, setNewParentId] = useState(nodeId);
-  const [newLevel, setNewLevel] = useState<string>('CITY');
-  const [newLgd, setNewLgd] = useState('');
-  const [newNameEn, setNewNameEn] = useState('');
-  const [newNameHi, setNewNameHi] = useState('');
-  const [newReason, setNewReason] = useState('Added administrative jurisdiction');
+function safeList<T>(val: unknown): T[] {
+  return Array.isArray(val) ? (val as T[]) : [];
+}
 
-  // Edit node inline state
-  const [editId, setEditId] = useState('');
-  const [editNameEn, setEditNameEn] = useState('');
-  const [editNameHi, setEditNameHi] = useState('');
+function blockTitle(b: any): string {
+  if (!b) return 'Unnamed Module';
+  if (typeof b.name === 'object' && b.name) {
+    return b.name.en || b.name.hi || b.moduleId || 'Module';
+  }
+  return b.titleEn || b.displayName || b.moduleId || 'Module';
+}
 
-  // Classification Value form
-  const [axisCode, setAxisCode] = useState('serviceMode');
-  const [valCode, setValCode] = useState('');
-  const [valEn, setValEn] = useState('');
-  const [valHi, setValHi] = useState('');
+function blockDeps(b: any): string[] {
+  if (Array.isArray(b?.requires)) return b.requires;
+  if (Array.isArray(b?.dependsOn)) return b.dependsOn;
+  return [];
+}
 
-  const nodes = useAsync(
-    () =>
-      get<{ nodes: Array<{ id: string; parentId: string | null; level: string; lgdCode: string | null; nameEn: string; nameHi: string; path: string; active: boolean; archivedAt: string | null }> }>(
-        `/api/v1/platform/hierarchy/nodes?rootId=${encodeURIComponent(nodeId)}&includeInactive=${includeInactive}${searchQ ? `&q=${encodeURIComponent(searchQ)}` : ''}`,
-        locale
-      ),
-    [nodeId, includeInactive, searchQ, locale]
+/* ═══════════════════════════════════════════════════════════════════════════
+   1. HIERARCHY & POD MANAGEMENT CONSOLE
+   ═══════════════════════════════════════════════════════════════════════════ */
+export function HierarchyConsolePage({ nodeId }: ConsoleProps) {
+  const act = useAction();
+  const [selectedPod, setSelectedPod] = useState<any | null>(null);
+  const [showCreatePod, setShowCreatePod] = useState(false);
+  const [newPod, setNewPod] = useState({
+    podId: '',
+    nodeId,
+    podTier: 'STATE',
+    parentPodId: 'IN-NAT',
+    displayNameEn: '',
+    displayNameHi: '',
+    description: ''
+  });
+  const [statusNote, setStatusNote] = useState('');
+
+  const treeQ = useAsync(
+    () => get<any>(`/api/v1/platform/hierarchy?nodeId=${encodeURIComponent(nodeId)}`).catch(() => ({ nodes: [] })),
+    [nodeId]
+  );
+  const blocksQ = useAsync(
+    () => get<any>(`/api/v1/platform/lego-blocks?nodeId=${encodeURIComponent(nodeId)}`),
+    [nodeId]
+  );
+  const podsQ = useAsync(
+    () => get<any>(`/api/v1/platform/pods?nodeId=${encodeURIComponent(nodeId)}`),
+    [nodeId]
+  );
+  const modsQ = useAsync(
+    () => get<any>(`/api/v1/platform/nodes/${encodeURIComponent(nodeId)}/modules`).catch(() => ({ modules: [] })),
+    [nodeId]
   );
 
-  const history = useAsync(
-    () =>
-      get<{ history: Array<{ id: string; entityKind: string; entityId: string; nodeId: string; action: string; reason: string; createdAt: string }> }>(
-        `/api/v1/platform/hierarchy/history?nodeId=${encodeURIComponent(nodeId)}`,
-        locale
-      ),
-    [nodeId, locale]
-  );
+  const blocks = safeList<any>(blocksQ.data?.blocks);
+  const pods = safeList<any>(podsQ.data?.pods);
+  const hierarchyNodes = safeList<any>(treeQ.data?.nodes ?? treeQ.data?.tree);
+  const activeModules = useMemo(() => {
+    const map = new Map<string, any>();
+    for (const m of safeList<any>(modsQ.data?.modules ?? modsQ.data?.bindings)) {
+      map.set(m.moduleId || m.module_id, m);
+    }
+    return map;
+  }, [modsQ.data]);
 
-  const lego = useAsync(
-    () =>
-      get<{ blocks: Array<{ moduleId: string; titleEn: string; titleHi: string; category: string; dependsOn: string[]; activeCount: number }> }>(
-        '/api/v1/platform/lego-blocks',
-        locale
-      ),
-    [locale]
-  );
+  const reloadAll = () => {
+    treeQ.reload();
+    blocksQ.reload();
+    podsQ.reload();
+    modsQ.reload();
+  };
 
-  const createNode = useAction(async (e: FormEvent) => {
-    e.preventDefault();
-    await post('/api/v1/platform/hierarchy/nodes', {
-      id: newId.trim(),
-      parentId: newParentId.trim() || nodeId,
-      level: newLevel,
-      ...(newLgd.trim() ? { lgdCode: newLgd.trim() } : {}),
-      nameEn: newNameEn.trim(),
-      nameHi: newNameHi.trim(),
-      reason: newReason.trim()
+  const handleToggleModule = (modId: string, currentlyEnabled: boolean) =>
+    act.run(async () => {
+      await put(`/api/v1/platform/nodes/${encodeURIComponent(nodeId)}/modules/${encodeURIComponent(modId)}`, {
+        enabled: !currentlyEnabled
+      });
+      reloadAll();
     });
-    setNewId('');
-    setNewLgd('');
-    setNewNameEn('');
-    setNewNameHi('');
-    nodes.reload();
-    history.reload();
-  });
 
-  const saveEdit = useAction(async (e: FormEvent) => {
-    e.preventDefault();
-    if (!editId) return;
-    await patch(`/api/v1/platform/hierarchy/nodes/${encodeURIComponent(editId)}`, {
-      nameEn: editNameEn.trim(),
-      nameHi: editNameHi.trim(),
-      reason: 'Updated jurisdiction metadata'
+  const handleCreatePod = () =>
+    act.run(async () => {
+      await post('/api/v1/platform/pods', {
+        podId: newPod.podId,
+        nodeId: newPod.nodeId,
+        podTier: newPod.podTier,
+        parentPodId: newPod.parentPodId || null,
+        displayNameEn: newPod.displayNameEn,
+        displayNameHi: newPod.displayNameHi || newPod.displayNameEn,
+        description: newPod.description || undefined
+      });
+      setShowCreatePod(false);
+      setNewPod({
+        podId: '',
+        nodeId,
+        podTier: 'STATE',
+        parentPodId: 'IN-NAT',
+        displayNameEn: '',
+        displayNameHi: '',
+        description: ''
+      });
+      reloadAll();
     });
-    setEditId('');
-    nodes.reload();
-    history.reload();
-  });
 
-  const changeNodeStatus = useAction(async (id: string, status: 'ACTIVATE' | 'DEACTIVATE' | 'ARCHIVE') => {
-    await post(`/api/v1/platform/hierarchy/nodes/${encodeURIComponent(id)}/status`, {
-      status,
-      reason: `Administrative lifecycle action: ${status}`
+  const handlePodStatus = (podId: string, nextStatus: string) =>
+    act.run(async () => {
+      await patch(`/api/v1/platform/pods/${encodeURIComponent(podId)}/status`, {
+        status: nextStatus,
+        reason: statusNote || `Status updated to ${nextStatus} via Hierarchy Console`
+      });
+      setStatusNote('');
+      setSelectedPod(null);
+      reloadAll();
     });
-    nodes.reload();
-    history.reload();
-  });
-
-  const addClassVal = useAction(async (e: FormEvent) => {
-    e.preventDefault();
-    await post('/api/v1/platform/classifications/values', {
-      axisCode,
-      code: valCode.trim().toUpperCase(),
-      nameEn: valEn.trim(),
-      nameHi: valHi.trim()
-    });
-    setValCode('');
-    setValEn('');
-    setValHi('');
-  });
-
-  const toggleLego = useAction(async (moduleId: string, enable: boolean) => {
-    await post('/api/v1/platform/lego/toggle', {
-      nodeId,
-      kind: 'MODULE_SETTING',
-      key: moduleId,
-      state: enable ? 'ENABLED' : 'DISABLED'
-    });
-    lego.reload();
-  });
 
   return (
-    <div className="stack" data-testid="hierarchy-console">
-      <div className="spread">
-        <h2>{L('Expandable Administrative Hierarchy & LEGO POD Architecture', 'विस्तारित प्रशासनिक पदानुक्रम एवं LEGO/POD वास्तुकला')}</h2>
-        <div className="row">
-          <input value={searchQ} onChange={(e) => setSearchQ(e.target.value)} placeholder={L('Search node / code...', 'क्षेत्र खोजें...')} />
-          <label className="row small">
-            <input type="checkbox" checked={includeInactive} onChange={(e) => setIncludeInactive(e.target.checked)} />
-            <span>{L('Include inactive', 'निष्क्रिय दिखाएँ')}</span>
-          </label>
+    <div className="stack">
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+        <div>
+          <h2>Hierarchy, POD Roots & LEGO Governance</h2>
+          <p className="muted">
+            Manage National, State/UT, District, and City PODs with independent feature overrides and inheritance.
+          </p>
+        </div>
+        <div className="row" style={{ gap: 8 }}>
+          <button className="btn" onClick={reloadAll}>Refresh</button>
+          <button className="btn primary" onClick={() => setShowCreatePod(true)}>Register New POD</button>
         </div>
       </div>
 
-      <ErrorBox error={nodes.error ?? history.error ?? lego.error ?? createNode.error ?? saveEdit.error ?? changeNodeStatus.error ?? addClassVal.error ?? toggleLego.error} onRetry={nodes.reload} />
+      <ErrorBox error={act.error || blocksQ.error || podsQ.error || treeQ.error} />
 
-      {canManage && (
+      <div className="grid3">
         <div className="card">
-          <h3>{L('Add Jurisdiction Entity at Any Level (No Code Changes Required)', 'नया प्रशासनिक क्षेत्र जोड़ें')}</h3>
-          <form className="row wrap" onSubmit={(e) => void createNode.run(e)}>
-            <Field label={L('Node Code (e.g. C_INDORE)', 'नोड कोड')}><input value={newId} onChange={(e) => setNewId(e.target.value)} placeholder="C_JAIPUR_NEW" required /></Field>
-            <Field label={L('Parent Node ID', 'मूल नोड ID')}><input value={newParentId} onChange={(e) => setNewParentId(e.target.value)} required /></Field>
-            <Field label={L('Hierarchy Level', 'स्तर')}>
-              <select value={newLevel} onChange={(e) => setNewLevel(e.target.value)}>
-                {SCOPE_LEVELS.filter((l) => l !== 'NATION').map((l) => (
-                  <option key={l} value={l}>{l}</option>
-                ))}
-              </select>
-            </Field>
-            <Field label={L('LGD Code (optional)', 'LGD कोड')}><input value={newLgd} onChange={(e) => setNewLgd(e.target.value)} pattern="[0-9]{1,12}" /></Field>
-            <Field label={L('Name (EN)', 'नाम (EN)')}><input value={newNameEn} onChange={(e) => setNewNameEn(e.target.value)} required /></Field>
-            <Field label={L('Name (HI)', 'नाम (HI)')}><input value={newNameHi} onChange={(e) => setNewNameHi(e.target.value)} required /></Field>
-            <Field label={L('Reason', 'कारण')}><input value={newReason} onChange={(e) => setNewReason(e.target.value)} required /></Field>
-            <button type="submit" disabled={createNode.busy}>{L('Create Jurisdiction Node', 'क्षेत्र बनाएँ')}</button>
-          </form>
+          <div className="muted">Registered PODs</div>
+          <div className="kpi">{pods.length}</div>
         </div>
-      )}
-
-      {editId && (
         <div className="card">
-          <h3>{L(`Edit Node: ${editId}`, `नोड संपादन: ${editId}`)}</h3>
-          <form className="row wrap" onSubmit={(e) => void saveEdit.run(e)}>
-            <Field label="Name (EN)"><input value={editNameEn} onChange={(e) => setEditNameEn(e.target.value)} required /></Field>
-            <Field label="Name (HI)"><input value={editNameHi} onChange={(e) => setEditNameHi(e.target.value)} required /></Field>
-            <button type="submit" disabled={saveEdit.busy}>Save Changes</button>
-            <button type="button" className="secondary" onClick={() => setEditId('')}>Cancel</button>
-          </form>
+          <div className="muted">LEGO Catalog Blocks</div>
+          <div className="kpi">{blocks.length}</div>
+        </div>
+        <div className="card">
+          <div className="muted">Active Hierarchy Scope</div>
+          <div className="kpi">{nodeId}</div>
+        </div>
+      </div>
+
+      <div className="card">
+        <h3>POD Registry & Parent-Child Links</h3>
+        {pods.length === 0 ? (
+          <Empty message="No POD roots registered under this scope yet." />
+        ) : (
+          <table className="table">
+            <thead>
+              <tr>
+                <th>POD ID</th>
+                <th>Name (EN / HI)</th>
+                <th>Tier</th>
+                <th>Parent POD</th>
+                <th>Scope Node</th>
+                <th>mTLS</th>
+                <th>Status</th>
+                <th>Health</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {pods.map((p: any) => (
+                <tr key={p.podId}>
+                  <td><code>{p.podId}</code></td>
+                  <td>
+                    <div><strong>{p.displayNameEn || p.podId}</strong></div>
+                    {p.displayNameHi && <div className="muted">{p.displayNameHi}</div>}
+                  </td>
+                  <td><Pill tone="info">{p.podTier || 'STATE'}</Pill></td>
+                  <td><code>{p.parentPodId || 'ROOT'}</code></td>
+                  <td><code>{p.nodeId}</code></td>
+                  <td><Pill tone={p.mtlsEnabled ? 'ok' : 'warn'}>{p.mtlsEnabled ? 'mTLS' : 'No mTLS'}</Pill></td>
+                  <td>
+                    <Pill tone={p.status === 'ACTIVE' ? 'ok' : p.status === 'SUSPENDED' ? 'warn' : 'off'}>
+                      {p.status || 'PENDING'}
+                    </Pill>
+                  </td>
+                  <td><Pill tone={p.lastHealthStatus === 'ONLINE' ? 'ok' : 'info'}>{p.lastHealthStatus || 'UNKNOWN'}</Pill></td>
+                  <td className="row" style={{ gap: 6 }}>
+                    <button className="btn" onClick={() => setSelectedPod(p)}>Configure</button>
+                    {p.status !== 'ACTIVE' ? (
+                      <ConfirmButton
+                        label="Activate"
+                        message={`Activate POD ${p.podId}?`}
+                        onConfirm={() => handlePodStatus(p.podId, 'ACTIVE')}
+                      />
+                    ) : (
+                      <ConfirmButton
+                        label="Suspend"
+                        message={`Suspend POD ${p.podId}? Subordinate overrides remain preserved.`}
+                        onConfirm={() => handlePodStatus(p.podId, 'SUSPENDED')}
+                      />
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      {hierarchyNodes.length > 0 && (
+        <div className="card">
+          <h3>Jurisdiction Tree ({hierarchyNodes.length} nodes)</h3>
+          <table className="table">
+            <thead>
+              <tr>
+                <th>Node ID</th>
+                <th>Name</th>
+                <th>Level</th>
+                <th>Parent</th>
+                <th>POD Mode</th>
+              </tr>
+            </thead>
+            <tbody>
+              {hierarchyNodes.slice(0, 40).map((n: any) => (
+                <tr key={n.nodeId || n.node_id}>
+                  <td><code>{n.nodeId || n.node_id}</code></td>
+                  <td>{n.nameEn || n.name_en || n.name || '-'}</td>
+                  <td><Pill tone="info">{n.level || n.tier || '-'}</Pill></td>
+                  <td><code>{n.parentNodeId || n.parent_node_id || 'IN'}</code></td>
+                  <td>{n.podMode || n.pod_mode || 'SHARED'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       )}
 
       <div className="card">
-        <h3>{L('Jurisdiction Tree & Lifecycle Directory', 'पदानुक्रम वृक्ष एवं जीवनचक्र')}</h3>
-        <table className="table">
-          <thead>
-            <tr><th>ID</th><th>Level</th><th>Name</th><th>Path</th><th>Status</th><th /></tr>
-          </thead>
-          <tbody>
-            {(nodes.data?.nodes ?? []).slice(0, 80).map((n) => (
-              <tr key={n.id}>
-                <td className="mono">{n.id}</td>
-                <td><Pill tone="info">{n.level}</Pill></td>
-                <td>{locale === 'hi' ? n.nameHi : n.nameEn}</td>
-                <td className="mono small muted">{n.path}</td>
-                <td><Pill tone={n.active ? 'ok' : n.archivedAt ? 'off' : 'warn'}>{n.active ? 'ACTIVE' : n.archivedAt ? 'ARCHIVED' : 'INACTIVE'}</Pill></td>
-                <td className="row">
-                  {canManage && (
-                    <>
-                      <button type="button" className="secondary small" onClick={() => { setEditId(n.id); setEditNameEn(n.nameEn); setEditNameHi(n.nameHi); }}>Edit</button>
-                      {n.active ? (
-                        <button type="button" className="secondary small" onClick={() => void changeNodeStatus.run(n.id, 'DEACTIVATE')}>Deactivate</button>
-                      ) : (
-                        <button type="button" className="small" onClick={() => void changeNodeStatus.run(n.id, 'ACTIVATE')}>Activate</button>
-                      )}
-                      {!n.archivedAt && (
-                        <ConfirmButton label="Archive" confirmLabel="Confirm Archive" busy={changeNodeStatus.busy} className="danger small" onConfirm={() => void changeNodeStatus.run(n.id, 'ARCHIVE')} />
-                      )}
-                    </>
-                  )}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-
-      <div className="grid-2">
-        <div className="card">
-          <h3>{L('LEGO Building Blocks & POD Dependency Registry', 'LEGO मॉड्यूल एवं POD निर्भरता')}</h3>
+        <h3>LEGO Module Activation & Dependency Matrix ({nodeId})</h3>
+        {blocks.length === 0 ? (
+          <Empty message="No LEGO blocks loaded." />
+        ) : (
           <table className="table">
-            <thead><tr><th>Module</th><th>Depends On</th><th>Action</th></tr></thead>
+            <thead>
+              <tr>
+                <th>Module ID</th>
+                <th>Title (EN / HI)</th>
+                <th>Realm / Category</th>
+                <th>Dependencies</th>
+                <th>Scope State</th>
+                <th>Toggle</th>
+              </tr>
+            </thead>
             <tbody>
-              {(lego.data?.blocks ?? []).slice(0, 20).map((b) => (
-                <tr key={b.moduleId}>
-                  <td><strong>{locale === 'hi' ? b.titleHi : b.titleEn}</strong><div className="mono small muted">{b.moduleId} ({b.category})</div></td>
-                  <td className="mono small">{b.dependsOn.join(', ') || 'None'}</td>
-                  <td className="row">
-                    {canManage && (
-                      <>
-                        <button type="button" className="small" onClick={() => void toggleLego.run(b.moduleId, true)}>Enable</button>
-                        <button type="button" className="secondary small" onClick={() => void toggleLego.run(b.moduleId, false)}>Disable</button>
-                      </>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-
-        <div className="card">
-          <h3>{L('Dynamic Classification Value Editor & Boundary Lineage', 'वर्गीकरण मूल्य एवं ऐतिहासिक अभिलेख')}</h3>
-          {canManage && (
-            <form className="row wrap mb-xs" onSubmit={(e) => void addClassVal.run(e)}>
-              <Field label="Axis">
-                <select value={axisCode} onChange={(e) => setAxisCode(e.target.value)}>
-                  <option value="serviceMode">serviceMode</option>
-                  <option value="facility">facility</option>
-                  <option value="settlement">settlement</option>
-                </select>
-              </Field>
-              <Field label="Code"><input value={valCode} onChange={(e) => setValCode(e.target.value)} placeholder="HYBRID_KIOSK" required /></Field>
-              <Field label="Label (EN)"><input value={valEn} onChange={(e) => setValEn(e.target.value)} required /></Field>
-              <Field label="Label (HI)"><input value={valHi} onChange={(e) => setValHi(e.target.value)} required /></Field>
-              <button type="submit" className="small">Add Value</button>
-            </form>
-          )}
-          <ul className="plain small">
-            {(history.data?.history ?? []).slice(0, 12).map((h) => (
-              <li key={h.id}>
-                <Pill tone="info">{h.action}</Pill> <strong>{h.entityKind}:{h.entityId}</strong> — {h.reason}
-              </li>
-            ))}
-          </ul>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// ===========================================================================
-// 2. Officer Management, Workload & Vacancy Pipeline Console
-// ===========================================================================
-export function OfficersConsolePage({ nodeId, caps }: { nodeId: string; caps: Capabilities }) {
-  const { L, locale } = useL();
-  const canEdit = Boolean(caps['vault.officers']?.create || caps['vault.records']?.create || caps['registry.vacancies']?.create);
-
-  const [empCode, setEmpCode] = useState('');
-  const [desigEn, setDesigEn] = useState('');
-  const [desigHi, setDesigHi] = useState('');
-  const [deptEn, setDeptEn] = useState('');
-  const [deptHi, setDeptHi] = useState('');
-  const [cadre, setCadre] = useState('STATE_CIVIL_SERVICE');
-  const [empStatus, setEmpStatus] = useState<'ACTIVE' | 'ADDITIONAL_CHARGE' | 'ON_LEAVE' | 'TRANSFERRED'>('ACTIVE');
-
-  // Vacancy creation form
-  const [vTitleEn, setVTitleEn] = useState('');
-  const [vTitleHi, setVTitleHi] = useState('');
-  const [vDesig, setVDesig] = useState('');
-  const [vDept, setVDept] = useState('');
-  const [vSanctioned, setVSanctioned] = useState('5');
-  const [vActual, setVActual] = useState('2');
-  const [vCategory, setVCategory] = useState<'DIRECT' | 'PROMOTION' | 'DEPUTATION' | 'CONTRACT' | 'ADDITIONAL_CHARGE'>('DIRECT');
-
-  const officers = useAsync(
-    () => get<{ officers: Array<{ oid: string; employeeCode: string; designationEn: string; departmentEn: string; cadre: string; employmentStatus: string; nodeId: string; activeAssignments: number }> }>(`/api/v1/officers?nodeId=${encodeURIComponent(nodeId)}`, locale),
-    [nodeId, locale]
-  );
-
-  const dash = useAsync(
-    () =>
-      get<{
-        kpis: {
-          sanctionedPositions: number;
-          filledPositions: number;
-          vacantPositions: number;
-          advertisedPositions: number;
-          totalOfficers: number;
-          officersDeployed: number;
-          officersOnLeave: number;
-          officersAdditionalCharge: number;
-          pendingAssignments: { grievances: number; businessCases: number; bnsCrimeReports: number; judiciaryRequests: number };
-        };
-      }>(`/api/v1/officers/workload-dashboard?nodeId=${encodeURIComponent(nodeId)}`, locale),
-    [nodeId, locale]
-  );
-
-  const vacancies = useAsync(
-    () => get<{ vacancies: Array<{ id: string; titleEn: string; designation: string; departmentName: string; category: string; sanctionedPosts: number; actualVacancies: number; advertisedPosts: number; stage: string }> }>(`/api/v1/registry/vacancies?nodeId=${encodeURIComponent(nodeId)}`, locale),
-    [nodeId, locale]
-  );
-
-  const addOfficer = useAction(async (e: FormEvent) => {
-    e.preventDefault();
-    await post('/api/v1/officers', {
-      employeeCode: empCode.trim(),
-      cadre,
-      designationEn: desigEn.trim(),
-      designationHi: desigHi.trim() || desigEn.trim(),
-      departmentEn: deptEn.trim(),
-      departmentHi: deptHi.trim() || deptEn.trim(),
-      nodeId,
-      employmentStatus: empStatus
-    });
-    setEmpCode('');
-    setDesigEn('');
-    setDesigHi('');
-    setDeptEn('');
-    setDeptHi('');
-    officers.reload();
-    dash.reload();
-  });
-
-  const addVacancy = useAction(async (e: FormEvent) => {
-    e.preventDefault();
-    const sanc = Math.max(1, Number(vSanctioned) || 1);
-    const act = Math.max(0, Number(vActual) || 0);
-    await post('/api/v1/registry/vacancies', {
-      nodeId,
-      titleEn: vTitleEn.trim(),
-      titleHi: vTitleHi.trim() || vTitleEn.trim(),
-      designation: vDesig.trim(),
-      departmentName: vDept.trim(),
-      category: vCategory,
-      sanctionedPosts: sanc,
-      actualVacancies: act,
-      advertisedPosts: Math.min(sanc, act)
-    });
-    setVTitleEn('');
-    setVTitleHi('');
-    setVDesig('');
-    setVDept('');
-    vacancies.reload();
-    dash.reload();
-  });
-
-  const advanceVacancy = useAction(async (id: string, stage: string) => {
-    await patch(`/api/v1/registry/vacancies/${encodeURIComponent(id)}/stage`, { stage, note: `Pipeline stage advanced to ${stage}` });
-    vacancies.reload();
-    dash.reload();
-  });
-
-  const d = dash.data?.kpis;
-
-  return (
-    <div className="stack" data-testid="officers-console">
-      <h2>{L('Officer Lifecycle, Multi-Queue Workload & Recruitment Vacancies', 'अधिकारी प्रबंधन, कार्यभार एवं भर्ती रिक्ति पाइपलाइन')}</h2>
-      <ErrorBox error={officers.error ?? dash.error ?? vacancies.error ?? addOfficer.error ?? addVacancy.error ?? advanceVacancy.error} />
-
-      <div className="grid-4">
-        <div className="stat-card"><span>{L('Sanctioned Posts', 'स्वीकृत पद')}</span><strong>{d?.sanctionedPositions ?? 0}</strong></div>
-        <div className="stat-card accent-ok"><span>{L('Filled Positions', 'भरे हुए पद')}</span><strong>{d?.filledPositions ?? 0}</strong></div>
-        <div className="stat-card accent-warn"><span>{L('Vacant Positions', 'रिक्त पद')}</span><strong>{d?.vacantPositions ?? 0}</strong></div>
-        <div className="stat-card accent-indigo"><span>{L('Deployed / Addl Charge', 'तैनात / अतिरिक्त प्रभार')}</span><strong>{d?.officersDeployed ?? 0} / {d?.officersAdditionalCharge ?? 0}</strong></div>
-        <div className="stat-card accent-indigo"><span>{L('Civic Intake Queue', 'नागरिक कतार')}</span><strong>{d?.pendingAssignments.grievances ?? 0}</strong></div>
-        <div className="stat-card accent-indigo"><span>{L('Business/MSME Queue', 'व्यापार कतार')}</span><strong>{d?.pendingAssignments.businessCases ?? 0}</strong></div>
-        <div className="stat-card accent-off"><span>{L('BNS Crime Alerts', 'अपराध जांच')}</span><strong>{d?.pendingAssignments.bnsCrimeReports ?? 0}</strong></div>
-        <div className="stat-card"><span>{L('Judiciary & Advertised', 'न्यायालय / विज्ञापित')}</span><strong>{d?.pendingAssignments.judiciaryRequests ?? 0} / {d?.advertisedPositions ?? 0}</strong></div>
-      </div>
-
-      <div className="grid-2">
-        <div className="card">
-          <h3>{L('Officer Lifecycle Directory', 'अधिकारी जीवनचक्र निर्देशिका')}</h3>
-          <table className="table mb-xs">
-            <thead><tr><th>Emp Code</th><th>Designation & Dept</th><th>Cadre</th><th>Status</th></tr></thead>
-            <tbody>
-              {(officers.data?.officers ?? []).slice(0, 30).map((o) => (
-                <tr key={o.oid}>
-                  <td className="mono">{o.employeeCode}</td>
-                  <td><strong>{o.designationEn}</strong><div className="small muted">{o.departmentEn} ({o.nodeId})</div></td>
-                  <td className="small">{o.cadre}</td>
-                  <td><Pill tone={o.employmentStatus === 'ACTIVE' ? 'ok' : 'warn'}>{o.employmentStatus}</Pill></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          {canEdit && (
-            <form className="row wrap" onSubmit={(e) => void addOfficer.run(e)}>
-              <Field label="Employee ID"><input value={empCode} onChange={(e) => setEmpCode(e.target.value)} placeholder="IAS-UP-2026-01" required /></Field>
-              <Field label="Cadre"><input value={cadre} onChange={(e) => setCadre(e.target.value)} required /></Field>
-              <Field label="Designation (EN)"><input value={desigEn} onChange={(e) => setDesigEn(e.target.value)} required /></Field>
-              <Field label="Designation (HI)"><input value={desigHi} onChange={(e) => setDesigHi(e.target.value)} /></Field>
-              <Field label="Department (EN)"><input value={deptEn} onChange={(e) => setDeptEn(e.target.value)} required /></Field>
-              <Field label="Status">
-                <select value={empStatus} onChange={(e) => setEmpStatus(e.target.value as typeof empStatus)}>
-                  <option value="ACTIVE">ACTIVE</option>
-                  <option value="ADDITIONAL_CHARGE">ADDITIONAL_CHARGE</option>
-                  <option value="ON_LEAVE">ON_LEAVE</option>
-                  <option value="TRANSFERRED">TRANSFERRED</option>
-                </select>
-              </Field>
-              <button type="submit" disabled={addOfficer.busy}>{L('Register Officer', 'अधिकारी जोड़ें')}</button>
-            </form>
-          )}
-        </div>
-
-        <div className="card">
-          <h3>{L('Sanctioned vs Actual Recruitment Vacancy Pipeline', 'भर्ती एवं रिक्ति पाइपलाइन')}</h3>
-          <table className="table mb-xs">
-            <thead><tr><th>Position</th><th>Category</th><th>Sanct / Vac</th><th>Stage</th><th /></tr></thead>
-            <tbody>
-              {(vacancies.data?.vacancies ?? []).map((v) => (
-                <tr key={v.id}>
-                  <td><strong>{v.designation}</strong><div className="small muted">{v.departmentName}</div></td>
-                  <td>{v.category}</td>
-                  <td>{v.sanctionedPosts} / <strong>{v.actualVacancies}</strong></td>
-                  <td><Pill tone={v.stage === 'FILLED' ? 'ok' : v.stage === 'CANCELLED' ? 'off' : 'info'}>{v.stage}</Pill></td>
-                  <td>
-                    {canEdit && v.stage !== 'FILLED' && v.stage !== 'CANCELLED' && (
-                      <button type="button" className="secondary small" onClick={() => void advanceVacancy.run(v.id, v.stage === 'ANNOUNCED' ? 'EXAMINATION' : v.stage === 'EXAMINATION' ? 'SELECTION' : 'FILLED')}>
-                        Advance Stage
+              {blocks.map((b: any) => {
+                const modKey = b.moduleId;
+                const deps = blockDeps(b);
+                const state = activeModules.get(modKey);
+                const isEnabled = state ? Boolean(state.enabled ?? state.isEnabled ?? true) : true;
+                return (
+                  <tr key={modKey}>
+                    <td><code>{modKey}</code></td>
+                    <td>
+                      <div><strong>{blockTitle(b)}</strong></div>
+                      {b.name?.hi && <div className="muted">{b.name.hi}</div>}
+                      {b.descriptionEn && <div className="muted" style={{ fontSize: 12 }}>{b.descriptionEn}</div>}
+                    </td>
+                    <td>
+                      <Pill tone="info">{b.realm || 'GOVERNANCE'}</Pill>{' '}
+                      <span className="muted">{b.category || ''}</span>
+                    </td>
+                    <td>{deps.length > 0 ? deps.map((d) => <code key={d} style={{ marginRight: 4 }}>{d}</code>) : <span className="muted">None</span>}</td>
+                    <td>
+                      <Pill tone={isEnabled ? 'ok' : 'off'}>{isEnabled ? 'ENABLED' : 'DISABLED'}</Pill>
+                    </td>
+                    <td>
+                      <button className="btn" disabled={act.busy} onClick={() => handleToggleModule(modKey, isEnabled)}>
+                        {isEnabled ? 'Disable' : 'Enable'}
                       </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
-          {canEdit && (
-            <form className="row wrap" onSubmit={(e) => void addVacancy.run(e)}>
-              <Field label="Notification Title"><input value={vTitleEn} onChange={(e) => setVTitleEn(e.target.value)} required /></Field>
-              <Field label="Designation"><input value={vDesig} onChange={(e) => setVDesig(e.target.value)} required /></Field>
-              <Field label="Department"><input value={vDept} onChange={(e) => setVDept(e.target.value)} required /></Field>
-              <Field label="Mode">
-                <select value={vCategory} onChange={(e) => setVCategory(e.target.value as typeof vCategory)}>
-                  <option value="DIRECT">DIRECT</option>
-                  <option value="PROMOTION">PROMOTION</option>
-                  <option value="DEPUTATION">DEPUTATION</option>
-                  <option value="CONTRACT">CONTRACT</option>
-                  <option value="ADDITIONAL_CHARGE">ADDITIONAL_CHARGE</option>
-                </select>
-              </Field>
-              <Field label="Sanctioned"><input type="number" value={vSanctioned} onChange={(e) => setVSanctioned(e.target.value)} /></Field>
-              <Field label="Vacant"><input type="number" value={vActual} onChange={(e) => setVActual(e.target.value)} /></Field>
-              <button type="submit" disabled={addVacancy.busy}>{L('Publish Vacancy', 'रिक्ति जारी करें')}</button>
-            </form>
-          )}
-        </div>
+        )}
       </div>
+
+      <Dialog open={showCreatePod} title="Register New Governance POD" onClose={() => setShowCreatePod(false)}>
+        <div className="stack">
+          <Field label="POD Identifier (e.g. DL-CITY-01)">
+            <input value={newPod.podId} onChange={(e) => setNewPod({ ...newPod, podId: e.target.value.toUpperCase() })} placeholder="DL-CITY-01" />
+          </Field>
+          <Field label="Scope Node ID">
+            <input value={newPod.nodeId} onChange={(e) => setNewPod({ ...newPod, nodeId: e.target.value })} />
+          </Field>
+          <Field label="POD Tier">
+            <select value={newPod.podTier} onChange={(e) => setNewPod({ ...newPod, podTier: e.target.value })}>
+              <option value="NATIONAL">NATIONAL</option>
+              <option value="STATE">STATE</option>
+              <option value="UNION_TERRITORY">UNION_TERRITORY</option>
+              <option value="DISTRICT">DISTRICT</option>
+              <option value="CITY">CITY</option>
+            </select>
+          </Field>
+          <Field label="Parent POD ID">
+            <input value={newPod.parentPodId} onChange={(e) => setNewPod({ ...newPod, parentPodId: e.target.value })} />
+          </Field>
+          <Field label="Display Name (English)">
+            <input value={newPod.displayNameEn} onChange={(e) => setNewPod({ ...newPod, displayNameEn: e.target.value })} />
+          </Field>
+          <Field label="Display Name (Hindi)">
+            <input value={newPod.displayNameHi} onChange={(e) => setNewPod({ ...newPod, displayNameHi: e.target.value })} />
+          </Field>
+          <Field label="POD Scope Description (Optional)">
+            <input value={newPod.description} onChange={(e) => setNewPod({ ...newPod, description: e.target.value })} />
+          </Field>
+          <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
+            <button className="btn" onClick={() => setShowCreatePod(false)}>Cancel</button>
+            <button className="btn primary" disabled={act.busy || !newPod.podId || !newPod.displayNameEn} onClick={handleCreatePod}>
+              Register POD
+            </button>
+          </div>
+        </div>
+      </Dialog>
+
+      <Dialog open={Boolean(selectedPod)} title={`Configure POD: ${selectedPod?.podId || ''}`} onClose={() => setSelectedPod(null)}>
+        {selectedPod && (
+          <div className="stack">
+            <div><strong>Tier:</strong> {selectedPod.podTier} | <strong>Parent:</strong> <code>{selectedPod.parentPodId || 'NONE'}</code></div>
+            <div><strong>Config Version:</strong> {selectedPod.configVersion ?? 1} | <strong>Onboarding:</strong> {selectedPod.onboardingStatus || 'N/A'}</div>
+            <Field label="Change / Audit Note">
+              <input value={statusNote} onChange={(e) => setStatusNote(e.target.value)} placeholder="Reason for status update" />
+            </Field>
+            <div className="row" style={{ gap: 8, justifyContent: 'flex-end' }}>
+              <button className="btn" onClick={() => handlePodStatus(selectedPod.podId, 'ACTIVE')}>Set ACTIVE</button>
+              <button className="btn" onClick={() => handlePodStatus(selectedPod.podId, 'SUSPENDED')}>Set SUSPENDED</button>
+              <button className="btn" onClick={() => handlePodStatus(selectedPod.podId, 'RETIRED')}>Set RETIRED</button>
+            </div>
+          </div>
+        )}
+      </Dialog>
     </div>
   );
 }
 
-// ===========================================================================
-// 3. Access Governance, ABAC & JIT Break-Glass Console
-// ===========================================================================
-export function AccessGovernancePage({ nodeId, myUserId }: { nodeId: string; myUserId: string }) {
-  const { L, locale } = useL();
-  const [reqRole, setReqRole] = useState('AUDITOR');
-  const [duration, setDuration] = useState('120');
-  const [reason, setReason] = useState('');
-  const [justif, setJustif] = useState('');
-  const [breakGlass, setBreakGlass] = useState(true);
+/* ═══════════════════════════════════════════════════════════════════════════
+   2. OFFICERS, CADRE MOVEMENTS & 21-STAGE RECRUITMENT PIPELINE
+   ═══════════════════════════════════════════════════════════════════════════ */
+export function OfficersConsolePage({ nodeId }: ConsoleProps) {
+  const act = useAction();
+  const [tab, setTab] = useState<'officers' | 'vacancies'>('officers');
+  const [selectedOfficer, setSelectedOfficer] = useState<any | null>(null);
+  const [movementForm, setMovementForm] = useState({
+    movementType: 'TRANSFER',
+    departmentEn: 'District Administration',
+    designationEn: 'Officer',
+    officeName: '',
+    district: '',
+    stateUt: '',
+    pinCode: '',
+    effectiveFrom: new Date().toISOString().slice(0, 10),
+    orderRef: '',
+    reason: ''
+  });
 
-  // ABAC attribute updater
-  const [attrUserId, setAttrUserId] = useState(myUserId);
-  const [deptCodes, setDeptCodes] = useState('REVENUE,WORKS');
-  const [maxClass, setMaxClass] = useState<'PUBLIC' | 'INTERNAL' | 'RESTRICTED' | 'CONFIDENTIAL'>('RESTRICTED');
+  const [selectedVacancy, setSelectedVacancy] = useState<any | null>(null);
+  const [targetStage, setTargetStage] = useState('');
+  const [advanceRemarks, setAdvanceRemarks] = useState('');
+  const [financialRef, setFinancialRef] = useState('');
+  const [exceptionCode, setExceptionCode] = useState('');
 
-  const jits = useAsync(
-    () => get<{ requests: Array<{ id: string; requesterId: string; requesterName: string; requestedRole: string; nodeId: string; durationMinutes: number; reason: string; isBreakGlass: boolean; status: string; expiresAt: string | null }> }>(`/api/v1/iam/jit-requests?nodeId=${encodeURIComponent(nodeId)}`, locale),
-    [nodeId, locale]
+  const officersQ = useAsync(
+    () => get<any>(`/api/v1/officers?nodeId=${encodeURIComponent(nodeId)}`),
+    [nodeId]
+  );
+  const postingsQ = useAsync(
+    () =>
+      selectedOfficer
+        ? get<any>(`/api/v1/officers/${encodeURIComponent(selectedOfficer.officerId || selectedOfficer.id)}/postings`)
+        : Promise.resolve(null),
+    [selectedOfficer?.officerId, selectedOfficer?.id]
+  );
+  const lifecycleQ = useAsync(() => get<any>('/api/v1/registry/vacancies/lifecycle'), []);
+  const summaryQ = useAsync(
+    () => get<any>(`/api/v1/registry/vacancies/summary?nodeId=${encodeURIComponent(nodeId)}`),
+    [nodeId]
+  );
+  const vacanciesQ = useAsync(
+    () => get<any>(`/api/v1/registry/vacancies?nodeId=${encodeURIComponent(nodeId)}`).catch(() => ({ vacancies: [] })),
+    [nodeId]
+  );
+  const previewQ = useAsync(
+    () =>
+      selectedVacancy
+        ? get<any>(`/api/v1/registry/vacancies/${encodeURIComponent(selectedVacancy.id)}/advance-preview`)
+        : Promise.resolve(null),
+    [selectedVacancy?.id]
+  );
+  const transitionsQ = useAsync(
+    () =>
+      selectedVacancy
+        ? get<any>(`/api/v1/registry/vacancies/${encodeURIComponent(selectedVacancy.id)}/transitions`)
+        : Promise.resolve(null),
+    [selectedVacancy?.id]
   );
 
-  const register = useAsync(
-    () => get<{ records: Array<{ id: string; eventKind: string; permissionsSummary: string; justification: string; approverDesignation: string | null; approvalStatus: string; nodeId: string; effectiveAt: string | null }> }>(`/api/v1/iam/approval-register?nodeId=${encodeURIComponent(nodeId)}`, locale),
-    [nodeId, locale]
-  );
+  const officers = safeList<any>(officersQ.data?.officers);
+  const stages = safeList<any>(lifecycleQ.data?.stages);
+  const exceptions = safeList<any>(lifecycleQ.data?.exceptions);
+  const vacancies = safeList<any>(vacanciesQ.data?.vacancies ?? summaryQ.data?.items);
+  const stageBreakdown = safeList<any>(summaryQ.data?.byStage ?? summaryQ.data?.stages);
+  const allowedNext = safeList<any>(previewQ.data?.allowedNextStages ?? previewQ.data?.nextStages);
 
-  const submitJit = useAction(async (e: FormEvent) => {
-    e.preventDefault();
-    await post('/api/v1/iam/jit-requests', {
-      requestedRole: reqRole,
-      nodeId,
-      durationMinutes: Math.max(15, Math.min(1440, Number(duration) || 120)),
-      reason: reason.trim(),
-      justification: justif.trim(),
-      isBreakGlass: breakGlass
+  const submitMovement = () =>
+    act.run(async () => {
+      if (!selectedOfficer) return;
+      const oid = selectedOfficer.officerId || selectedOfficer.id || selectedOfficer.oid;
+      const payload: Record<string, unknown> = {
+        movementType: movementForm.movementType,
+        nodeId,
+        departmentEn: movementForm.departmentEn || selectedOfficer.ministryName || 'District Administration',
+        designationEn: movementForm.designationEn || selectedOfficer.designation || 'Officer',
+        requiresApproval: true,
+        reason: movementForm.reason || 'Administrative transfer / posting update'
+      };
+      if (movementForm.officeName.trim()) payload.officeName = movementForm.officeName.trim();
+      if (movementForm.district.trim()) payload.district = movementForm.district.trim();
+      if (movementForm.stateUt.trim()) payload.stateUt = movementForm.stateUt.trim();
+      if (/^[1-9][0-9]{5}$/.test(movementForm.pinCode.trim())) payload.pinCode = movementForm.pinCode.trim();
+      if (movementForm.orderRef.trim()) payload.orderRef = movementForm.orderRef.trim();
+      if (movementForm.effectiveFrom) payload.effectiveFrom = movementForm.effectiveFrom;
+      await post(`/api/v1/officers/${encodeURIComponent(oid)}/movements`, payload);
+      setMovementForm({
+        movementType: 'TRANSFER',
+        departmentEn: 'District Administration',
+        designationEn: 'Officer',
+        officeName: '',
+        district: '',
+        stateUt: '',
+        pinCode: '',
+        effectiveFrom: new Date().toISOString().slice(0, 10),
+        orderRef: '',
+        reason: ''
+      });
+      postingsQ.reload();
+      officersQ.reload();
     });
-    setReason('');
-    setJustif('');
-    jits.reload();
-    register.reload();
-  });
 
-  const decideJit = useAction(async (id: string, approve: boolean) => {
-    await post(`/api/v1/iam/jit-requests/${encodeURIComponent(id)}/decide`, { approve, approverDesignation: 'Chief Vigilance / Super Admin' });
-    jits.reload();
-    register.reload();
-  });
-
-  const revokeJit = useAction(async (id: string) => {
-    await post(`/api/v1/iam/jit-requests/${encodeURIComponent(id)}/revoke`, { reason: 'Emergency access window closed early' });
-    jits.reload();
-    register.reload();
-  });
-
-  const reviewJit = useAction(async (id: string) => {
-    await post(`/api/v1/iam/jit-requests/${encodeURIComponent(id)}/post-review`, { reviewNote: 'Post-incident audit logs verified clean; scope aligned with ticket.' });
-    jits.reload();
-    register.reload();
-  });
-
-  const updateAbac = useAction(async (e: FormEvent) => {
-    e.preventDefault();
-    await put(`/api/v1/iam/attributes/${encodeURIComponent(attrUserId)}`, {
-      departmentCodes: deptCodes.split(',').map((s) => s.trim()).filter(Boolean),
-      maxClassification: maxClass
+  const decideMovement = (movementId: string, decision: 'APPROVED' | 'REJECTED') =>
+    act.run(async () => {
+      await post(`/api/v1/officers/movements/${encodeURIComponent(movementId)}/decide`, {
+        approve: decision === 'APPROVED',
+        approverDesignation: 'Competent Authority',
+        decisionNote: `${decision} in Officers Console`
+      });
+      postingsQ.reload();
+      officersQ.reload();
     });
-  });
+
+  const executeAdvance = () =>
+    act.run(async () => {
+      if (!selectedVacancy) return;
+      const nextStage = targetStage || exceptionCode;
+      if (!nextStage) return;
+      await post(`/api/v1/registry/vacancies/${encodeURIComponent(selectedVacancy.id)}/advance`, {
+        toStage: nextStage,
+        reason: advanceRemarks,
+        transitionKind: exceptionCode ? 'EXCEPTION' : 'ADVANCE',
+        approvalRef: financialRef.trim() || undefined
+      });
+      setAdvanceRemarks('');
+      setFinancialRef('');
+      setExceptionCode('');
+      setTargetStage('');
+      previewQ.reload();
+      transitionsQ.reload();
+      summaryQ.reload();
+      vacanciesQ.reload();
+    });
 
   return (
-    <div className="stack" data-testid="access-governance">
-      <h2>{L('RBAC/ABAC Policy, JIT Break-Glass Access & Approval Register', 'अभिगम नियंत्रण, ABAC, JIT आपात पहुँच एवं अनुमोदन पंजिका')}</h2>
-      <ErrorBox error={jits.error ?? register.error ?? submitJit.error ?? decideJit.error ?? revokeJit.error ?? reviewJit.error ?? updateAbac.error} />
+    <div className="stack">
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+        <div>
+          <h2>Officers Directory, Cadre Postings & 21-Stage Recruitment Pipeline</h2>
+          <p className="muted">Full geographical posting trace, SoD movement approvals, and governed vacancy transitions.</p>
+        </div>
+        <div className="row" style={{ gap: 8 }}>
+          <button className={`btn ${tab === 'officers' ? 'primary' : ''}`} onClick={() => setTab('officers')}>
+            Officers & Postings ({officers.length})
+          </button>
+          <button className={`btn ${tab === 'vacancies' ? 'primary' : ''}`} onClick={() => setTab('vacancies')}>
+            21-Stage Vacancies ({vacancies.length})
+          </button>
+        </div>
+      </div>
 
-      <div className="grid-2">
-        <div className="card">
-          <h3>{L('Request Break-Glass / JIT Temporary Elevation', 'आपातकालीन JIT अस्थायी अधिकार अनुरोध')}</h3>
-          <form className="stack" onSubmit={(e) => void submitJit.run(e)}>
-            <div className="row wrap">
-              <Field label="Target Role">
-                <select value={reqRole} onChange={(e) => setReqRole(e.target.value)}>
-                  <option value="AUDITOR">AUDITOR</option>
-                  <option value="SUPERVISOR">SUPERVISOR</option>
-                  <option value="GOVERNOR">GOVERNOR</option>
-                  <option value="STATE_NODAL">STATE_NODAL</option>
+      <ErrorBox error={act.error || officersQ.error || summaryQ.error || previewQ.error} />
+
+      {tab === 'officers' && (
+        <div className="stack">
+          <div className="card">
+            <h3>Active Officer Directory ({nodeId})</h3>
+            {officers.length === 0 ? (
+              <Empty message="No officers found for this scope." />
+            ) : (
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Officer ID / Name</th>
+                    <th>Designation & Ministry</th>
+                    <th>Current Posting Location</th>
+                    <th>Geography (State / District / City / PIN)</th>
+                    <th>Previous Posting</th>
+                    <th>Status</th>
+                    <th>Manage</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {officers.map((o: any) => (
+                    <tr key={o.officerId || o.id}>
+                      <td>
+                        <div><strong>{o.fullName || o.name || o.officerId}</strong></div>
+                        <code>{o.officerId || o.serviceNumber || o.id}</code>
+                      </td>
+                      <td>
+                        <div>{o.designation || o.rankTitle || '-'}</div>
+                        <div className="muted">{o.ministryName || o.departmentName || '-'}</div>
+                      </td>
+                      <td>
+                        <div>{o.currentPostingLocation || o.officeName || '-'}</div>
+                        {o.officeAddress && <div className="muted" style={{ fontSize: 12 }}>{o.officeAddress}</div>}
+                      </td>
+                      <td>
+                        {[o.stateUt, o.district, o.city || o.municipality, o.pinCode].filter(Boolean).join(', ') || '-'}
+                        {o.latitude && o.longitude && (
+                          <div className="muted" style={{ fontSize: 11 }}>{o.latitude}, {o.longitude}</div>
+                        )}
+                      </td>
+                      <td>{o.previousPostingLocation || '-'}</td>
+                      <td>
+                        <Pill tone={o.status === 'ACTIVE' ? 'ok' : o.status === 'DECEASED' ? 'off' : 'warn'}>
+                          {o.status || 'ACTIVE'}
+                        </Pill>
+                      </td>
+                      <td>
+                        <button className="btn" onClick={() => setSelectedOfficer(o)}>Postings & Move</button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      )}
+
+      {tab === 'vacancies' && (
+        <div className="stack">
+          <div className="grid4">
+            <div className="card">
+              <div className="muted">Sanctioned Total</div>
+              <div className="kpi">{summaryQ.data?.totals?.sanctioned ?? summaryQ.data?.sanctionedTotal ?? '-'}</div>
+            </div>
+            <div className="card">
+              <div className="muted">Actual Filled</div>
+              <div className="kpi">{summaryQ.data?.totals?.actual ?? summaryQ.data?.actualTotal ?? '-'}</div>
+            </div>
+            <div className="card">
+              <div className="muted">Open Vacancies</div>
+              <div className="kpi">{summaryQ.data?.totals?.vacant ?? summaryQ.data?.vacantTotal ?? vacancies.length}</div>
+            </div>
+            <div className="card">
+              <div className="muted">Defined Lifecycle Stages</div>
+              <div className="kpi">{stages.length || 21}</div>
+            </div>
+          </div>
+
+          {stageBreakdown.length > 0 && (
+            <div className="card">
+              <h3>Recruitment Funnel by Stage</h3>
+              <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
+                {stageBreakdown.map((s: any) => (
+                  <Pill key={s.stageCode || s.stage} tone="info">
+                    {s.stageName || s.stageCode || s.stage}: {s.count ?? 0}
+                  </Pill>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="card">
+            <h3>Sanctioned vs Actual Vacancy Pipeline</h3>
+            {vacancies.length === 0 ? (
+              <Empty message="No vacancy records under this scope." />
+            ) : (
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Post / Department</th>
+                    <th>Sanctioned / Actual / Gap</th>
+                    <th>Current Stage</th>
+                    <th>Exception State</th>
+                    <th>Financial Ref</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {vacancies.map((v: any) => (
+                    <tr key={v.id}>
+                      <td>
+                        <div><strong>{v.postTitle || v.cadrePost || v.roleTitle || v.id}</strong></div>
+                        <div className="muted">{v.departmentName || v.nodeId}</div>
+                      </td>
+                      <td>
+                        {v.sanctionedCount ?? '-'} / {v.actualCount ?? '-'} /{' '}
+                        <strong>{v.vacantCount ?? Math.max(0, (v.sanctionedCount ?? 0) - (v.actualCount ?? 0))}</strong>
+                      </td>
+                      <td><Pill tone="info">{v.stage || v.currentStage}</Pill></td>
+                      <td>{v.exceptionState ? <Pill tone="warn">{v.exceptionState}</Pill> : '-'}</td>
+                      <td><code>{v.financialApprovalRef || '-'}</code></td>
+                      <td>
+                        <button
+                          className="btn primary"
+                          onClick={() => {
+                            setSelectedVacancy(v);
+                            setTargetStage('');
+                            setExceptionCode('');
+                          }}
+                        >
+                          Advance Stage
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      )}
+
+      <Dialog
+        open={Boolean(selectedOfficer)}
+        title={`Officer Profile & Cadre History: ${selectedOfficer?.fullName || selectedOfficer?.officerId || ''}`}
+        onClose={() => setSelectedOfficer(null)}
+      >
+        {selectedOfficer && (
+          <div className="stack">
+            <div className="grid2">
+              <div><strong>Country / State:</strong> {[selectedOfficer.country, selectedOfficer.stateUt].filter(Boolean).join(' / ') || '-'}</div>
+              <div><strong>Division / District:</strong> {[selectedOfficer.division, selectedOfficer.district].filter(Boolean).join(' / ') || '-'}</div>
+              <div><strong>City / Block / Village:</strong> {[selectedOfficer.city, selectedOfficer.blockName, selectedOfficer.village].filter(Boolean).join(' / ') || '-'}</div>
+              <div><strong>Ministry / Office:</strong> {[selectedOfficer.ministryName, selectedOfficer.officeName].filter(Boolean).join(' / ') || '-'}</div>
+            </div>
+
+            <h4>Initiate Cadre Movement / Transfer / Promotion</h4>
+            <div className="grid2">
+              <Field label="Movement Type">
+                <select value={movementForm.movementType} onChange={(e) => setMovementForm({ ...movementForm, movementType: e.target.value })}>
+                  {['APPOINTMENT', 'JOINING', 'TRANSFER', 'DEPUTATION', 'ADDITIONAL_CHARGE', 'PROMOTION', 'RELIEVING', 'SUSPENSION', 'REINSTATEMENT', 'RETIREMENT', 'SEPARATION'].map((m) => (
+                    <option key={m} value={m}>{m}</option>
+                  ))}
                 </select>
               </Field>
-              <Field label="Duration (minutes)">
-                <input type="number" min={15} max={1440} value={duration} onChange={(e) => setDuration(e.target.value)} />
+              <Field label="Effective Date">
+                <input type="date" value={movementForm.effectiveFrom} onChange={(e) => setMovementForm({ ...movementForm, effectiveFrom: e.target.value })} />
               </Field>
-              <label className="row small">
-                <input type="checkbox" checked={breakGlass} onChange={(e) => setBreakGlass(e.target.checked)} />
-                <span>Break-Glass Emergency Mode</span>
-              </label>
+              <Field label="Destination Department">
+                <input value={movementForm.departmentEn} onChange={(e) => setMovementForm({ ...movementForm, departmentEn: e.target.value })} />
+              </Field>
+              <Field label="Destination Designation">
+                <input value={movementForm.designationEn} onChange={(e) => setMovementForm({ ...movementForm, designationEn: e.target.value })} />
+              </Field>
+              <Field label="Destination Office">
+                <input value={movementForm.officeName} onChange={(e) => setMovementForm({ ...movementForm, officeName: e.target.value })} placeholder="Secretariat / District HQ" />
+              </Field>
+              <Field label="Order Reference">
+                <input value={movementForm.orderRef} onChange={(e) => setMovementForm({ ...movementForm, orderRef: e.target.value })} placeholder="GO-2026-..." />
+              </Field>
+              <Field label="PIN Code (6 digits, optional)">
+                <input value={movementForm.pinCode} onChange={(e) => setMovementForm({ ...movementForm, pinCode: e.target.value })} placeholder="110001" />
+              </Field>
+              <Field label="Remarks / Order Justification">
+                <input value={movementForm.reason} onChange={(e) => setMovementForm({ ...movementForm, reason: e.target.value })} />
+              </Field>
             </div>
-            <Field label="Incident / Ticket Reason"><input value={reason} onChange={(e) => setReason(e.target.value)} minLength={5} required /></Field>
-            <Field label="Detailed Justification"><textarea rows={2} value={justif} onChange={(e) => setJustif(e.target.value)} minLength={10} required /></Field>
-            <button type="submit" disabled={submitJit.busy}>{L('Submit JIT Request (SoD Enforced)', 'JIT अनुरोध दर्ज करें')}</button>
-          </form>
+            <button className="btn primary" disabled={act.busy} onClick={submitMovement}>Submit Movement Request</button>
+
+            <h4>Posting History & Pending Approvals</h4>
+            {safeList<any>(postingsQ.data?.postings ?? postingsQ.data?.movements).length === 0 ? (
+              <Empty message="No movement records yet." />
+            ) : (
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Type</th>
+                    <th>From → To</th>
+                    <th>Order / Date</th>
+                    <th>Approval</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {safeList<any>(postingsQ.data?.postings ?? postingsQ.data?.movements).map((m: any) => (
+                    <tr key={m.id}>
+                      <td><Pill tone="info">{m.movementType}</Pill></td>
+                      <td>{m.fromLocation || '-'} → <strong>{m.toLocation || m.toOfficeName || '-'}</strong></td>
+                      <td><code>{m.orderNumber || '-'}</code> ({String(m.effectiveDate || '').slice(0, 10)})</td>
+                      <td>
+                        {m.approvalStatus === 'PENDING' ? (
+                          <div className="row" style={{ gap: 4 }}>
+                            <button className="btn primary" disabled={act.busy} onClick={() => decideMovement(m.id, 'APPROVED')}>Approve</button>
+                            <button className="btn" disabled={act.busy} onClick={() => decideMovement(m.id, 'REJECTED')}>Reject</button>
+                          </div>
+                        ) : (
+                          <Pill tone={m.approvalStatus === 'APPROVED' ? 'ok' : 'off'}>{m.approvalStatus || 'RECORDED'}</Pill>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+      </Dialog>
+
+      <Dialog
+        open={Boolean(selectedVacancy)}
+        title={`Advance Recruitment Stage: ${selectedVacancy?.postTitle || selectedVacancy?.id || ''}`}
+        onClose={() => setSelectedVacancy(null)}
+      >
+        {selectedVacancy && (
+          <div className="stack">
+            <div>
+              <strong>Current Stage:</strong> <Pill tone="info">{previewQ.data?.currentStage || selectedVacancy.stage}</Pill>
+            </div>
+            <Field label="Next Permitted Stage (Strictly Validated)">
+              <select value={targetStage} onChange={(e) => setTargetStage(e.target.value)}>
+                <option value="">-- Select Next Stage --</option>
+                {allowedNext.map((s: any) => {
+                  const code = typeof s === 'string' ? s : s.code || s.stage;
+                  const label = typeof s === 'string' ? s : `${s.order ?? ''}. ${s.label || s.code}`;
+                  return <option key={code} value={code}>{label}</option>;
+                })}
+              </select>
+            </Field>
+            <Field label="Or Apply Exception State (Optional)">
+              <select value={exceptionCode} onChange={(e) => setExceptionCode(e.target.value)}>
+                <option value="">-- None (Standard Forward Transition) --</option>
+                {(exceptions.length > 0 ? exceptions : ['ON_HOLD', 'DEFERRED', 'CANCELLED', 'RE_ADVERTISED', 'COURT_STAY', 'FINANCE_QUERY', 'EXPIRED']).map((ex: any) => {
+                  const code = typeof ex === 'string' ? ex : ex.code;
+                  return <option key={code} value={code}>{typeof ex === 'string' ? ex : ex.label || ex.code}</option>;
+                })}
+              </select>
+            </Field>
+            <Field label="Financial / Administrative Order Ref (if required)">
+              <input value={financialRef} onChange={(e) => setFinancialRef(e.target.value)} placeholder="FIN-APPR-2026-..." />
+            </Field>
+            <Field label="Mandatory Transition Justification">
+              <textarea rows={2} value={advanceRemarks} onChange={(e) => setAdvanceRemarks(e.target.value)} placeholder="Record approval note, panel decision, or deferral reason" />
+            </Field>
+            <button
+              className="btn primary"
+              disabled={act.busy || (!targetStage && !exceptionCode) || !advanceRemarks.trim()}
+              onClick={executeAdvance}
+            >
+              Execute Stage Transition
+            </button>
+
+            <h4>Transition Audit History</h4>
+            {safeList<any>(transitionsQ.data?.transitions).length === 0 ? (
+              <Empty message="No prior stage transitions logged." />
+            ) : (
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>From → To</th>
+                    <th>Actor</th>
+                    <th>Remarks</th>
+                    <th>When</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {safeList<any>(transitionsQ.data?.transitions).map((tr: any) => (
+                    <tr key={tr.id}>
+                      <td><code>{tr.fromStage || 'INIT'}</code> → <strong>{tr.toStage || tr.exceptionState}</strong></td>
+                      <td>{tr.actorUsername || tr.actorUserId || '-'}</td>
+                      <td>{tr.remarks || '-'}</td>
+                      <td>{String(tr.createdAt || '').slice(0, 19)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+      </Dialog>
+    </div>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   3. ACCESS GOVERNANCE, COMPLETE JIT & ABAC PROFILE CHANGE APPROVAL
+   ═══════════════════════════════════════════════════════════════════════════ */
+export function AccessGovernancePage({ nodeId }: ConsoleProps) {
+  const act = useAction();
+  const [approverSearch, setApproverSearch] = useState('');
+  const [jitForm, setJitForm] = useState({
+    requesterDesignation: '',
+    requesterDepartment: 'Administration',
+    requestedModule: 'case',
+    requestedRole: 'OFFICER',
+    requestedFeatures: 'case.assignments,intake.grievances',
+    requestedActions: 'view,update',
+    dataScope: 'OWN_JURISDICTION',
+    startsAt: new Date().toISOString().slice(0, 16),
+    durationMinutes: 120,
+    designatedApproverId: '',
+    reason: '',
+    justification: '',
+    isBreakGlass: false
+  });
+  const [infoPromptId, setInfoPromptId] = useState<string | null>(null);
+  const [infoPromptMsg, setInfoPromptMsg] = useState('');
+  const [resubmitNote, setResubmitNote] = useState('');
+
+  const [abacUserId, setAbacUserId] = useState('');
+  const [abacPatch, setAbacPatch] = useState({
+    departmentCode: '',
+    designation: '',
+    maxClassification: 'INTERNAL' as 'PUBLIC' | 'INTERNAL' | 'RESTRICTED' | 'CONFIDENTIAL',
+    jurisdictionScope: 'DISTRICT',
+    justification: ''
+  });
+
+  const jitsQ = useAsync(
+    () => get<any>(`/api/v1/iam/jit-requests?nodeId=${encodeURIComponent(nodeId)}`),
+    [nodeId]
+  );
+  const approversQ = useAsync(
+    () => get<any>(`/api/v1/iam/jit-approvers?nodeId=${encodeURIComponent(nodeId)}&q=${encodeURIComponent(approverSearch)}`),
+    [nodeId, approverSearch]
+  );
+  const registerQ = useAsync(
+    () => get<any>(`/api/v1/iam/approval-register?nodeId=${encodeURIComponent(nodeId)}`),
+    [nodeId]
+  );
+  const abacReqsQ = useAsync(
+    () => get<any>(`/api/v1/iam/profile-change-requests?nodeId=${encodeURIComponent(nodeId)}`),
+    [nodeId]
+  );
+
+  const jits = safeList<any>(jitsQ.data?.requests ?? jitsQ.data?.items);
+  const approvers = safeList<any>(approversQ.data?.approvers);
+  const entries = safeList<any>(registerQ.data?.entries ?? registerQ.data?.records);
+  const profileReqs = safeList<any>(abacReqsQ.data?.requests ?? abacReqsQ.data?.items);
+
+  const submitJit = () =>
+    act.run(async () => {
+      const parsedActions = jitForm.requestedActions
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => ['view', 'create', 'update', 'delete', 'approve', 'export', 'admin'].includes(s));
+      await post('/api/v1/iam/jit-requests', {
+        nodeId,
+        requesterDesignation: jitForm.requesterDesignation.trim() || undefined,
+        requesterDepartment: jitForm.requesterDepartment.trim() || undefined,
+        requestedModule: jitForm.requestedModule.trim() || undefined,
+        requestedRole: jitForm.requestedRole,
+        requestedFeatures: jitForm.requestedFeatures.split(',').map((s) => s.trim()).filter(Boolean),
+        requestedActions: parsedActions.length ? parsedActions : ['view'],
+        dataScope: jitForm.dataScope,
+        startsAt: jitForm.startsAt ? new Date(jitForm.startsAt).toISOString() : undefined,
+        durationMinutes: Number(jitForm.durationMinutes) || 120,
+        designatedApproverId: jitForm.designatedApproverId || undefined,
+        reason: (jitForm.reason.trim() || jitForm.justification.trim()).slice(0, 500),
+        justification: jitForm.justification.trim(),
+        isBreakGlass: jitForm.isBreakGlass
+      });
+      setJitForm((f) => ({ ...f, reason: '', justification: '' }));
+      jitsQ.reload();
+      registerQ.reload();
+    });
+
+  const decideJit = (id: string, decision: 'APPROVED' | 'REJECTED' | 'REVOKED') =>
+    act.run(async () => {
+      if (decision === 'REVOKED') {
+        await post(`/api/v1/iam/jit-requests/${encodeURIComponent(id)}/revoke`, {
+          reason: 'Revoked via Access Governance Console'
+        });
+      } else {
+        await post(`/api/v1/iam/jit-requests/${encodeURIComponent(id)}/decide`, {
+          approve: decision === 'APPROVED',
+          note: `Decided as ${decision} via Access Governance`
+        });
+      }
+      jitsQ.reload();
+      registerQ.reload();
+    });
+
+  const requestInfo = (id: string) =>
+    act.run(async () => {
+      await post(`/api/v1/iam/jit-requests/${encodeURIComponent(id)}/request-info`, {
+        infoRequestNote: infoPromptMsg
+      });
+      setInfoPromptId(null);
+      setInfoPromptMsg('');
+      jitsQ.reload();
+    });
+
+  const resubmitJit = (id: string) =>
+    act.run(async () => {
+      await post(`/api/v1/iam/jit-requests/${encodeURIComponent(id)}/resubmit`, {
+        justification: resubmitNote.trim() || 'Additional operational justification submitted.'
+      });
+      setResubmitNote('');
+      jitsQ.reload();
+    });
+
+  const submitProfileChange = () =>
+    act.run(async () => {
+      await post('/api/v1/iam/profile-change-requests', {
+        targetUserId: abacUserId.trim(),
+        nodeId,
+        proposedAttributes: {
+          departmentCodes: abacPatch.departmentCode.split(',').map((s) => s.trim()).filter(Boolean),
+          maxClassification: abacPatch.maxClassification,
+          designation: abacPatch.designation.trim() || undefined,
+          jurisdictionScope: abacPatch.jurisdictionScope
+        },
+        justification: abacPatch.justification.trim()
+      });
+      setAbacPatch((p) => ({ ...p, justification: '' }));
+      abacReqsQ.reload();
+      registerQ.reload();
+    });
+
+  const decideProfileChange = (id: string, decision: 'APPROVED' | 'REJECTED') =>
+    act.run(async () => {
+      await post(`/api/v1/iam/profile-change-requests/${encodeURIComponent(id)}/decide`, {
+        approve: decision === 'APPROVED',
+        decisionNote: `${decision} in ABAC Approval Queue`
+      });
+      abacReqsQ.reload();
+      registerQ.reload();
+    });
+
+  return (
+    <div className="stack">
+      <h2>Access Governance, Complete JIT & ABAC Profile Approvals</h2>
+      <ErrorBox error={act.error || jitsQ.error || registerQ.error || abacReqsQ.error} />
+
+      <div className="grid2">
+        <div className="card stack">
+          <h3>Submit Complete JIT Elevation Request</h3>
+          <div className="grid2">
+            <Field label="Designation"><input value={jitForm.requesterDesignation} onChange={(e) => setJitForm({ ...jitForm, requesterDesignation: e.target.value })} placeholder="Nodal Officer" /></Field>
+            <Field label="Department"><input value={jitForm.requesterDepartment} onChange={(e) => setJitForm({ ...jitForm, requesterDepartment: e.target.value })} /></Field>
+            <Field label="Target Module ID"><input value={jitForm.requestedModule} onChange={(e) => setJitForm({ ...jitForm, requestedModule: e.target.value })} /></Field>
+            <Field label="Short Reason (min 5 chars)"><input value={jitForm.reason} onChange={(e) => setJitForm({ ...jitForm, reason: e.target.value })} placeholder="Urgent inspection audit" /></Field>
+            <Field label="Manifest Role">
+              <select value={jitForm.requestedRole} onChange={(e) => setJitForm({ ...jitForm, requestedRole: e.target.value })}>
+                {VALID_JIT_ROLES.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
+              </select>
+            </Field>
+            <Field label="Data Scope">
+              <select value={jitForm.dataScope} onChange={(e) => setJitForm({ ...jitForm, dataScope: e.target.value })}>
+                <option value="OWN_JURISDICTION">Own Jurisdiction</option>
+                <option value="DISTRICT">District</option>
+                <option value="STATE_UT">State / UT</option>
+                <option value="NATIONAL">National (Restricted)</option>
+              </select>
+            </Field>
+            <Field label="Features (comma-separated)"><input value={jitForm.requestedFeatures} onChange={(e) => setJitForm({ ...jitForm, requestedFeatures: e.target.value })} /></Field>
+            <Field label="Actions (view/create/update/approve/export)"><input value={jitForm.requestedActions} onChange={(e) => setJitForm({ ...jitForm, requestedActions: e.target.value })} /></Field>
+            <Field label="Start Window"><input type="datetime-local" value={jitForm.startsAt} onChange={(e) => setJitForm({ ...jitForm, startsAt: e.target.value })} /></Field>
+            <Field label="Duration (Minutes)"><input type="number" min={15} max={1440} value={jitForm.durationMinutes} onChange={(e) => setJitForm({ ...jitForm, durationMinutes: Number(e.target.value) })} /></Field>
+          </div>
+          <Field label="Search & Select Designated Approver (Auto-Scoped)">
+            <div className="row" style={{ gap: 8 }}>
+              <input value={approverSearch} onChange={(e) => setApproverSearch(e.target.value)} placeholder="Filter approver by name/role" />
+              <select value={jitForm.designatedApproverId} onChange={(e) => setJitForm({ ...jitForm, designatedApproverId: e.target.value })}>
+                <option value="">Auto-route to Hierarchy Approver</option>
+                {approvers.map((a: any) => (
+                  <option key={a.userId} value={a.userId}>
+                    {a.displayName || a.username} ({a.role} - {a.nodeId})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </Field>
+          <Field label="Detailed Justification (min 10 chars)">
+            <textarea rows={2} value={jitForm.justification} onChange={(e) => setJitForm({ ...jitForm, justification: e.target.value })} />
+          </Field>
+          <label className="row" style={{ gap: 8 }}>
+            <input type="checkbox" checked={jitForm.isBreakGlass} onChange={(e) => setJitForm({ ...jitForm, isBreakGlass: e.target.checked })} />
+            Emergency Break-Glass Request (triggers high-priority audit alert)
+          </label>
+          <button className="btn primary" disabled={act.busy || jitForm.justification.trim().length < 10} onClick={submitJit}>
+            Submit JIT Request
+          </button>
         </div>
 
-        <div className="card">
-          <h3>{L('ABAC User Attribute Bindings', 'ABAC उपयोगकर्ता विशेषता सेटिंग')}</h3>
-          <form className="stack" onSubmit={(e) => void updateAbac.run(e)}>
-            <Field label="Target User UUID"><input value={attrUserId} onChange={(e) => setAttrUserId(e.target.value)} required /></Field>
-            <Field label="Department Codes (comma-separated)"><input value={deptCodes} onChange={(e) => setDeptCodes(e.target.value)} /></Field>
-            <Field label="Max Data Classification">
-              <select value={maxClass} onChange={(e) => setMaxClass(e.target.value as typeof maxClass)}>
+        <div className="card stack">
+          <h3>ABAC Profile Change & Permission Impact Approval</h3>
+          <Field label="Target Officer / User UUID">
+            <input value={abacUserId} onChange={(e) => setAbacUserId(e.target.value)} placeholder="User UUID" />
+          </Field>
+          <div className="grid2">
+            <Field label="Proposed Department Codes (comma-separated)">
+              <input value={abacPatch.departmentCode} onChange={(e) => setAbacPatch({ ...abacPatch, departmentCode: e.target.value })} placeholder="HEALTH,PWD" />
+            </Field>
+            <Field label="Proposed Designation">
+              <input value={abacPatch.designation} onChange={(e) => setAbacPatch({ ...abacPatch, designation: e.target.value })} />
+            </Field>
+            <Field label="Clearance Level">
+              <select value={abacPatch.maxClassification} onChange={(e) => setAbacPatch({ ...abacPatch, maxClassification: e.target.value as any })}>
                 <option value="PUBLIC">PUBLIC</option>
                 <option value="INTERNAL">INTERNAL</option>
                 <option value="RESTRICTED">RESTRICTED</option>
                 <option value="CONFIDENTIAL">CONFIDENTIAL</option>
               </select>
             </Field>
-            <button type="submit" disabled={updateAbac.busy}>{L('Update ABAC Profile', 'ABAC प्रोफ़ाइल अपडेट करें')}</button>
-          </form>
-        </div>
-      </div>
-
-      <div className="card">
-        <h3>{L('JIT Requests Queue (Separation-of-Duties Enforced)', 'सक्रिय व लंबित JIT अनुरोध')}</h3>
-        <table className="table">
-          <thead><tr><th>Requester</th><th>Role</th><th>Reason</th><th>Status</th><th /></tr></thead>
-          <tbody>
-            {(jits.data?.requests ?? []).map((j) => (
-              <tr key={j.id}>
-                <td><strong>{j.requesterName}</strong><div className="small muted">{j.durationMinutes} min</div></td>
-                <td className="mono">{j.requestedRole} {j.isBreakGlass && <Pill tone="off">BREAK-GLASS</Pill>}</td>
-                <td className="small">{j.reason}</td>
-                <td><Pill tone={j.status === 'ACTIVE' || j.status === 'APPROVED' ? 'ok' : j.status === 'PENDING' ? 'warn' : 'info'}>{j.status}</Pill></td>
-                <td className="row">
-                  {j.status === 'PENDING' && j.requesterId !== myUserId && (
-                    <>
-                      <button type="button" className="small" onClick={() => void decideJit.run(j.id, true)}>Approve</button>
-                      <button type="button" className="danger small" onClick={() => void decideJit.run(j.id, false)}>Reject</button>
-                    </>
-                  )}
-                  {(j.status === 'ACTIVE' || j.status === 'APPROVED') && (
-                    <button type="button" className="danger small" onClick={() => void revokeJit.run(j.id)}>Revoke Now</button>
-                  )}
-                  {(j.status === 'EXPIRED' || j.status === 'REVOKED') && j.requesterId !== myUserId && (
-                    <button type="button" className="secondary small" onClick={() => void reviewJit.run(j.id)}>Complete Post-Review</button>
-                  )}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-
-      <div className="card">
-        <h3>{L('Unified Access Approval Register (Who · What · Why · Approved By · Expiry)', 'एकीकृत पहुँच अनुमोदन पंजिका')}</h3>
-        <table className="table">
-          <thead><tr><th>Event</th><th>Permissions</th><th>Justification</th><th>Approved By</th><th>Status</th></tr></thead>
-          <tbody>
-            {(register.data?.records ?? []).slice(0, 30).map((r) => (
-              <tr key={r.id}>
-                <td className="mono small">{r.eventKind}</td>
-                <td className="mono small">{r.permissionsSummary}</td>
-                <td className="small">{r.justification}</td>
-                <td className="small">{r.approverDesignation ?? '—'}</td>
-                <td><Pill tone={r.approvalStatus === 'ACTIVE' || r.approvalStatus === 'APPROVED' ? 'ok' : 'info'}>{r.approvalStatus}</Pill></td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
-}
-
-// ===========================================================================
-// 4. Five Centralised Engines + AI Architecture Discovery & DFD Studio
-// ===========================================================================
-export function EnginesAndArchPage({ nodeId }: { nodeId: string }) {
-  const { L, locale } = useL();
-  const [subTab, setSubTab] = useState<'mdm' | 'workflow' | 'notify' | 'forms' | 'arch'>('arch');
-
-  // MDM state
-  const [mdmDomain, setMdmDomain] = useState<'DEPARTMENT' | 'SERVICE' | 'DESIGNATION' | 'JURISDICTION'>('DEPARTMENT');
-  const [mdmKey, setMdmKey] = useState('');
-  const [mdmEn, setMdmEn] = useState('');
-  const [mdmHi, setMdmHi] = useState('');
-  const mdm = useAsync(() => get<{ records: Array<{ id: string; domain: string; canonicalKey: string; nameEn: string; status: string }> }>(`/api/v1/platform/mdm?nodeId=${encodeURIComponent(nodeId)}`, locale), [nodeId, locale]);
-
-  // Workflow state
-  const [wfCode, setWfCode] = useState('WF_GRIEVANCE_SLA');
-  const [wfEn, setWfEn] = useState('Standard Department Resolution Flow');
-  const wfs = useAsync(() => get<{ workflows: Array<{ id: string; code: string; version: number; nameEn: string; status: string; validationOk: boolean }> }>(`/api/v1/platform/workflows?nodeId=${encodeURIComponent(nodeId)}`, locale), [nodeId, locale]);
-
-  // Notify multi-channel state
-  const [tplCode, setTplCode] = useState('GRIEV_RESOLVED_INAPP');
-  const [tplCh, setTplCh] = useState<'IN_APP' | 'SMS' | 'EMAIL' | 'PUSH' | 'WEBHOOK'>('IN_APP');
-  const [tplBody, setTplBody] = useState('Case {{ref}} has been resolved.');
-  const tpls = useAsync(() => get<{ templates: Array<{ code: string; channel: string; locale: string; body: string; approved: boolean }> }>('/api/v1/notify/templates', locale), [locale]);
-  const nAnalytics = useAsync(() => get<{ outbox: Array<{ status: string; n: string }>; inApp: Array<{ category: string; total: string; unread: string }> }>(`/api/v1/notify/analytics?nodeId=${encodeURIComponent(nodeId)}`, locale), [nodeId, locale]);
-
-  // Forms state
-  const [frmCode, setFrmCode] = useState('FORM_WORKS_AUDIT');
-  const [frmEn, setFrmEn] = useState('Field Ground Verification Checklist');
-  const frms = useAsync(() => get<{ forms: Array<{ id: string; code: string; version: number; nameEn: string; podTier: string; status: string }> }>(`/api/v1/platform/forms?nodeId=${encodeURIComponent(nodeId)}`, locale), [nodeId, locale]);
-
-  // AI Architecture & DFD state
-  const [planTitle, setPlanTitle] = useState('Integrate Ward Solar IoT Telemetry');
-  const [planReq, setPlanReq] = useState('Capture solar streetlight metrics into telemetry table, add workflow trigger and dashboard KPI with full audit logging.');
-  const archLatest = useAsync(() => get<{ snapshot: { id: string; totalTables: number; totalModules: number; driftCount: number; summaryMarkdown: string; driftFindings: Array<{ severity: string; issue: string }> } | null }>('/api/v1/ai/architecture/latest', locale), [locale]);
-  const dfds = useAsync(() => get<{ diagrams: Array<{ id: string; code: string; titleEn: string; nodes: Array<{ id: string; label: string; kind: string; x: number; y: number }>; edges: Array<{ source: string; destination: string; dataExchanged: string; classification: string }> }> }>('/api/v1/ai/architecture/diagrams', locale), [locale]);
-  const plans = useAsync(() => get<{ plans: Array<{ id: string; title: string; status: string; complexityScore: number; impactedComponents: unknown[] }> }>('/api/v1/ai/architecture/plans', locale), [locale]);
-
-  const addMdm = useAction(async (e: FormEvent) => {
-    e.preventDefault();
-    await post('/api/v1/platform/mdm', { domain: mdmDomain, canonicalKey: mdmKey.trim(), nameEn: mdmEn.trim(), nameHi: mdmHi.trim() || mdmEn.trim(), ownerNodeId: nodeId });
-    setMdmKey(''); setMdmEn(''); setMdmHi(''); mdm.reload();
-  });
-
-  const addWf = useAction(async (e: FormEvent) => {
-    e.preventDefault();
-    await post('/api/v1/platform/workflows', {
-      code: wfCode.trim().toUpperCase(), nameEn: wfEn.trim(), nameHi: wfEn.trim(), moduleId: 'case', nodeId,
-      nodes: [{ id: 's', label: 'Intake Submitted', kind: 'START' }, { id: 'a', label: 'Officer Scrutiny', kind: 'APPROVAL', role: 'OFFICER' }, { id: 'e', label: 'Resolved', kind: 'END' }],
-      edges: [{ from: 's', to: 'a' }, { from: 'a', to: 'e' }]
-    });
-    wfs.reload();
-  });
-
-  const activateWf = useAction(async (id: string) => { await post(`/api/v1/platform/workflows/${encodeURIComponent(id)}/activate`, {}); wfs.reload(); });
-
-  const addTpl = useAction(async (e: FormEvent) => {
-    e.preventDefault();
-    await post('/api/v1/notify/templates', { code: tplCode.trim().toUpperCase(), locale: 'en', channel: tplCh, body: tplBody.trim(), approved: true });
-    tpls.reload();
-  });
-
-  const addForm = useAction(async (e: FormEvent) => {
-    e.preventDefault();
-    await post('/api/v1/platform/forms', {
-      code: frmCode.trim().toUpperCase(), nameEn: frmEn.trim(), nameHi: frmEn.trim(), moduleId: 'works', nodeId, podTier: 'CITY',
-      fields: [
-        { key: 'gpsLat', labelEn: 'GPS Latitude', labelHi: 'अक्षांश', type: 'NUMBER', required: true },
-        { key: 'siteObservation', labelEn: 'Site Condition', labelHi: 'स्थल स्थिति', type: 'TEXT', required: true }
-      ]
-    });
-    frms.reload();
-  });
-
-  const runScan = useAction(async () => { await post('/api/v1/ai/architecture/scan', {}); archLatest.reload(); dfds.reload(); });
-  const runPlan = useAction(async (e: FormEvent) => { e.preventDefault(); await post('/api/v1/ai/architecture/analyze-plan', { title: planTitle.trim(), requirementText: planReq.trim() }); plans.reload(); });
-  const gatePlan = useAction(async (id: string, stage: 'TECHNICAL' | 'BUSINESS' | 'SECURITY' | 'DEPLOY') => { await post(`/api/v1/ai/architecture/plans/${encodeURIComponent(id)}/approve`, { stage }); plans.reload(); });
-
-  const activeDfd = dfds.data?.diagrams[0];
-
-  return (
-    <div className="stack" data-testid="engines-arch-console">
-      <h2>{L('Centralised Enterprise Engines & AI Architecture Discovery', 'पाँच केंद्रीय इंजन एवं AI वास्तुकला खोज स्टूडियो')}</h2>
-      <div className="tabs">
-        <button type="button" className={subTab === 'arch' ? 'active' : ''} onClick={() => setSubTab('arch')}>5. AI Architecture & DFD</button>
-        <button type="button" className={subTab === 'mdm' ? 'active' : ''} onClick={() => setSubTab('mdm')}>1. Master Data (MDM)</button>
-        <button type="button" className={subTab === 'workflow' ? 'active' : ''} onClick={() => setSubTab('workflow')}>2. Visual Workflow Engine</button>
-        <button type="button" className={subTab === 'notify' ? 'active' : ''} onClick={() => setSubTab('notify')}>3. Multi-Channel Notify</button>
-        <button type="button" className={subTab === 'forms' ? 'active' : ''} onClick={() => setSubTab('forms')}>4. Form Builder</button>
-      </div>
-
-      <ErrorBox error={mdm.error ?? wfs.error ?? tpls.error ?? frms.error ?? archLatest.error ?? dfds.error ?? plans.error ?? runScan.error ?? runPlan.error} />
-
-      {subTab === 'arch' && (
-        <div className="stack">
-          <div className="card">
-            <div className="spread mb-xs">
-              <h3>{L('Live System Scanner & Drift Detection', 'लाइव सिस्टम स्कैनर एवं ड्रिफ्ट पहचान')}</h3>
-              <button type="button" onClick={() => void runScan.run()} disabled={runScan.busy}>{L('Run Live Architecture Scan', 'लाइव स्कैन चलाएँ')}</button>
-            </div>
-            {archLatest.data?.snapshot ? (
-              <div className="grid-4 mb-xs">
-                <div className="stat-card"><span>Modules Discovered</span><strong>{archLatest.data.snapshot.totalModules}</strong></div>
-                <div className="stat-card accent-indigo"><span>PostgreSQL Tables</span><strong>{archLatest.data.snapshot.totalTables}</strong></div>
-                <div className="stat-card accent-warn"><span>Architecture Drifts</span><strong>{archLatest.data.snapshot.driftCount}</strong></div>
-                <div className="stat-card accent-ok"><span>DFD Graphs Stored</span><strong>{dfds.data?.diagrams.length ?? 0}</strong></div>
-              </div>
-            ) : <p className="muted small">Click "Run Live Architecture Scan" to inspect live schema & module manifests.</p>}
-            {activeDfd && (
-              <div>
-                <h4>{activeDfd.titleEn} ({activeDfd.code})</h4>
-                <svg viewBox="0 0 920 340" className="dfd-svg" role="img" aria-label="Interactive Data Flow Diagram">
-                  {activeDfd.edges.map((ed, i) => {
-                    const src = activeDfd.nodes.find((n) => n.id === ed.source);
-                    const dst = activeDfd.nodes.find((n) => n.id === ed.destination);
-                    if (!src || !dst) return null;
-                    return (
-                      <g key={i}>
-                        <line x1={src.x + 70} y1={src.y + 22} x2={dst.x + 70} y2={dst.y + 22} className="dfd-edge" />
-                        <text x={(src.x + dst.x) / 2 + 50} y={(src.y + dst.y) / 2 + 16} className="chart-axis-text">{ed.dataExchanged}</text>
-                      </g>
-                    );
-                  })}
-                  {activeDfd.nodes.map((nd) => (
-                    <g key={nd.id}>
-                      <rect x={nd.x} y={nd.y} width="140" height="44" rx="8" className="dfd-node" />
-                      <text x={nd.x + 70} y={nd.y + 20} textAnchor="middle" className="chart-value-text">{nd.label.slice(0, 18)}</text>
-                      <text x={nd.x + 70} y={nd.y + 34} textAnchor="middle" className="chart-axis-text">{nd.kind}</text>
-                    </g>
-                  ))}
-                </svg>
-              </div>
-            )}
+            <Field label="Jurisdiction Scope">
+              <select value={abacPatch.jurisdictionScope} onChange={(e) => setAbacPatch({ ...abacPatch, jurisdictionScope: e.target.value })}>
+                <option value="OWN_NODE">OWN_NODE</option>
+                <option value="DISTRICT">DISTRICT</option>
+                <option value="STATE">STATE</option>
+                <option value="NATIONAL">NATIONAL</option>
+              </select>
+            </Field>
           </div>
+          <Field label="Change Justification (min 5 chars)">
+            <textarea rows={2} value={abacPatch.justification} onChange={(e) => setAbacPatch({ ...abacPatch, justification: e.target.value })} />
+          </Field>
+          <button className="btn primary" disabled={act.busy || !abacUserId || abacPatch.justification.trim().length < 5} onClick={submitProfileChange}>
+            Request ABAC Profile Update (With Impact Preview)
+          </button>
 
-          <div className="card">
-            <h3>{L('AI Impact Analysis & Multi-Stage Human Approval Gate', 'AI प्रभाव विश्लेषण एवं मानव अनुमोदन गेट')}</h3>
-            <form className="stack mb-xs" onSubmit={(e) => void runPlan.run(e)}>
-              <Field label="Change Title"><input value={planTitle} onChange={(e) => setPlanTitle(e.target.value)} required /></Field>
-              <Field label="Proposed Requirement"><textarea rows={2} value={planReq} onChange={(e) => setPlanReq(e.target.value)} required minLength={10} /></Field>
-              <button type="submit" disabled={runPlan.busy}>Analyze Impact & Draft Change Plan</button>
-            </form>
+          <h4>Pending ABAC Profile Requests</h4>
+          {profileReqs.length === 0 ? (
+            <Empty message="No ABAC profile change requests." />
+          ) : (
             <table className="table">
-              <thead><tr><th>Plan</th><th>Impacted Components</th><th>Status</th><th /></tr></thead>
+              <thead>
+                <tr><th>User</th><th>Permission Impact</th><th>Status</th><th>Decision</th></tr>
+              </thead>
               <tbody>
-                {(plans.data?.plans ?? []).map((pl) => (
-                  <tr key={pl.id}>
-                    <td><strong>{pl.title}</strong></td>
-                    <td>{pl.impactedComponents.length} components</td>
-                    <td><Pill tone={pl.status === 'DEPLOYED' ? 'ok' : 'info'}>{pl.status}</Pill></td>
-                    <td className="row">
-                      {pl.status === 'DRAFT' && <button type="button" className="small" onClick={() => void gatePlan.run(pl.id, 'TECHNICAL')}>Tech Approve</button>}
-                      {pl.status === 'TECH_APPROVED' && <button type="button" className="small" onClick={() => void gatePlan.run(pl.id, 'BUSINESS')}>Biz Approve</button>}
-                      {pl.status === 'BUSINESS_APPROVED' && <button type="button" className="small" onClick={() => void gatePlan.run(pl.id, 'SECURITY')}>Sec Approve</button>}
-                      {pl.status === 'SECURITY_APPROVED' && <button type="button" className="small" onClick={() => void gatePlan.run(pl.id, 'DEPLOY')}>Deploy</button>}
+                {profileReqs.map((r: any) => (
+                  <tr key={r.id}>
+                    <td><code>{r.targetUserId}</code></td>
+                    <td style={{ fontSize: 12 }}>{JSON.stringify(r.impactPreview || r.proposedAttributes || {})}</td>
+                    <td><Pill tone={r.status === 'APPROVED' ? 'ok' : r.status.startsWith('PENDING') ? 'warn' : 'off'}>{r.status}</Pill></td>
+                    <td>
+                      {(r.status === 'PENDING_APPROVAL' || r.status === 'PENDING') ? (
+                        <div className="row" style={{ gap: 4 }}>
+                          <button className="btn primary" onClick={() => decideProfileChange(r.id, 'APPROVED')}>Approve</button>
+                          <button className="btn" onClick={() => decideProfileChange(r.id, 'REJECTED')}>Reject</button>
+                        </div>
+                      ) : '-'}
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
-          </div>
+          )}
         </div>
-      )}
+      </div>
 
-      {subTab === 'mdm' && (
-        <div className="card">
-          <h3>{L('Master Data Management (Golden Canonical Registry)', 'मास्टर डेटा प्रबंधन')}</h3>
-          <form className="row wrap mb-xs" onSubmit={(e) => void addMdm.run(e)}>
-            <Field label="Domain">
-              <select value={mdmDomain} onChange={(e) => setMdmDomain(e.target.value as typeof mdmDomain)}>
-                <option value="DEPARTMENT">DEPARTMENT</option>
-                <option value="SERVICE">SERVICE</option>
-                <option value="DESIGNATION">DESIGNATION</option>
-                <option value="JURISDICTION">JURISDICTION</option>
-              </select>
-            </Field>
-            <Field label="Canonical Key"><input value={mdmKey} onChange={(e) => setMdmKey(e.target.value)} placeholder="DEPT_REV_TAX" required /></Field>
-            <Field label="Name (EN)"><input value={mdmEn} onChange={(e) => setMdmEn(e.target.value)} required /></Field>
-            <Field label="Name (HI)"><input value={mdmHi} onChange={(e) => setMdmHi(e.target.value)} /></Field>
-            <button type="submit" disabled={addMdm.busy}>Register Golden Record</button>
-          </form>
+      <div className="card">
+        <h3>JIT Requests Queue (SoD Enforced)</h3>
+        {jits.length === 0 ? (
+          <Empty message="No JIT requests found." />
+        ) : (
           <table className="table">
-            <thead><tr><th>Domain</th><th>Canonical Key</th><th>Name</th><th>Status</th></tr></thead>
+            <thead>
+              <tr>
+                <th>Requester</th>
+                <th>Role / Module / Scope</th>
+                <th>Window</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
             <tbody>
-              {(mdm.data?.records ?? []).map((r) => (
-                <tr key={r.id}><td><Pill tone="info">{r.domain}</Pill></td><td className="mono">{r.canonicalKey}</td><td>{r.nameEn}</td><td>{r.status}</td></tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-
-      {subTab === 'workflow' && (
-        <div className="card">
-          <h3>{L('Central Visual Workflow Engine (Cycle-Validated DAGs)', 'केंद्रीय वर्कफ़्लो इंजन')}</h3>
-          <form className="row wrap mb-xs" onSubmit={(e) => void addWf.run(e)}>
-            <Field label="Workflow Code"><input value={wfCode} onChange={(e) => setWfCode(e.target.value)} required /></Field>
-            <Field label="Workflow Title"><input value={wfEn} onChange={(e) => setWfEn(e.target.value)} required /></Field>
-            <button type="submit" disabled={addWf.busy}>Create Validated DAG Flow</button>
-          </form>
-          <table className="table">
-            <thead><tr><th>Code</th><th>Version</th><th>Title</th><th>DAG Valid</th><th>Status</th><th /></tr></thead>
-            <tbody>
-              {(wfs.data?.workflows ?? []).map((w) => (
-                <tr key={w.id}>
-                  <td className="mono">{w.code}</td><td>v{w.version}</td><td>{w.nameEn}</td>
-                  <td><Pill tone={w.validationOk ? 'ok' : 'off'}>{w.validationOk ? 'VALID DAG' : 'INVALID'}</Pill></td>
-                  <td><Pill tone={w.status === 'ACTIVE' ? 'ok' : 'warn'}>{w.status}</Pill></td>
-                  <td>{w.status === 'DRAFT' && w.validationOk && <button type="button" className="small" onClick={() => void activateWf.run(w.id)}>Activate</button>}</td>
+              {jits.map((j: any) => (
+                <tr key={j.id}>
+                  <td>
+                    <div><strong>{j.requesterName || j.username || j.userId}</strong></div>
+                    <div className="muted">{j.requesterDesignation || ''} {j.requesterDepartment || ''}</div>
+                  </td>
+                  <td>
+                    <Pill tone="info">{j.requestedRole}</Pill> on <code>{j.moduleId || '*'}</code> ({j.dataScope || 'NODE'})
+                  </td>
+                  <td>{j.durationMinutes || 60} mins</td>
+                  <td>
+                    <Pill tone={j.status === 'APPROVED' ? 'ok' : j.status === 'PENDING' ? 'warn' : j.status === 'INFO_REQUESTED' ? 'info' : 'off'}>
+                      {j.status}
+                    </Pill>
+                  </td>
+                  <td className="row" style={{ gap: 6 }}>
+                    {j.status === 'PENDING' && (
+                      <>
+                        <button className="btn primary" disabled={act.busy} onClick={() => decideJit(j.id, 'APPROVED')}>Approve</button>
+                        <button className="btn" disabled={act.busy} onClick={() => setInfoPromptId(j.id)}>Ask Info</button>
+                        <button className="btn" disabled={act.busy} onClick={() => decideJit(j.id, 'REJECTED')}>Reject</button>
+                      </>
+                    )}
+                    {j.status === 'INFO_REQUESTED' && (
+                      <button className="btn primary" disabled={act.busy} onClick={() => resubmitJit(j.id)}>Resubmit</button>
+                    )}
+                    {(j.status === 'APPROVED' || j.status === 'ACTIVE') && (
+                      <button className="btn" disabled={act.busy} onClick={() => decideJit(j.id, 'REVOKED')}>Revoke</button>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
+        )}
+      </div>
+
+      <div className="card">
+        <h3>Immutable Governance Approval Register ({entries.length})</h3>
+        {entries.length === 0 ? (
+          <Empty message="No approval register entries recorded yet." />
+        ) : (
+          <table className="table">
+            <thead>
+              <tr><th>Category</th><th>Subject / Action</th><th>Approver</th><th>Decision</th><th>Timestamp</th></tr>
+            </thead>
+            <tbody>
+              {entries.map((en: any, i: number) => (
+                <tr key={en.id || i}>
+                  <td><Pill tone="info">{en.category || en.entryType || 'GOVERNANCE'}</Pill></td>
+                  <td>{en.summary || en.subject || en.targetId}</td>
+                  <td>{en.approverUsername || en.approverId || '-'}</td>
+                  <td><Pill tone={en.decision === 'APPROVED' ? 'ok' : 'warn'}>{en.decision || en.status}</Pill></td>
+                  <td>{String(en.decidedAt || en.createdAt || '').slice(0, 19)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      <Dialog open={Boolean(infoPromptId)} title="Request More Information from JIT Requester" onClose={() => setInfoPromptId(null)}>
+        <div className="stack">
+          <Field label="Clarification Question">
+            <textarea rows={3} value={infoPromptMsg} onChange={(e) => setInfoPromptMsg(e.target.value)} />
+          </Field>
+          <button className="btn primary" disabled={act.busy || !infoPromptMsg.trim()} onClick={() => infoPromptId && requestInfo(infoPromptId)}>
+            Send Info Request
+          </button>
+        </div>
+      </Dialog>
+    </div>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   4. FIVE ENGINES & AI ARCHITECTURE CONSOLE
+   ═══════════════════════════════════════════════════════════════════════════ */
+export function EnginesAndArchPage({ nodeId }: ConsoleProps) {
+  const act = useAction();
+  const [subTab, setSubTab] = useState<'overview' | 'notify' | 'arch'>('overview');
+
+  const notifyQ = useAsync(
+    () => get<any>(`/api/v1/notify/analytics?nodeId=${encodeURIComponent(nodeId)}`),
+    [nodeId]
+  );
+  const archQ = useAsync(() => get<any>('/api/v1/ai/architecture/latest'), []);
+  const plansQ = useAsync(() => get<any>('/api/v1/ai/architecture/plans'), []);
+  const providersQ = useAsync(
+    () => get<any>(`/api/v1/notify/providers?nodeId=${encodeURIComponent(nodeId)}`).catch(() => ({ providers: [] })),
+    [nodeId]
+  );
+
+  const smsRows = safeList<any>(notifyQ.data?.smsOutboxByStatus ?? notifyQ.data?.outbox);
+  const inAppRows = safeList<any>(notifyQ.data?.inAppByCategory);
+  const providers = safeList<any>(providersQ.data?.providers ?? notifyQ.data?.providers);
+  const snapshot = archQ.data?.snapshot ?? archQ.data ?? {};
+  const driftFindings = safeList<any>(snapshot.driftFindings);
+  const plans = safeList<any>(plansQ.data?.plans);
+
+  const runSnapshot = () =>
+    act.run(async () => {
+      await post('/api/v1/ai/architecture/snapshot', { nodeId });
+      archQ.reload();
+    });
+
+  const approvePlan = (planId: string) =>
+    act.run(async () => {
+      await post(`/api/v1/ai/architecture/plans/${encodeURIComponent(planId)}/approve`, { note: 'Approved in Engines Console' });
+      plansQ.reload();
+    });
+
+  const executePlan = (planId: string) =>
+    act.run(async () => {
+      await post(`/api/v1/ai/architecture/plans/${encodeURIComponent(planId)}/execute`, {});
+      plansQ.reload();
+    });
+
+  return (
+    <div className="stack">
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+        <div>
+          <h2>5 Core Engines & AI Architecture Intelligence</h2>
+          <p className="muted">Workflow, SLA, Notification (SMS/WhatsApp/Arattai/Email), Analytics, and Architecture Drift Governance.</p>
+        </div>
+        <div className="row" style={{ gap: 8 }}>
+          <button className={`btn ${subTab === 'overview' ? 'primary' : ''}`} onClick={() => setSubTab('overview')}>Overview</button>
+          <button className={`btn ${subTab === 'notify' ? 'primary' : ''}`} onClick={() => setSubTab('notify')}>Notification Channels</button>
+          <button className={`btn ${subTab === 'arch' ? 'primary' : ''}`} onClick={() => setSubTab('arch')}>AI Architecture & Plans</button>
+        </div>
+      </div>
+
+      <ErrorBox error={act.error || notifyQ.error || archQ.error || plansQ.error} />
+
+      <div className="grid4">
+        <div className="card">
+          <div className="muted">Catalog Modules</div>
+          <div className="kpi">{snapshot.modulesCount ?? snapshot.totalModules ?? 0}</div>
+        </div>
+        <div className="card">
+          <div className="muted">API Routes Mapped</div>
+          <div className="kpi">{snapshot.routesCount ?? 0}</div>
+        </div>
+        <div className="card">
+          <div className="muted">Database Tables</div>
+          <div className="kpi">{snapshot.tablesCount ?? snapshot.totalTables ?? 0}</div>
+        </div>
+        <div className="card">
+          <div className="muted">Active PODs</div>
+          <div className="kpi">{snapshot.podsCount ?? 0}</div>
+        </div>
+      </div>
+
+      {(subTab === 'overview' || subTab === 'notify') && (
+        <div className="grid2">
+          <div className="card">
+            <h3>Outbox Dispatch Status</h3>
+            {smsRows.length === 0 ? (
+              <Empty message="No outbox dispatches recorded yet." />
+            ) : (
+              <table className="table">
+                <thead><tr><th>Status</th><th>Count</th></tr></thead>
+                <tbody>
+                  {smsRows.map((r: any, i: number) => (
+                    <tr key={r.status || i}>
+                      <td><Pill tone={r.status === 'SENT' ? 'ok' : r.status === 'FAILED' ? 'warn' : 'info'}>{r.status}</Pill></td>
+                      <td><strong>{r.count ?? 0}</strong></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+
+          <div className="card">
+            <h3>In-App Notifications by Category</h3>
+            {inAppRows.length === 0 ? (
+              <Empty message="No in-app notifications categorized yet." />
+            ) : (
+              <table className="table">
+                <thead><tr><th>Category</th><th>Total</th><th>Unread</th></tr></thead>
+                <tbody>
+                  {inAppRows.map((c: any, i: number) => (
+                    <tr key={c.category || i}>
+                      <td><code>{c.category}</code></td>
+                      <td>{c.total ?? 0}</td>
+                      <td><Pill tone={Number(c.unread) > 0 ? 'warn' : 'ok'}>{c.unread ?? 0}</Pill></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+
+          <div className="card" style={{ gridColumn: '1 / -1' }}>
+            <h3>Configured Channels (SMS, WhatsApp, Arattai, Email, Push, Webhook)</h3>
+            {providers.length === 0 ? (
+              <Empty message="No notification providers configured yet. Configure under Notification Providers tab." />
+            ) : (
+              <table className="table">
+                <thead><tr><th>Provider</th><th>Channel</th><th>Enabled</th><th>Live Status</th></tr></thead>
+                <tbody>
+                  {providers.map((pr: any) => (
+                    <tr key={pr.code || pr.providerCode}>
+                      <td><code>{pr.code || pr.providerCode}</code></td>
+                      <td><Pill tone="info">{pr.channel}</Pill></td>
+                      <td><Pill tone={pr.enabled ? 'ok' : 'off'}>{pr.enabled ? 'ENABLED' : 'DISABLED'}</Pill></td>
+                      <td><Pill tone={pr.healthStatus === 'ONLINE' ? 'ok' : 'warn'}>{pr.healthStatus || 'NOT_CONFIGURED'}</Pill></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
         </div>
       )}
 
-      {subTab === 'notify' && (
-        <div className="card">
-          <h3>{L('Multi-Channel Notification Engine (IN_APP / SMS / EMAIL / PUSH / WEBHOOK)', 'बहु-चैनल अधिसूचना इंजन')}</h3>
-          {nAnalytics.data && (
-            <div className="row wrap mb-xs">
-              {nAnalytics.data.outbox.map((o) => <Pill key={o.status} tone="info">SMS Outbox {o.status}: {o.n}</Pill>)}
-              {nAnalytics.data.inApp.map((i) => <Pill key={i.category} tone="ok">In-App {i.category}: {i.total} ({i.unread} unread)</Pill>)}
+      {(subTab === 'overview' || subTab === 'arch') && (
+        <div className="stack">
+          <div className="card">
+            <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+              <h3>Architecture Drift Findings ({driftFindings.length})</h3>
+              <button className="btn primary" disabled={act.busy} onClick={runSnapshot}>Run Live Architecture Scan</button>
             </div>
-          )}
-          <form className="row wrap mb-xs" onSubmit={(e) => void addTpl.run(e)}>
-            <Field label="Template Code"><input value={tplCode} onChange={(e) => setTplCode(e.target.value)} required /></Field>
-            <Field label="Channel">
-              <select value={tplCh} onChange={(e) => setTplCh(e.target.value as typeof tplCh)}>
-                <option value="IN_APP">IN_APP</option><option value="SMS">SMS</option><option value="EMAIL">EMAIL</option><option value="PUSH">PUSH</option><option value="WEBHOOK">WEBHOOK</option>
-              </select>
-            </Field>
-            <Field label="Template Body"><input value={tplBody} onChange={(e) => setTplBody(e.target.value)} required /></Field>
-            <button type="submit" disabled={addTpl.busy}>Save Template</button>
-          </form>
-          <table className="table">
-            <thead><tr><th>Code</th><th>Channel</th><th>Body</th><th>Approved</th></tr></thead>
-            <tbody>
-              {(tpls.data?.templates ?? []).map((t) => (
-                <tr key={t.code + t.channel + t.locale}><td className="mono">{t.code}</td><td><Pill tone="info">{t.channel}</Pill></td><td className="small">{t.body}</td><td>{t.approved ? 'YES' : 'NO'}</td></tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+            {driftFindings.length === 0 ? (
+              <Empty message="Zero structural drift findings detected in latest snapshot." />
+            ) : (
+              <table className="table">
+                <thead><tr><th>Severity</th><th>Area</th><th>Message</th></tr></thead>
+                <tbody>
+                  {driftFindings.map((d: any, i: number) => (
+                    <tr key={i}>
+                      <td><Pill tone={d.severity === 'HIGH' ? 'warn' : 'info'}>{d.severity}</Pill></td>
+                      <td><code>{d.area}</code></td>
+                      <td>{d.message}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
 
-      {subTab === 'forms' && (
-        <div className="card">
-          <h3>{L('Configurable Dynamic Form Builder (Versioned & POD-Aware)', 'डायनामिक फ़ॉर्म बिल्डर')}</h3>
-          <form className="row wrap mb-xs" onSubmit={(e) => void addForm.run(e)}>
-            <Field label="Form Code"><input value={frmCode} onChange={(e) => setFrmCode(e.target.value)} required /></Field>
-            <Field label="Form Title"><input value={frmEn} onChange={(e) => setFrmEn(e.target.value)} required /></Field>
-            <button type="submit" disabled={addForm.busy}>Publish Versioned Form</button>
-          </form>
-          <table className="table">
-            <thead><tr><th>Code</th><th>Ver</th><th>Name</th><th>POD Tier</th><th>Status</th></tr></thead>
-            <tbody>
-              {(frms.data?.forms ?? []).map((f) => (
-                <tr key={f.id}><td className="mono">{f.code}</td><td>v{f.version}</td><td>{f.nameEn}</td><td><Pill tone="info">{f.podTier}</Pill></td><td><Pill tone="ok">{f.status}</Pill></td></tr>
-              ))}
-            </tbody>
-          </table>
+          <div className="card">
+            <h3>Impact & Refactoring Change Plans ({plans.length})</h3>
+            {plans.length === 0 ? (
+              <Empty message="No AI architecture change plans generated yet." />
+            ) : (
+              <table className="table">
+                <thead>
+                  <tr><th>Title</th><th>Impacted Modules</th><th>Risk</th><th>Status</th><th>Workflow</th></tr>
+                </thead>
+                <tbody>
+                  {plans.map((pl: any) => {
+                    const impacted = safeList<string>(pl.impactedModules ?? pl.impactedComponents);
+                    const canApprove = pl.status === 'ANALYZED' || pl.status === 'DRAFT';
+                    return (
+                      <tr key={pl.id}>
+                        <td><strong>{pl.title}</strong></td>
+                        <td>{impacted.length} ({impacted.slice(0, 4).join(', ')})</td>
+                        <td><Pill tone={pl.riskLevel === 'HIGH' ? 'warn' : 'info'}>{pl.riskLevel}</Pill></td>
+                        <td><Pill tone={pl.status === 'EXECUTED' ? 'ok' : 'info'}>{pl.status}</Pill></td>
+                        <td className="row" style={{ gap: 6 }}>
+                          {canApprove && (
+                            <button className="btn primary" disabled={act.busy} onClick={() => approvePlan(pl.id)}>Approve Plan</button>
+                          )}
+                          {pl.status === 'APPROVED' && (
+                            <button className="btn primary" disabled={act.busy} onClick={() => executePlan(pl.id)}>Execute Plan</button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
         </div>
       )}
     </div>

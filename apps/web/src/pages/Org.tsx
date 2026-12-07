@@ -9,6 +9,7 @@ import { del, get, post } from '../api';
 import { ConfirmButton, Dialog, ErrorBox, Field, useAction, useAsync } from '../components';
 import { useT } from '../i18n';
 import type { Capabilities, OrgEntity } from '../types';
+import { OrgDependenciesPanel } from './Phase2Panels';
 
 export function OrgPage({ nodeId, caps }: { nodeId: string; caps: Capabilities }) {
   const { t, locale } = useT();
@@ -136,6 +137,7 @@ export function OrgPage({ nodeId, caps }: { nodeId: string; caps: Capabilities }
           </form>
         </Dialog>
       </div>
+      <OrgDependenciesPanel entities={entities.data?.entities ?? []} onDeleted={() => entities.reload()} />
     </section>
   );
 }

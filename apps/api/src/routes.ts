@@ -10,6 +10,7 @@ import { registerPlatformRoutes } from './platform/routes.js';
 import { registerAuditRoutes } from './audit/routes.js';
 import { registerRegistryRoutes } from './registry/routes.js';
 import { registerCitizenRoutes } from './citizen/routes.js';
+import { registerCitizenDeathRoutes } from './citizen/death.js';
 import { registerOrgRoutes } from './org/routes.js';
 import { registerIntakeRoutes } from './intake/routes.js';
 import { registerPublicIntakeRoutes } from './intake/public.js';
@@ -78,6 +79,7 @@ export function registerRoutes(app: App, deps: AppDeps): void {
   registerRegistryRoutes(app, deps);
   registerRegistryVacancyRoutes(app, deps);
   registerCitizenRoutes(app, deps);
+  registerCitizenDeathRoutes(app, deps);
   registerOrgRoutes(app, deps);
   registerIntakeRoutes(app, deps);
   registerPublicIntakeRoutes(app, deps);

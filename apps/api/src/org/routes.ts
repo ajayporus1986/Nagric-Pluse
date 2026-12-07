@@ -37,7 +37,12 @@ const entityCreateBody = z
     contactEn: z.string().trim().max(500).optional(),
     contactHi: z.string().trim().max(500).optional(),
     canonicalCode: z.string().trim().regex(/^[A-Z0-9_]{2,40}$/).optional(),
-    entityLevel: z.enum(['CENTRAL', 'STATE', 'DISTRICT', 'LOCAL']).optional()
+    entityLevel: z.enum(['CENTRAL', 'STATE', 'DISTRICT', 'LOCAL']).optional(),
+    ministryCode: z.string().trim().max(60).optional(),
+    headDesignation: z.string().trim().max(160).optional(),
+    officialEmail: z.string().email().max(200).optional(),
+    phone: z.string().trim().max(30).optional(),
+    officeAddress: z.string().trim().max(500).optional()
   })
   .strict();
 const entityUpdateBody = entityCreateBody.omit({ nodeId: true }).partial().strict();
@@ -76,12 +81,10 @@ export function registerOrgRoutes(app: App, deps: AppDeps): void {
     async (req) => {
       const subtree = policy.subtree(req.query.nodeId, 5000);
       const includeInactive = req.query.includeInactive === 'true';
-      const { rows } = await query<{
-        id: string; node_id: string; kind: string; name_en: string; name_hi: string; parent_entity_id: string | null;
-        contact_en: string | null; contact_hi: string | null; canonical_code: string | null; entity_level: string; active: boolean; archived_at: string | null;
-      }>(
+      const { rows } = await query<Record<string, unknown>>(
         pools.org,
-        `SELECT id, node_id, kind, name_en, name_hi, parent_entity_id, contact_en, contact_hi, canonical_code, entity_level, active, archived_at
+        `SELECT id, node_id, kind, name_en, name_hi, parent_entity_id, contact_en, contact_hi, canonical_code, entity_level, active, archived_at,
+                ministry_code, head_designation, official_email, phone, office_address, status
            FROM org.entities
           WHERE node_id = ANY($1::text[])
             AND ($2::boolean OR (active AND archived_at IS NULL))
@@ -91,9 +94,38 @@ export function registerOrgRoutes(app: App, deps: AppDeps): void {
       return {
         entities: rows.map((r) => ({
           id: r.id, nodeId: r.node_id, kind: r.kind, nameEn: r.name_en, nameHi: r.name_hi, parentEntityId: r.parent_entity_id,
-          contactEn: r.contact_en, contactHi: r.contact_hi, canonicalCode: r.canonical_code, entityLevel: r.entity_level, active: r.active, archivedAt: r.archived_at
+          contactEn: r.contact_en, contactHi: r.contact_hi, canonicalCode: r.canonical_code, entityLevel: r.entity_level, active: r.active, archivedAt: r.archived_at,
+          ministryCode: r.ministry_code ?? null, headDesignation: r.head_designation ?? null, officialEmail: r.official_email ?? null,
+          phone: r.phone ?? null, officeAddress: r.office_address ?? null, status: r.status ?? 'ACTIVE'
         }))
       };
+    }
+  );
+
+  /** Inspects active downstream dependencies (child units, offices, services, vacancies, officers, open cases) before archival. */
+  app.get(
+    '/api/v1/org/entities/:id/dependencies',
+    { config: { access: { kind: 'feature', feature: 'org.directory', action: 'view', node: anyEntityNodeParam } }, schema: { params: uuidParam } },
+    async (req) => {
+      const id = req.params.id;
+      const [children, offices, services, vacancies, officers, grievances] = await Promise.all([
+        query<{ n: string }>(pools.org, 'SELECT COUNT(*)::text AS n FROM org.entities WHERE parent_entity_id = $1 AND active', [id]),
+        query<{ n: string }>(pools.org, 'SELECT COUNT(*)::text AS n FROM registry.offices WHERE entity_id = $1 AND active', [id]),
+        query<{ n: string }>(pools.org, 'SELECT COUNT(*)::text AS n FROM registry.services WHERE entity_id = $1 AND active', [id]),
+        query<{ n: string }>(pools.org, `SELECT COUNT(*)::text AS n FROM registry.vacancies WHERE entity_id = $1 AND stage NOT IN ('FILLED','CANCELLED','RECRUITMENT_CLOSED','RECRUITMENT_CANCELLED')`, [id]),
+        query<{ n: string }>(pools.org, `SELECT COUNT(*)::text AS n FROM vault.officials WHERE entity_id = $1 AND employment_status NOT IN ('RETIRED','RESIGNED','DECEASED')`, [id]),
+        query<{ n: string }>(pools.org, `SELECT COUNT(*)::text AS n FROM intake.grievances WHERE entity_id = $1 AND status NOT IN ('CLOSED','REJECTED','MERGED','TRANSFERRED')`, [id])
+      ]);
+      const counts = {
+        childEntities: Number(children.rows[0]?.n ?? 0),
+        offices: Number(offices.rows[0]?.n ?? 0),
+        services: Number(services.rows[0]?.n ?? 0),
+        openVacancies: Number(vacancies.rows[0]?.n ?? 0),
+        officers: Number(officers.rows[0]?.n ?? 0),
+        openGrievances: Number(grievances.rows[0]?.n ?? 0)
+      };
+      const blockingTotal = counts.childEntities + counts.offices + counts.services + counts.openVacancies + counts.officers + counts.openGrievances;
+      return { entityId: id, canSafelyDeactivate: blockingTotal === 0, blockingTotal, counts };
     }
   );
 
@@ -114,11 +146,12 @@ export function registerOrgRoutes(app: App, deps: AppDeps): void {
           if (!parentPath.every((seg, i) => childPath[i] === seg)) throw new AppError('NP-ORG-0003', { nodeId: b.nodeId, parentNodeId: p.rows[0].node_id });
         }
         const r = await c.query<{ id: string }>(
-          `INSERT INTO org.entities (node_id, kind, name_en, name_hi, parent_entity_id, contact_en, contact_hi, canonical_code, entity_level, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
+          `INSERT INTO org.entities (node_id, kind, name_en, name_hi, parent_entity_id, contact_en, contact_hi, canonical_code, entity_level, ministry_code, head_designation, official_email, phone, office_address, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id`,
           [
             b.nodeId, b.kind, b.nameEn, b.nameHi, b.parentEntityId ?? null,
-            b.contactEn ?? null, b.contactHi ?? null, b.canonicalCode ?? null, b.entityLevel ?? 'DISTRICT', auth.userId
+            b.contactEn ?? null, b.contactHi ?? null, b.canonicalCode ?? null, b.entityLevel ?? 'DISTRICT',
+            b.ministryCode ?? null, b.headDesignation ?? null, b.officialEmail ?? null, b.phone ?? null, b.officeAddress ?? null, auth.userId
           ]
         );
         const newId = r.rows[0]!.id;
@@ -183,9 +216,11 @@ export function registerOrgRoutes(app: App, deps: AppDeps): void {
              parent_entity_id = CASE WHEN $10 THEN NULL ELSE coalesce($5, parent_entity_id) END,
              contact_en = coalesce($6, contact_en), contact_hi = coalesce($7, contact_hi),
              canonical_code = coalesce($8, canonical_code), entity_level = coalesce($9, entity_level),
-             updated_at = now()
+             ministry_code = coalesce($11, ministry_code), head_designation = coalesce($12, head_designation),
+             official_email = coalesce($13, official_email), phone = coalesce($14, phone),
+             office_address = coalesce($15, office_address), updated_at = now()
            WHERE id = $1 AND active RETURNING node_id`,
-          [req.params.id, b.kind, b.nameEn, b.nameHi, b.parentEntityId, b.contactEn, b.contactHi, b.canonicalCode, b.entityLevel, clearParent]
+          [req.params.id, b.kind, b.nameEn, b.nameHi, b.parentEntityId, b.contactEn, b.contactHi, b.canonicalCode, b.entityLevel, clearParent, b.ministryCode, b.headDesignation, b.officialEmail, b.phone, b.officeAddress]
         );
         if (!r.rows[0]) throw new AppError('NP-ORG-0001', { id: req.params.id });
         await writeAudit(c, 'org', {
@@ -197,15 +232,35 @@ export function registerOrgRoutes(app: App, deps: AppDeps): void {
     }
   );
 
+  /** Deactivates/archives an entity after enforcing downstream dependency checks (`NP-ORG-0004`). */
   app.delete(
     '/api/v1/org/entities/:id',
     { config: { access: { kind: 'feature', feature: 'org.directory', action: 'delete', node: entityNodeParam } }, schema: { params: uuidParam } },
     async (req) => {
       const auth = authOf(req);
       await withTx(pools.org, async (c) => {
-        const inUse = await c.query('SELECT 1 FROM org.entities WHERE parent_entity_id = $1 AND active LIMIT 1', [req.params.id]);
-        if (inUse.rowCount) throw new AppError('NP-ORG-0002', { reason: 'entity has active child entities', id: req.params.id });
-        const r = await c.query('UPDATE org.entities SET active = false, updated_at = now() WHERE id = $1 AND active RETURNING node_id', [req.params.id]);
+        const [children, offices, services, vacancies, officers, grievances] = await Promise.all([
+          c.query<{ n: string }>('SELECT COUNT(*)::text AS n FROM org.entities WHERE parent_entity_id = $1 AND active', [req.params.id]),
+          c.query<{ n: string }>('SELECT COUNT(*)::text AS n FROM registry.offices WHERE entity_id = $1 AND active', [req.params.id]),
+          c.query<{ n: string }>('SELECT COUNT(*)::text AS n FROM registry.services WHERE entity_id = $1 AND active', [req.params.id]),
+          c.query<{ n: string }>(`SELECT COUNT(*)::text AS n FROM registry.vacancies WHERE entity_id = $1 AND stage NOT IN ('FILLED','CANCELLED','RECRUITMENT_CLOSED','RECRUITMENT_CANCELLED')`, [req.params.id]),
+          c.query<{ n: string }>(`SELECT COUNT(*)::text AS n FROM vault.officials WHERE entity_id = $1 AND employment_status NOT IN ('RETIRED','RESIGNED','DECEASED')`, [req.params.id]),
+          c.query<{ n: string }>(`SELECT COUNT(*)::text AS n FROM intake.grievances WHERE entity_id = $1 AND status NOT IN ('CLOSED','REJECTED','MERGED','TRANSFERRED')`, [req.params.id])
+        ]);
+        const childCount = Number(children.rows[0]?.n ?? 0);
+        if (childCount > 0) throw new AppError('NP-ORG-0002', { reason: 'entity has active child entities', id: req.params.id });
+        const depSum = Number(offices.rows[0]?.n ?? 0) + Number(services.rows[0]?.n ?? 0) + Number(vacancies.rows[0]?.n ?? 0) + Number(officers.rows[0]?.n ?? 0) + Number(grievances.rows[0]?.n ?? 0);
+        if (depSum > 0) {
+          throw new AppError('NP-ORG-0004', {
+            id: req.params.id,
+            offices: Number(offices.rows[0]?.n ?? 0),
+            services: Number(services.rows[0]?.n ?? 0),
+            vacancies: Number(vacancies.rows[0]?.n ?? 0),
+            officers: Number(officers.rows[0]?.n ?? 0),
+            grievances: Number(grievances.rows[0]?.n ?? 0)
+          });
+        }
+        const r = await c.query(`UPDATE org.entities SET active = false, status = 'ARCHIVED', archived_at = now(), updated_at = now() WHERE id = $1 AND active RETURNING node_id`, [req.params.id]);
         if (!r.rows[0]) throw new AppError('NP-ORG-0001', { id: req.params.id });
         await writeAudit(c, 'org', {
           action: 'org.entity.retired', actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'org.directory', ip: req.ip,

@@ -13,6 +13,7 @@ import { api, get, post } from '../api';
 import { ErrorBox, Field, Pill, useAction, useAsync } from '../components';
 import { useT } from '../i18n';
 import type { Capabilities } from '../types';
+import { AiGuardrailsAndRoutingPanel } from './Phase2Panels';
 
 type Feature = {
   code: string;
@@ -416,6 +417,7 @@ export function AiPage({ nodeId, caps }: { nodeId: string; caps: Capabilities })
               <tbody>{usage.data?.usage.map((u) => <tr key={`${u.feature}${u.provider}${u.outcome}`}><td className="mono">{u.feature}</td><td>{u.provider}</td><td>{u.outcome}</td><td>{u.calls}</td><td>{u.avgLatencyMs} ms</td></tr>)}</tbody>
             </table>
           </div>
+          <AiGuardrailsAndRoutingPanel />
         </>
       )}
     </section>

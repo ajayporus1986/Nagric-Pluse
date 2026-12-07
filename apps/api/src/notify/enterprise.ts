@@ -8,6 +8,7 @@
  *   - Unified Dispatch & Delivery Analytics (`GET /api/v1/notify/analytics`)
  */
 import { z } from 'zod';
+import { AppError } from '../core/errors.js';
 import { query, withTx } from '../db/pools.js';
 import { writeAudit } from '../audit/outbox.js';
 import { resolveActor } from '../http/actor.js';
@@ -16,7 +17,7 @@ import { authOf, rolesOf } from '../http/app.js';
 
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
-const CHANNELS = ['SMS', 'EMAIL', 'IN_APP', 'PUSH', 'WEBHOOK'] as const;
+const CHANNELS = ['SMS', 'WHATSAPP', 'EMAIL', 'ARATTAI', 'IN_APP', 'PUSH', 'WEBHOOK'] as const;
 
 export function registerNotifyEnterpriseRoutes(app: App, deps: AppDeps): void {
   const { pools, policy } = deps;
@@ -203,7 +204,7 @@ export function registerNotifyEnterpriseRoutes(app: App, deps: AppDeps): void {
     }
   );
 
-  /** Notification delivery metrics across SMS outbox & in-app alerts. */
+  /** Notification delivery metrics + provider status across SMS/WhatsApp/Email/Arattai/In-App/Push. */
   app.get(
     '/api/v1/notify/analytics',
     {
@@ -212,20 +213,172 @@ export function registerNotifyEnterpriseRoutes(app: App, deps: AppDeps): void {
     },
     async (req) => {
       const subtree = policy.subtree(req.query.nodeId, 5000);
-      const [outboxStats, inAppStats] = await Promise.all([
+      const [outboxStats, inAppStats, providers] = await Promise.all([
         query<{ status: string; n: string }>(pools.notify, 'SELECT status, COUNT(*)::text AS n FROM notify.outbox GROUP BY status'),
         query<{ category: string; total: string; unread: string }>(
           pools.notify,
           `SELECT category, COUNT(*)::text AS total, COUNT(*) FILTER (WHERE read_at IS NULL)::text AS unread
              FROM notify.in_app_messages WHERE node_id = ANY($1::text[]) GROUP BY category`,
           [subtree]
-        )
+        ),
+        query(pools.notify, `SELECT code, channel, provider_name AS "providerName", enabled, config_status AS "configStatus", last_test_at AS "lastTestAt", last_test_ok AS "lastTestOk", last_test_detail AS "lastTestDetail" FROM notify.providers ORDER BY channel`)
       ]);
       return {
         nodeId: req.query.nodeId,
         smsOutboxByStatus: outboxStats.rows.map((r) => ({ status: r.status, count: Number(r.n) })),
-        inAppByCategory: inAppStats.rows.map((r) => ({ category: r.category, total: Number(r.total), unread: Number(r.unread) }))
+        inAppByCategory: inAppStats.rows.map((r) => ({ category: r.category, total: Number(r.total), unread: Number(r.unread) })),
+        providers: providers.rows
       };
+    }
+  );
+
+  /** Lists configured notification channel providers (secrets never returned in plain text). */
+  app.get(
+    '/api/v1/notify/providers',
+    { config: { access: { kind: 'feature', feature: 'notify.deliveries', action: 'view', node: () => policy.rootId() } } },
+    async () => {
+      const r = await query<Record<string, unknown>>(
+        pools.notify,
+        `SELECT code, channel, provider_name AS "providerName", endpoint_url AS "endpointUrl",
+                secret_env_var AS "secretEnvVar", secret_vault_ref AS "secretVaultRef",
+                sender_id AS "senderId", dlt_entity_id AS "dltEntityId",
+                rate_limit_per_min AS "rateLimitPerMin", retry_max AS "retryMax",
+                enabled, config_status AS "configStatus", last_test_at AS "lastTestAt",
+                last_test_ok AS "lastTestOk", last_test_detail AS "lastTestDetail", updated_at AS "updatedAt"
+           FROM notify.providers ORDER BY channel, code`
+      );
+      return {
+        providers: r.rows.map((p) => ({
+          ...p,
+          secretConfigured: p.channel === 'IN_APP' ? true : Boolean(p.secretEnvVar && process.env[String(p.secretEnvVar)])
+        }))
+      };
+    }
+  );
+
+  /** Configures a multichannel notification provider cleanly using secret env/vault references. */
+  app.put(
+    '/api/v1/notify/providers/:code',
+    {
+      config: { access: { kind: 'feature', feature: 'platform.modules', action: 'update', node: () => policy.rootId() } },
+      schema: {
+        params: z.object({ code: z.string().regex(/^[a-z][a-z0-9_]{1,40}$/) }).strict(),
+        body: z.object({
+          providerName: z.string().trim().min(2).max(200).optional(),
+          endpointUrl: z.string().trim().max(500).nullable().optional(),
+          secretEnvVar: z.string().regex(/^[A-Z0-9_]{3,60}$/).nullable().optional(),
+          secretVaultRef: z.string().trim().max(200).nullable().optional(),
+          senderId: z.string().trim().max(80).nullable().optional(),
+          dltEntityId: z.string().trim().max(80).nullable().optional(),
+          rateLimitPerMin: z.number().int().min(1).max(10000).optional(),
+          retryMax: z.number().int().min(0).max(10).optional(),
+          enabled: z.boolean().optional()
+        }).strict()
+      }
+    },
+    async (req) => {
+      const auth = authOf(req);
+      const b = req.body;
+      await withTx(pools.notify, async (c) => {
+        const cur = await c.query<{ channel: string; endpoint_url: string | null; secret_env_var: string | null }>(
+          'SELECT channel, endpoint_url, secret_env_var FROM notify.providers WHERE code = $1 FOR UPDATE',
+          [req.params.code]
+        );
+        if (!cur.rows[0]) throw new AppError('NP-NOTIFY-0001', { code: req.params.code });
+        const nextUrl = b.endpointUrl !== undefined ? b.endpointUrl : cur.rows[0].endpoint_url;
+        const nextEnv = b.secretEnvVar !== undefined ? b.secretEnvVar : cur.rows[0].secret_env_var;
+        const nextStatus = cur.rows[0].channel === 'IN_APP'
+          ? 'HEALTHY'
+          : b.enabled === false
+            ? 'DISABLED'
+            : (!nextUrl || !(nextEnv && process.env[nextEnv]))
+              ? (cur.rows[0].channel === 'ARATTAI' ? 'AWAITING_EXTERNAL_INTEGRATION' : 'NOT_CONFIGURED')
+              : 'NOT_CONFIGURED';
+        await c.query(
+          `UPDATE notify.providers
+              SET provider_name = COALESCE($2, provider_name),
+                  endpoint_url = CASE WHEN $3 THEN $4 ELSE endpoint_url END,
+                  secret_env_var = CASE WHEN $5 THEN $6 ELSE secret_env_var END,
+                  secret_vault_ref = COALESCE($7, secret_vault_ref),
+                  sender_id = COALESCE($8, sender_id),
+                  dlt_entity_id = COALESCE($9, dlt_entity_id),
+                  rate_limit_per_min = COALESCE($10, rate_limit_per_min),
+                  retry_max = COALESCE($11, retry_max),
+                  enabled = COALESCE($12, enabled),
+                  config_status = $13,
+                  updated_by = $14,
+                  updated_at = now()
+            WHERE code = $1`,
+          [
+            req.params.code, b.providerName ?? null,
+            b.endpointUrl !== undefined, b.endpointUrl ?? null,
+            b.secretEnvVar !== undefined, b.secretEnvVar ?? null,
+            b.secretVaultRef ?? null, b.senderId ?? null, b.dltEntityId ?? null,
+            b.rateLimitPerMin ?? null, b.retryMax ?? null, b.enabled ?? null, nextStatus, auth.userId
+          ]
+        );
+        await writeAudit(c, 'notify', {
+          action: 'notify.provider.updated', actorId: auth.userId, actorRoles: rolesOf(req),
+          featureCode: 'notify.deliveries', targetType: 'notify_provider', targetId: req.params.code, ip: req.ip, detail: b
+        });
+      });
+      return { ok: true, code: req.params.code };
+    }
+  );
+
+  /** Verifies real provider connectivity & performs optional real test dispatch without faking unconfigured gateways. */
+  app.post(
+    '/api/v1/notify/providers/:code/test-connection',
+    {
+      config: { access: { kind: 'feature', feature: 'notify.deliveries', action: 'view', node: () => policy.rootId() } },
+      schema: {
+        params: z.object({ code: z.string().regex(/^[a-z][a-z0-9_]{1,40}$/) }).strict(),
+        body: z.object({ sendTestNotification: z.boolean().default(false) }).strict().optional()
+      }
+    },
+    async (req) => {
+      const auth = authOf(req);
+      const r = await query<{ channel: string; endpoint_url: string | null; secret_env_var: string | null; enabled: boolean }>(
+        pools.notify,
+        'SELECT channel, endpoint_url, secret_env_var, enabled FROM notify.providers WHERE code = $1',
+        [req.params.code]
+      );
+      const p = r.rows[0];
+      if (!p) throw new AppError('NP-NOTIFY-0001', { code: req.params.code });
+
+      if (p.channel === 'IN_APP') {
+        if (req.body?.sendTestNotification) {
+          await query(
+            pools.notify,
+            `INSERT INTO notify.in_app_messages (recipient_kind, recipient_id, node_id, category, title_en, title_hi, body_en, body_hi, priority)
+             VALUES ('STAFF',$1,$2,'TEST','In-App Provider Health Test OK','इन-ऐप प्रदाता परीक्षण सफल','Verified in-app notification delivery path','इन-ऐप सूचना वितरण पथ सत्यापित हुआ','NORMAL')`,
+            [auth.userId, policy.rootId()]
+          );
+        }
+        await query(pools.notify, `UPDATE notify.providers SET config_status = 'HEALTHY', last_test_at = now(), last_test_ok = true, last_test_detail = 'Internal channel operational' WHERE code = $1`, [req.params.code]);
+        return { code: req.params.code, ok: true, configStatus: 'HEALTHY', detail: 'Internal IN_APP store verified operational.' };
+      }
+
+      const hasSecret = Boolean(p.secret_env_var && process.env[p.secret_env_var]);
+      if (!p.endpoint_url || !hasSecret || !p.endpoint_url.startsWith('https://')) {
+        const honestStatus = p.channel === 'ARATTAI' ? 'AWAITING_EXTERNAL_INTEGRATION' : 'NOT_CONFIGURED';
+        const detail = `${p.channel} provider cannot test live delivery: ${!p.endpoint_url ? 'HTTPS endpoint URL not configured' : 'gateway API secret env not set in container'}.`;
+        await query(pools.notify, `UPDATE notify.providers SET config_status = $2, last_test_at = now(), last_test_ok = false, last_test_detail = $3 WHERE code = $1`, [req.params.code, honestStatus, detail]);
+        return { code: req.params.code, ok: false, configStatus: honestStatus, detail };
+      }
+
+      try {
+        const res = await fetch(p.endpoint_url, { method: 'HEAD', signal: AbortSignal.timeout(4000) });
+        const ok = res.status < 500;
+        const st = ok ? 'HEALTHY' : 'TESTED_FAILED';
+        const det = `HTTP ${res.status} received from ${new URL(p.endpoint_url).host}`;
+        await query(pools.notify, `UPDATE notify.providers SET config_status = $2, last_test_at = now(), last_test_ok = $3, last_test_detail = $4 WHERE code = $1`, [req.params.code, st, ok, det]);
+        return { code: req.params.code, ok, configStatus: st, detail: det };
+      } catch (e) {
+        const det = e instanceof Error ? e.message : 'External gateway unreachable';
+        await query(pools.notify, `UPDATE notify.providers SET config_status = 'TESTED_FAILED', last_test_at = now(), last_test_ok = false, last_test_detail = $2 WHERE code = $1`, [req.params.code, det]);
+        return { code: req.params.code, ok: false, configStatus: 'TESTED_FAILED', detail: det };
+      }
     }
   );
 }

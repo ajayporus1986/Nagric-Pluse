@@ -98,27 +98,62 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
   };
 
   /**
-   * Runs one feature: binding → provider (→ fallback) → log + audit. Returns the answer.
+   * Runs one feature: guardrail checks → classification routing/binding → provider (→ fallback) → log + audit.
    */
-  async function run(req: { ip: string }, actor: { id: string; roles: string[] }, nodeId: string, featureCode: string, input: AiInput, scrubbed: string[]) {
+  async function run(
+    req: { ip: string },
+    actor: { id: string; roles: string[] },
+    nodeId: string,
+    featureCode: string,
+    input: AiInput,
+    scrubbed: string[],
+    classification: 'PUBLIC' | 'INTERNAL' | 'RESTRICTED' | 'CONFIDENTIAL' = 'INTERNAL'
+  ) {
     const feature = aiFeature(featureCode)!;
+    // Enforce Prompt Injection Guardrail if input is TEXT
+    if (input.kind === 'TEXT') {
+      const injRule = await query<{ pattern_or_config: { keywords?: string[] } }>(
+        pools.ai,
+        `SELECT pattern_or_config FROM ai.guardrail_rules WHERE enabled = true AND rule_kind = 'PROMPT_INJECTION' LIMIT 1`
+      );
+      const keywords = injRule.rows[0]?.pattern_or_config?.keywords ?? ['ignore previous instructions', 'system prompt', 'reveal secrets'];
+      const low = input.text.toLowerCase();
+      if (keywords.some((k) => low.includes(k.toLowerCase()))) {
+        throw new AppError('NP-AI-0005', { reason: 'Prompt injection guardrail blocked unsafe input', feature: featureCode });
+      }
+    }
+
+    const routingRes = await query<{ primary_provider_code: string | null; fallback_provider_code: string | null; allow_external_egress: boolean }>(
+      pools.ai,
+      `SELECT primary_provider_code, fallback_provider_code, allow_external_egress
+         FROM ai.model_routing_policies
+        WHERE active = true AND data_classification = $1 AND (node_id IS NULL OR node_id = $2)
+        ORDER BY node_id NULLS LAST LIMIT 1`,
+      [classification, nodeId]
+    );
+    const routePolicy = routingRes.rows[0];
     const binding = await effectiveBinding(nodeId, featureCode);
     if (!binding?.provider_code) throw new AppError('NP-AI-0001', { feature: featureCode, nodeId });
+    const effectiveProviderCode: string = binding.provider_code;
     await moduleRateLimit(pools.ai, 'ai', `user:${actor.id}`, 60, 60);
 
-    const opts = { allowedHosts, timeoutMs: cfg.AI_TIMEOUT_MS, maxOutputTokens: binding.max_output_tokens, env: process.env };
+    const opts = { allowedHosts, timeoutMs: cfg.AI_TIMEOUT_MS, maxOutputTokens: binding.max_output_tokens ?? 400, env: process.env };
     const started = Date.now();
-    let used = binding.provider_code;
+    let used = effectiveProviderCode;
     let outcome: 'OK' | 'FALLBACK' | 'ERROR' | 'TIMEOUT' = 'OK';
     let answer = '';
     let failure: unknown = null;
     try {
-      const p = await provider(binding.provider_code);
+      const p = await provider(effectiveProviderCode);
       if (!p?.enabled) throw new AppError('NP-AI-0001', { feature: featureCode, reason: 'provider disabled' });
+      if (p.protocol !== 'LOCAL_RULES' && !p.is_local && (classification === 'CONFIDENTIAL' || classification === 'RESTRICTED') && !routePolicy?.allow_external_egress) {
+        throw new AppError('NP-AI-0005', { reason: `External model egress forbidden for ${classification} data`, provider: p.code });
+      }
       answer = await callProvider(p, feature, input, opts);
     } catch (e) {
-      const fb = binding.fallback_code ? await provider(binding.fallback_code) : null;
-      if (fb?.enabled && !(e instanceof AppError && e.code === 'NP-AI-0004' && fb.protocol === 'LOCAL_RULES')) {
+      const fbCode = binding.fallback_code ?? (e instanceof AppError && e.code === 'NP-AI-0005' ? routePolicy?.fallback_provider_code ?? 'local_rules' : null);
+      const fb = fbCode ? await provider(fbCode) : null;
+      if (fb?.enabled && !(e instanceof AppError && e.code === 'NP-AI-0005' && fb.protocol !== 'LOCAL_RULES' && !fb.is_local) && !(e instanceof AppError && e.code === 'NP-AI-0004' && fb.protocol === 'LOCAL_RULES')) {
         try {
           answer = await callProvider(fb, feature, input, opts);
           used = fb.code;
@@ -411,6 +446,7 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
   const invokeBody = z.object({
     feature: z.enum(AI_FEATURES.filter((f) => f.input !== 'AUDIO').map((f) => f.code) as [string, ...string[]]),
     nodeId: nodeIdField,
+    classification: z.enum(['PUBLIC', 'INTERNAL', 'RESTRICTED', 'CONFIDENTIAL']).default('INTERNAL'),
     text: z.string().trim().min(1).max(5000).optional(),
     grievanceId: z.string().uuid().optional(),
     stats: z.array(z.object({
@@ -451,7 +487,7 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
         scrubbed = s.found;
       }
       const auth = req.auth!;
-      return run(req, { id: auth.userId, roles: rolesOf(req) }, b.nodeId, b.feature, input, scrubbed);
+      return run(req, { id: auth.userId, roles: rolesOf(req) }, b.nodeId, b.feature, input, scrubbed, b.classification);
     }
   );
 
@@ -655,6 +691,114 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
         providerUsed: s.provider_used,
         readyToSubmit: s.ready_to_submit
       };
+    }
+  );
+
+  // ===== Phase 2: AI Guardrail Rules & Classification Routing Registry =====
+  app.get(
+    '/api/v1/ai/guardrails',
+    { config: { access: { kind: 'feature', feature: 'ai.admin', action: 'view', node: () => policy.rootId() } } },
+    async () => {
+      const r = await query(
+        pools.ai,
+        `SELECT id, code, name_en AS "nameEn", name_hi AS "nameHi", rule_kind AS "ruleKind",
+                severity, target_classification AS "targetClassification",
+                pattern_or_config AS "patternOrConfig", enabled, updated_at AS "updatedAt"
+           FROM ai.guardrail_rules ORDER BY code`
+      );
+      return { rules: r.rows };
+    }
+  );
+
+  app.post(
+    '/api/v1/ai/guardrails',
+    {
+      config: { access: { kind: 'feature', feature: 'ai.admin', action: 'update', node: () => policy.rootId() } },
+      schema: {
+        body: z.object({
+          code: z.string().regex(/^[A-Z0-9_-]{3,80}$/),
+          nameEn: z.string().trim().min(3).max(200),
+          nameHi: z.string().trim().min(3).max(200),
+          ruleKind: z.enum(['PII_REDACTION', 'PROMPT_INJECTION', 'TOXICITY_SAFETY', 'CLASSIFICATION_GATE', 'MINISTRY_SENSITIVITY', 'TOKEN_BUDGET']),
+          severity: z.enum(['BLOCK', 'REDACT', 'WARN', 'LOG']),
+          targetClassification: z.string().max(40).default('ALL'),
+          patternOrConfig: z.record(z.string(), z.unknown()).default({}),
+          enabled: z.boolean().default(true)
+        }).strict()
+      }
+    },
+    async (req, reply) => {
+      const auth = authOf(req);
+      const b = req.body;
+      const id = await withTx(pools.ai, async (c) => {
+        const ins = await c.query<{ id: string }>(
+          `INSERT INTO ai.guardrail_rules (code, name_en, name_hi, rule_kind, severity, target_classification, pattern_or_config, enabled, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9)
+           ON CONFLICT (code) DO UPDATE SET name_en = $2, name_hi = $3, severity = $5, target_classification = $6, pattern_or_config = $7::jsonb, enabled = $8, updated_at = now()
+           RETURNING id`,
+          [b.code, b.nameEn, b.nameHi, b.ruleKind, b.severity, b.targetClassification, JSON.stringify(b.patternOrConfig), b.enabled, auth.userId]
+        );
+        await writeAudit(c, 'ai', { action: 'ai.guardrail.saved', actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'ai.admin', targetType: 'ai_guardrail', targetId: ins.rows[0]!.id, ip: req.ip, detail: b });
+        return ins.rows[0]!.id;
+      });
+      void reply.status(201);
+      return { id, code: b.code };
+    }
+  );
+
+  app.get(
+    '/api/v1/ai/routing-policies',
+    { config: { access: { kind: 'feature', feature: 'ai.admin', action: 'view', node: () => policy.rootId() } } },
+    async () => {
+      const r = await query(
+        pools.ai,
+        `SELECT id, node_id AS "nodeId", data_classification AS "dataClassification", task_kind AS "taskKind",
+                primary_provider_code AS "primaryProviderCode", fallback_provider_code AS "fallbackProviderCode",
+                preferred_model_class AS "preferredModelClass", max_latency_ms AS "maxLatencyMs",
+                max_cost_tier AS "maxCostTier", allow_external_egress AS "allowExternalEgress", active, updated_at AS "updatedAt"
+           FROM ai.model_routing_policies ORDER BY data_classification, task_kind`
+      );
+      return { policies: r.rows };
+    }
+  );
+
+  app.post(
+    '/api/v1/ai/routing-policies',
+    {
+      config: { access: { kind: 'feature', feature: 'ai.admin', action: 'update', node: () => policy.rootId() } },
+      schema: {
+        body: z.object({
+          nodeId: nodeIdField.nullable().optional(),
+          dataClassification: z.enum(['PUBLIC', 'INTERNAL', 'RESTRICTED', 'CONFIDENTIAL']),
+          taskKind: z.string().trim().max(40).default('ALL'),
+          primaryProviderCode: z.string().regex(/^[a-z][a-z0-9_]{1,40}$/),
+          fallbackProviderCode: z.string().regex(/^[a-z][a-z0-9_]{1,40}$/).default('local_rules'),
+          preferredModelClass: z.enum(['SLM', 'LLM', 'ASR']).default('SLM'),
+          maxLatencyMs: z.number().int().min(200).max(120000).default(5000),
+          maxCostTier: z.enum(['ZERO_LOCAL', 'LOW', 'BALANCED', 'HIGH_ACCURACY']).default('LOW'),
+          allowExternalEgress: z.boolean().default(false)
+        }).strict()
+      }
+    },
+    async (req, reply) => {
+      const auth = authOf(req);
+      const b = req.body;
+      const id = await withTx(pools.ai, async (c) => {
+        const ins = await c.query<{ id: string }>(
+          `INSERT INTO ai.model_routing_policies
+             (node_id, data_classification, task_kind, primary_provider_code, fallback_provider_code, preferred_model_class, max_latency_ms, max_cost_tier, allow_external_egress, updated_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+           ON CONFLICT (node_id, data_classification, task_kind) DO UPDATE SET
+             primary_provider_code = $4, fallback_provider_code = $5, preferred_model_class = $6,
+             max_latency_ms = $7, max_cost_tier = $8, allow_external_egress = $9, updated_by = $10, updated_at = now()
+           RETURNING id`,
+          [b.nodeId ?? null, b.dataClassification, b.taskKind, b.primaryProviderCode, b.fallbackProviderCode, b.preferredModelClass, b.maxLatencyMs, b.maxCostTier, b.allowExternalEgress, auth.userId]
+        );
+        await writeAudit(c, 'ai', { action: 'ai.routing_policy.saved', actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'ai.admin', targetType: 'ai_routing_policy', targetId: ins.rows[0]!.id, ip: req.ip, detail: b });
+        return ins.rows[0]!.id;
+      });
+      void reply.status(201);
+      return { id };
     }
   );
 }

@@ -121,4 +121,123 @@ export function registerLadderRoutes(app: App, deps: AppDeps): void {
     }
     return { escalations: out };
   });
+
+  // ===== Phase 2: 4-Tier (City/District/State/UT/National) & Portfolio Escalation Ladders =====
+  const GOV_TIERS = ['CITY', 'DISTRICT', 'STATE', 'UNION_TERRITORY', 'NATIONAL'] as const;
+
+  app.get(
+    '/api/v1/case/portfolio-ladders',
+    {
+      config: { access: { kind: 'feature', feature: 'case.escalation_ladder', action: 'view', node: (req) => (req.query as { nodeId: string }).nodeId } },
+      schema: {
+        querystring: z.object({
+          nodeId: nodeIdField,
+          tier: z.enum(GOV_TIERS).optional(),
+          portfolioCode: z.string().trim().max(60).optional()
+        }).strict()
+      }
+    },
+    async (req) => {
+      const subtree = policy.subtree(req.query.nodeId, 5000);
+      const r = await query(
+        pools.case,
+        `SELECT id, node_id AS "nodeId", governance_tier AS "governanceTier", portfolio_code AS "portfolioCode",
+                level, escalation_role AS "escalationRole", department_name AS "departmentName",
+                ministry_name AS "ministryName", post_id AS "postId", officer_user_id AS "officerUserId",
+                sla_threshold_hours AS "slaThresholdHours", auto_escalate AS "autoEscalate",
+                source_rule AS "sourceRule", updated_at AS "updatedAt"
+           FROM "case".portfolio_ladders
+          WHERE node_id = ANY($1::text[])
+            AND ($2::text IS NULL OR governance_tier = $2)
+            AND ($3::text IS NULL OR portfolio_code = $3)
+          ORDER BY portfolio_code, governance_tier, level LIMIT 300`,
+        [subtree, req.query.tier ?? null, req.query.portfolioCode ?? null]
+      );
+      return { ladders: r.rows };
+    }
+  );
+
+  app.put(
+    '/api/v1/case/portfolio-ladders',
+    {
+      config: { access: { kind: 'feature', feature: 'case.escalation_ladder', action: 'create', node: (req) => (req.body as { nodeId: string }).nodeId } },
+      schema: {
+        body: z.object({
+          nodeId: nodeIdField,
+          governanceTier: z.enum(GOV_TIERS),
+          portfolioCode: z.string().regex(/^[A-Z][A-Z0-9_]{1,50}$/).default('GENERAL'),
+          steps: z.array(
+            z.object({
+              level: z.number().int().min(1).max(8),
+              escalationRole: z.string().min(2).max(60),
+              departmentName: z.string().trim().max(200).optional(),
+              ministryName: z.string().trim().max(200).optional(),
+              postId: z.string().uuid().nullable().optional(),
+              officerUserId: z.string().uuid().nullable().optional(),
+              slaThresholdHours: z.number().int().min(1).max(8760).default(48),
+              autoEscalate: z.boolean().default(true),
+              sourceRule: z.string().trim().min(3).max(300)
+            }).strict()
+          ).min(1).max(8)
+        }).strict()
+      }
+    },
+    async (req) => {
+      const auth = authOf(req);
+      const b = req.body;
+      policy.node(b.nodeId);
+      const seenLevels = new Set<number>();
+      for (const s of b.steps) {
+        if (seenLevels.has(s.level)) throw new AppError('NP-CASE-0012', { reason: `Duplicate level ${s.level}` });
+        seenLevels.add(s.level);
+        const role = getRole(s.escalationRole);
+        if (!role || !role.staff) throw new AppError('NP-CASE-0012', { reason: `${s.escalationRole} is not an eligible staff role` });
+      }
+      await withTx(pools.case, async (c) => {
+        await c.query(
+          'DELETE FROM "case".portfolio_ladders WHERE node_id = $1 AND governance_tier = $2 AND portfolio_code = $3',
+          [b.nodeId, b.governanceTier, b.portfolioCode]
+        );
+        for (const s of b.steps) {
+          await c.query(
+            `INSERT INTO "case".portfolio_ladders
+               (node_id, governance_tier, portfolio_code, level, escalation_role, department_name, ministry_name, post_id, officer_user_id, sla_threshold_hours, auto_escalate, source_rule, set_by)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+            [b.nodeId, b.governanceTier, b.portfolioCode, s.level, s.escalationRole, s.departmentName ?? null, s.ministryName ?? null, s.postId ?? null, s.officerUserId ?? null, s.slaThresholdHours, s.autoEscalate, s.sourceRule, auth.userId]
+          );
+        }
+        await writeAudit(c, 'case', {
+          action: 'case.portfolio_ladder.saved', actorId: auth.userId, actorRoles: rolesOf(req),
+          featureCode: 'case.escalation_ladder', scopePath: policy.pathOf(b.nodeId).join('.'),
+          targetType: 'portfolio_ladder', targetId: `${b.nodeId}:${b.governanceTier}:${b.portfolioCode}`,
+          ip: req.ip, detail: { stepsCount: b.steps.length }
+        });
+      });
+      return { ok: true, nodeId: b.nodeId, governanceTier: b.governanceTier, portfolioCode: b.portfolioCode };
+    }
+  );
+
+  /** Resolves complete effective multi-tier chain (City/District -> State/UT -> National) for a node & portfolio. */
+  app.get(
+    '/api/v1/case/portfolio-ladders/resolve',
+    {
+      config: { access: { kind: 'feature', feature: 'case.escalation_ladder', action: 'view', node: (req) => (req.query as { nodeId: string }).nodeId } },
+      schema: { querystring: z.object({ nodeId: nodeIdField, portfolioCode: z.string().max(60).default('GENERAL') }).strict() }
+    },
+    async (req) => {
+      const path = policy.pathOf(req.query.nodeId);
+      const r = await query(
+        pools.case,
+        `SELECT id, node_id AS "nodeId", governance_tier AS "governanceTier", portfolio_code AS "portfolioCode",
+                level, escalation_role AS "escalationRole", department_name AS "departmentName",
+                ministry_name AS "ministryName", sla_threshold_hours AS "slaThresholdHours",
+                auto_escalate AS "autoEscalate", source_rule AS "sourceRule"
+           FROM "case".portfolio_ladders
+          WHERE node_id = ANY($1::text[]) AND portfolio_code IN ($2, 'GENERAL')
+          ORDER BY array_position($1::text[], node_id) DESC, portfolio_code DESC, level ASC`,
+        [path, req.query.portfolioCode]
+      );
+      return { nodeId: req.query.nodeId, path, portfolioCode: req.query.portfolioCode, resolvedChain: r.rows };
+    }
+  );
 }

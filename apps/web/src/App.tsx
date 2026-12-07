@@ -30,6 +30,7 @@ import { ChannelIntelPage, CrisisPage, PollsPage, PubPage, VaultPage } from './p
 import { BusinessDashboardPage, CrimeConsolePage, JudiciaryConsolePage } from './pages/ExtensionPages';
 import { AnalyticsConsolePage } from './pages/AnalyticsConsole';
 import { AccessGovernancePage, EnginesAndArchPage, HierarchyConsolePage, OfficersConsolePage } from './pages/EnterpriseConsoles';
+import { DeathSyncPage, IntegrationHealthPage } from './pages/IntegrationAndDeathPages';
 import { DocsPortalPage } from './pages/DocsPortal';
 import { TourOverlay } from './components/TourOverlay';
 import type { Capabilities, SessionInfo, TreeNode } from './types';
@@ -85,6 +86,8 @@ const TABS: { id: string; label: TKey; needs?: [string, string]; anyNeeds?: [str
   { id: 'users', label: 'nav_users', needs: ['iam.users', 'view'] },
   { id: 'kill', label: 'nav_kill', needs: ['platform.kill_switch', 'view'] },
   { id: 'audit', label: 'nav_audit', needs: ['audit.ledger', 'view'] },
+  { id: 'health', label: 'nav_health', needs: ['integ.health', 'view'] },
+  { id: 'death_sync', label: 'nav_death_sync', needs: ['citizen.death_registry', 'view'] },
   { id: 'docs', label: 'nav_docs' },
   { id: 'sessions', label: 'nav_sessions' }
 ];
@@ -157,7 +160,7 @@ export function App() {
 
   return (
     <LocaleContext.Provider value={{ locale, setLocale }}>
-      <ErrorBoundary fallback={(reset) => <Crash reset={reset} />}>
+      <ErrorBoundary fallback={(reset, info) => <Crash reset={reset} info={info} />}>
         <TopBar session={step === 'READY' ? session : null} onSignedOut={signedOut} />
         <main>
           {step === undefined && <p className="center">{DICTS[locale].loading}</p>}
@@ -172,12 +175,13 @@ export function App() {
   );
 }
 
-/** Shown when a screen crashes; the error was already reported with NP-CLIENT-0002. */
-function Crash({ reset }: { reset: () => void }) {
+/** Shown when a screen crashes; reports real error context + Diagnostic ID. */
+function Crash({ reset, info }: { reset: () => void; info?: { message: string; diagnosticId: string } }) {
   const { t, locale } = useT();
+  const detailMsg = info?.message ? `${ERRORS['NP-CLIENT-0002'][locale]} — ${info.message}` : ERRORS['NP-CLIENT-0002'][locale];
   return (
     <div className="card narrow">
-      <ErrorBox error={new ApiError('NP-CLIENT-0002', ERRORS['NP-CLIENT-0002'][locale], 0)} />
+      <ErrorBox error={new ApiError('NP-CLIENT-0002', detailMsg, 0, info?.diagnosticId, undefined, info?.diagnosticId)} />
       <button type="button" onClick={reset}>
         {t('retry')}
       </button>
@@ -414,7 +418,7 @@ function Shell({ session }: { session: SessionInfo }) {
         {caps.loading && !caps.data ? (
           <p>{t('loading')}</p>
         ) : (
-          <ErrorBoundary key={`${current}:${nodeId}`} fallback={(reset) => <Crash reset={reset} />}>
+          <ErrorBoundary key={`${current}:${nodeId}`} fallback={(reset, info) => <Crash reset={reset} info={info} />}>
             {current === 'analytics' && <AnalyticsConsolePage nodeId={nodeId} caps={c} />}
             {current === 'hierarchy' && <HierarchyConsolePage nodeId={nodeId} caps={c} />}
             {current === 'officers' && <OfficersConsolePage nodeId={nodeId} caps={c} />}
@@ -464,6 +468,8 @@ function Shell({ session }: { session: SessionInfo }) {
             {current === 'notify' && <NotifyPage nodeId={nodeId} />}
             {current === 'privacy' && <PrivacyDeskPage nodeId={nodeId} caps={c} />}
             {current === 'coverage' && <CoveragePage nodeId={nodeId} caps={c} />}
+            {current === 'health' && <IntegrationHealthPage nodeId={nodeId} caps={c} />}
+            {current === 'death_sync' && <DeathSyncPage nodeId={nodeId} caps={c} />}
             {current === 'sessions' && (
               <>
                 <SessionsPage />

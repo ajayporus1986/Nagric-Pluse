@@ -17,6 +17,7 @@ import { api, del, get, openMedia, post, put, uploadMedia } from '../api';
 import { ConfirmButton, ErrorBox, Field, Pill, useAction, useAsync } from '../components';
 import { useT } from '../i18n';
 import type { Capabilities } from '../types';
+import { LgdSyncAndIssuesPanel, NotifyProvidersPanel, PortfolioLadderPanel } from './Phase2Panels';
 
 function useL() {
   const { locale } = useT();
@@ -439,6 +440,7 @@ export function NotifyPage({ nodeId }: { nodeId: string }) {
           </tbody>
         </table>
       </div>
+      <NotifyProvidersPanel nodeId={nodeId} />
     </section>
   );
 }
@@ -613,6 +615,7 @@ export function LadderPage({ nodeId, caps }: { nodeId: string; caps: Capabilitie
           </form>
         )}
       </Card>
+      <PortfolioLadderPanel nodeId={nodeId} />
     </section>
   );
 }
@@ -645,6 +648,7 @@ export function CoveragePage({ nodeId, caps }: { nodeId: string; caps: Capabilit
           </table>
         </div>
       )}
+      <LgdSyncAndIssuesPanel nodeId={nodeId} />
     </section>
   );
 }

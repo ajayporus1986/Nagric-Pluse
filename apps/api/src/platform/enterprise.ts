@@ -937,6 +937,122 @@ export function registerPlatformEnterpriseRoutes(app: App, deps: AppDeps): void 
   // 7. Public Central Error Catalogue Reference
   // =========================================================================
 
+  /** Lists all registered PODs across National, State, Union Territory, District & City tiers. */
+  app.get(
+    '/api/v1/platform/pods',
+    {
+      config: { access: { kind: 'feature', feature: 'platform.scope', action: 'view', node: (req) => (req.query as { nodeId?: string }).nodeId ?? policy.rootId() } },
+      schema: { querystring: z.object({ nodeId: nodeId.optional(), tier: z.enum(POD_TIERS).optional() }).strict() }
+    },
+    async (req) => {
+      const subtree = policy.subtree(req.query.nodeId ?? policy.rootId(), 5000);
+      const r = await query(
+        pools.platform,
+        `SELECT pod_id AS "podId", node_id AS "nodeId", pod_tier AS "podTier", parent_pod_id AS "parentPodId",
+                display_name_en AS "displayNameEn", display_name_hi AS "displayNameHi",
+                endpoint_url AS "endpointUrl", status, onboarding_status AS "onboardingStatus",
+                mtls_enabled AS "mtlsEnabled", encryption_standard AS "encryptionStandard",
+                config_version AS "configVersion", mandated_features AS "mandatedFeatures",
+                last_health_status AS "lastHealthStatus", last_sync_at AS "lastSyncAt", updated_at AS "updatedAt"
+           FROM platform.pod_roots
+          WHERE node_id = ANY($1::text[]) AND ($2::text IS NULL OR pod_tier = $2)
+          ORDER BY pod_tier, pod_id`,
+        [subtree, req.query.tier ?? null]
+      );
+      return { pods: r.rows };
+    }
+  );
+
+  /** Registers or reconfigures a POD under a scope node (preserving independent UT/State/City config overrides). */
+  app.post(
+    '/api/v1/platform/pods',
+    {
+      config: { access: { kind: 'feature', feature: 'platform.scope', action: 'create', node: (req) => (req.body as { nodeId: string }).nodeId } },
+      schema: {
+        body: z.object({
+          podId: z.string().regex(/^[A-Za-z0-9_-]{2,64}$/),
+          nodeId,
+          podTier: z.enum(POD_TIERS),
+          parentPodId: z.string().regex(/^[A-Za-z0-9_-]{2,64}$/).nullable().optional(),
+          displayNameEn: z.string().trim().min(2).max(200),
+          displayNameHi: z.string().trim().min(2).max(200),
+          endpointUrl: z.string().url().max(500).nullable().optional(),
+          description: z.string().trim().max(500).optional(),
+          mandatedFeatures: z.array(z.string().max(80)).max(50).default([])
+        }).strict()
+      }
+    },
+    async (req, reply) => {
+      const auth = authOf(req);
+      const b = req.body;
+      policy.node(b.nodeId);
+      if (b.parentPodId === b.podId) {
+        throw new AppError('NP-HIER-0001', { reason: 'POD cannot be its own parent' });
+      }
+      await withTx(pools.platform, async (c) => {
+        const dupNode = await c.query<{ pod_id: string }>(
+          'SELECT pod_id FROM platform.pod_roots WHERE node_id = $1 AND pod_id <> $2',
+          [b.nodeId, b.podId]
+        );
+        if (dupNode.rows[0]) {
+          throw new AppError('NP-HIER-0001', { nodeId: b.nodeId, existingPodId: dupNode.rows[0].pod_id, reason: `Scope node ${b.nodeId} already has active POD ${dupNode.rows[0].pod_id}` });
+        }
+        if (b.parentPodId) {
+          const p = await c.query('SELECT pod_id FROM platform.pod_roots WHERE pod_id = $1', [b.parentPodId]);
+          if (!p.rowCount) throw new AppError('NP-HIER-0001', { parentPodId: b.parentPodId });
+        }
+        await c.query(
+          `INSERT INTO platform.pod_roots
+             (pod_id, node_id, pod_tier, parent_pod_id, display_name_en, display_name_hi, endpoint_url, description, mandated_features, status, onboarding_status)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'ACTIVE','ACTIVE')
+           ON CONFLICT (pod_id) DO UPDATE SET
+             pod_tier = EXCLUDED.pod_tier,
+             parent_pod_id = EXCLUDED.parent_pod_id,
+             display_name_en = EXCLUDED.display_name_en,
+             display_name_hi = EXCLUDED.display_name_hi,
+             endpoint_url = COALESCE(EXCLUDED.endpoint_url, platform.pod_roots.endpoint_url),
+             description = COALESCE(EXCLUDED.description, platform.pod_roots.description),
+             mandated_features = EXCLUDED.mandated_features,
+             config_version = platform.pod_roots.config_version + 1,
+             updated_at = now()`,
+          [b.podId, b.nodeId, b.podTier, b.parentPodId ?? null, b.displayNameEn, b.displayNameHi, b.endpointUrl ?? null, b.description ?? null, b.mandatedFeatures]
+        );
+        await writeAudit(c, 'platform', {
+          action: 'platform.pod.configured', actorId: auth.userId, actorRoles: rolesOf(req),
+          featureCode: 'platform.scope', scopePath: policy.pathOf(b.nodeId).join('.'),
+          targetType: 'pod', targetId: b.podId, ip: req.ip, detail: { podTier: b.podTier, parentPodId: b.parentPodId ?? null }
+        });
+      });
+      void reply.status(201);
+      return { ok: true, podId: b.podId, nodeId: b.nodeId };
+    }
+  );
+
+  /** Activates, suspends, or retires a POD cleanly with audit attribution. */
+  app.patch(
+    '/api/v1/platform/pods/:podId/status',
+    {
+      config: { access: { kind: 'feature', feature: 'platform.scope', action: 'update', node: () => policy.rootId() } },
+      schema: {
+        params: z.object({ podId: z.string().regex(/^[A-Za-z0-9_-]{2,64}$/) }).strict(),
+        body: z.object({ status: z.enum(['ACTIVE', 'SUSPENDED', 'RETIRED']), reason: z.string().trim().min(3).max(500) }).strict()
+      }
+    },
+    async (req) => {
+      const auth = authOf(req);
+      await withTx(pools.platform, async (c) => {
+        const up = await c.query<{ node_id: string }>('UPDATE platform.pod_roots SET status = $2, updated_at = now() WHERE pod_id = $1 RETURNING node_id', [req.params.podId, req.body.status]);
+        if (!up.rows[0]) throw new AppError('NP-HUB-0001', { podId: req.params.podId });
+        await writeAudit(c, 'platform', {
+          action: `platform.pod.${req.body.status.toLowerCase()}`, actorId: auth.userId, actorRoles: rolesOf(req),
+          featureCode: 'platform.scope', scopePath: policy.pathOf(up.rows[0].node_id).join('.'),
+          targetType: 'pod', targetId: req.params.podId, ip: req.ip, detail: req.body
+        });
+      });
+      return { ok: true, podId: req.params.podId, status: req.body.status };
+    }
+  );
+
   /** Exposes full categorized error registry with severity, module, and user remediation guidance. */
   app.get('/api/v1/public/error-codes', { config: { access: { kind: 'public' } } }, async () => ({
     errors: listErrorCatalog()

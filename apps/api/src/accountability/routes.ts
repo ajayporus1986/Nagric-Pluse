@@ -28,6 +28,7 @@ import { writeAudit } from '../audit/outbox.js';
 import type { App, AppDeps } from '../http/app.js';
 import { authOf, rolesOf } from '../http/app.js';
 import { bucketKey, dbRateLimit } from './rate-limit.js';
+import { buildCsvReport, buildPdfReport, buildXlsxReport } from '../analytics/exporters.js';
 
 /** Postgres `numeric` arrives as a string from node-pg; the API contract (and the console) expects a number. */
 const toNum = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
@@ -45,7 +46,18 @@ const noticeBody = z.object({
 const replyBody = z.object({ replyText: z.string().trim().min(1).max(4000) }).strict();
 const reviewBody = z.object({ verdict: z.enum(['UPHELD', 'DISMISSED']), note: z.string().trim().max(2000).optional() }).strict();
 const appealBody = z.object({ appealNote: z.string().trim().min(1).max(2000) }).strict();
-const pullBody = z.object({ nodeId: nodeIdField, reasonCode: z.string().min(1).max(64), note: z.string().trim().max(1000).optional() }).strict();
+const pullBody = z.object({
+  nodeId: nodeIdField,
+  reasonCode: z.string().min(1).max(64),
+  note: z.string().trim().max(1000).optional(),
+  title: z.string().trim().min(2).max(200).optional(),
+  departmentFilter: z.string().trim().max(160).optional(),
+  portfolioCode: z.string().trim().max(60).optional(),
+  modules: z.array(z.enum(['intake', 'case', 'registry', 'vault', 'works', 'business', 'crime', 'judiciary'])).min(1).default(['intake', 'case', 'registry', 'works']),
+  fromDate: z.string().date().optional(),
+  toDate: z.string().date().optional(),
+  priority: z.enum(['NORMAL', 'HIGH', 'URGENT']).default('NORMAL')
+}).strict();
 
 import type { PolicyService } from '../policy/service.js';
 import type { Pools } from '../db/pools.js';
@@ -423,7 +435,7 @@ export function registerAccountabilityRoutes(app: App, deps: AppDeps): void {
     }
   );
 
-  // ===== POST /accountability/pulls (state/national leadership) ==============
+  // ===== POST /accountability/pulls (Structured Multi-Module Pull Execution) ===
   app.post(
     '/api/v1/accountability/pulls',
     {
@@ -435,30 +447,97 @@ export function registerAccountabilityRoutes(app: App, deps: AppDeps): void {
       const b = req.body;
       await dbRateLimit(pools.accountability, bucketKey('accountability-pull', auth.userId), 20, 3600);
 
-      const id = await withTx(pools.accountability, async (c) => {
-        const code = await c.query('SELECT 1 FROM platform.classification_values WHERE axis_code = $1 AND code = $2', ['accountabilityPullReason', b.reasonCode]);
-        if (!code.rowCount) throw new AppError('NP-ACC-0006', { reasonCode: b.reasonCode });
+      const subtree = policy.subtree(b.nodeId, 5000);
+      const stepLog: Array<{ step: number; label: string; status: string; count?: number; at: string }> = [];
+      const markStep = (step: number, label: string, count?: number) => {
+        stepLog.push({ step, label, status: 'OK', ...(count !== undefined ? { count } : {}), at: new Date().toISOString() });
+      };
 
-        const subtree = policy.subtree(b.nodeId, 5000);
-        const summary = await c.query(
-          `SELECT node_id, entity_id, metric_date, filed_count, resolved_count, sla_met_count, sla_breached_count,
-                  avg_time_to_resolution_hours, escalated_count, citizen_confirmed_count
-             FROM accountability.process_metrics_daily WHERE node_id = ANY($1::text[]) AND metric_date >= CURRENT_DATE - 30 ORDER BY metric_date DESC`,
-          [subtree]
-        );
+      markStep(1, 'Jurisdiction & Portfolio Scope Resolved', subtree.length);
+      const code = await query(pools.accountability, 'SELECT 1 FROM platform.classification_values WHERE axis_code = $1 AND code = $2', ['accountabilityPullReason', b.reasonCode]);
+      if (!code.rowCount) throw new AppError('NP-ACC-0006', { reasonCode: b.reasonCode });
+      markStep(2, 'Reason Code & Leadership Authorization Validated');
+
+      const [dailyMetrics, vacRes, offRes, worksRes, bizRes, crimeRes, judRes] = await Promise.all([
+        query(
+          pools.accountability,
+          `SELECT node_id AS "nodeId", metric_date::text AS "metricDate", filed_count AS "filedCount",
+                  resolved_count AS "resolvedCount", sla_met_count AS "slaMetCount",
+                  sla_breached_count AS "slaBreachedCount", escalated_count AS "escalatedCount"
+             FROM accountability.process_metrics_daily
+            WHERE node_id = ANY($1::text[])
+              AND ($2::date IS NULL OR metric_date >= $2::date)
+              AND ($3::date IS NULL OR metric_date <= $3::date)
+            ORDER BY metric_date DESC LIMIT 200`,
+          [subtree, b.fromDate ?? null, b.toDate ?? null]
+        ),
+        b.modules.includes('registry')
+          ? query(pools.accountability, `SELECT department_name AS "department", stage, sanctioned_posts AS "sanctioned", actual_vacancies AS "vacant", advertised_posts AS "advertised" FROM registry.vacancies WHERE node_id = ANY($1::text[]) AND ($2::text IS NULL OR department_name ILIKE '%' || $2 || '%') LIMIT 100`, [subtree, b.departmentFilter ?? null])
+          : Promise.resolve({ rows: [] }),
+        b.modules.includes('vault')
+          ? query(pools.accountability, `SELECT department_en AS "department", employment_status AS "status", COUNT(*)::int AS "count" FROM vault.officials WHERE (node_id IS NULL OR node_id = ANY($1::text[])) GROUP BY 1, 2 LIMIT 50`, [subtree])
+          : Promise.resolve({ rows: [] }),
+        b.modules.includes('works')
+          ? query(pools.accountability, `SELECT title_en AS "title", status, value_inr::text AS "amountInr" FROM works.contracts WHERE node_id = ANY($1::text[]) ORDER BY created_at DESC LIMIT 50`, [subtree])
+          : Promise.resolve({ rows: [] }),
+        b.modules.includes('business')
+          ? query(pools.accountability, `SELECT category, status, COUNT(*)::int AS "count" FROM business.cases WHERE node_id = ANY($1::text[]) GROUP BY 1, 2`, [subtree])
+          : Promise.resolve({ rows: [] }),
+        b.modules.includes('crime')
+          ? query(pools.accountability, `SELECT status, COUNT(*)::int AS "count" FROM crime.reports WHERE node_id = ANY($1::text[]) GROUP BY 1`, [subtree])
+          : Promise.resolve({ rows: [] }),
+        b.modules.includes('judiciary')
+          ? query(pools.accountability, `SELECT status, COUNT(*)::int AS "count" FROM judiciary.legal_requests WHERE node_id = ANY($1::text[]) GROUP BY 1`, [subtree])
+          : Promise.resolve({ rows: [] })
+      ]);
+
+      markStep(3, 'Retrieved Intake & Case Process Metrics', dailyMetrics.rows.length);
+      markStep(4, 'Retrieved Registry Vacancies & Officer Deployment', vacRes.rows.length + offRes.rows.length);
+      markStep(5, 'Retrieved Public Works, Business, Crime & Judiciary Data', worksRes.rows.length + bizRes.rows.length + crimeRes.rows.length + judRes.rows.length);
+
+      const structuredPayload = {
+        meta: {
+          title: b.title ?? `Leadership Pull (${b.nodeId})`,
+          nodeId: b.nodeId,
+          reasonCode: b.reasonCode,
+          departmentFilter: b.departmentFilter ?? null,
+          portfolioCode: b.portfolioCode ?? null,
+          modules: b.modules,
+          priority: b.priority,
+          freshnessAt: new Date().toISOString()
+        },
+        processMetrics: dailyMetrics.rows,
+        vacancies: vacRes.rows,
+        officersByDepartment: offRes.rows,
+        worksContracts: worksRes.rows,
+        businessCases: bizRes.rows,
+        crimeReports: crimeRes.rows,
+        judiciaryRequests: judRes.rows
+      };
+      const recordsCount = dailyMetrics.rows.length + vacRes.rows.length + offRes.rows.length + worksRes.rows.length + bizRes.rows.length + crimeRes.rows.length + judRes.rows.length;
+      markStep(6, 'Compiled & Persisted Immutable Multi-Module Report', recordsCount);
+
+      const id = await withTx(pools.accountability, async (c) => {
         const r = await c.query<{ id: string }>(
-          `INSERT INTO accountability.pull_requests (requested_by, node_id, reason_code, note, result_summary) VALUES ($1,$2,$3,$4,$5) RETURNING id`,
-          [auth.userId, b.nodeId, b.reasonCode, b.note ?? null, JSON.stringify(summary.rows)]
+          `INSERT INTO accountability.pull_requests
+             (requested_by, node_id, reason_code, note, title, department_filter, portfolio_code, modules,
+              from_date, to_date, priority, status, step_log, freshness_at, records_count, result_summary)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::date,$10::date,$11,'COMPLETED',$12::jsonb,now(),$13,$14::jsonb) RETURNING id`,
+          [
+            auth.userId, b.nodeId, b.reasonCode, b.note ?? null, b.title ?? `Leadership Pull (${b.nodeId})`,
+            b.departmentFilter ?? null, b.portfolioCode ?? null, b.modules, b.fromDate ?? null, b.toDate ?? null,
+            b.priority, JSON.stringify(stepLog), recordsCount, JSON.stringify(structuredPayload)
+          ]
         );
         await writeAudit(c, 'accountability', {
           action: 'accountability.pull.requested', actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'accountability.pulls', ip: req.ip,
           scopePath: policy.pathOf(b.nodeId).join('.'), targetType: 'pull_request', targetId: r.rows[0]!.id,
-          decision: req.decision?.decision ?? null, detail: { reasonCode: b.reasonCode }
+          decision: req.decision?.decision ?? null, detail: { reasonCode: b.reasonCode, modules: b.modules, recordsCount }
         });
         return r.rows[0]!.id;
       });
       void reply.status(201);
-      return { id };
+      return { id, status: 'COMPLETED', recordsCount, stepLog, resultSummary: structuredPayload };
     }
   );
 
@@ -475,7 +554,7 @@ export function registerAccountabilityRoutes(app: App, deps: AppDeps): void {
     }
   );
 
-  // ===== GET /accountability/pulls (history, Lego-gated) ======================
+  // ===== GET /accountability/pulls (history + detail + multi-format export) =====
   app.get(
     '/api/v1/accountability/pulls',
     {
@@ -483,12 +562,63 @@ export function registerAccountabilityRoutes(app: App, deps: AppDeps): void {
       schema: { querystring: z.object({ nodeId: nodeIdField }).strict() }
     },
     async (req) => {
-      const { rows } = await query<{ id: string; requested_by: string; node_id: string; reason_code: string; note: string | null; requested_at: string }>(
+      const { rows } = await query<Record<string, unknown>>(
         pools.accountability,
-        `SELECT id, requested_by, node_id, reason_code, note, requested_at FROM accountability.pull_requests WHERE node_id = $1 ORDER BY requested_at DESC LIMIT 200`,
+        `SELECT id, requested_by AS "requestedBy", node_id AS "nodeId", reason_code AS "reasonCode", note,
+                title, department_filter AS "departmentFilter", portfolio_code AS "portfolioCode",
+                modules, priority, status, step_log AS "stepLog", freshness_at AS "freshnessAt",
+                records_count AS "recordsCount", result_summary AS "resultSummary", requested_at AS "requestedAt"
+           FROM accountability.pull_requests WHERE node_id = $1 ORDER BY requested_at DESC LIMIT 200`,
         [req.query.nodeId]
       );
-      return { pulls: rows.map((r) => ({ id: r.id, requestedBy: r.requested_by, nodeId: r.node_id, reasonCode: r.reason_code, note: r.note, requestedAt: r.requested_at })) };
+      return { pulls: rows };
+    }
+  );
+
+  app.get(
+    '/api/v1/accountability/pulls/:id/export',
+    {
+      config: { access: { kind: 'feature', feature: 'accountability.pulls', action: 'view', node: () => policy.rootId() } },
+      schema: {
+        params: uuidParam,
+        querystring: z.object({ format: z.enum(['json', 'csv', 'xlsx', 'pdf']).default('csv') }).strict()
+      }
+    },
+    async (req, reply) => {
+      const r = await query<{ id: string; title: string | null; node_id: string; reason_code: string; result_summary: Record<string, unknown>; requested_at: string }>(
+        pools.accountability,
+        'SELECT id, title, node_id, reason_code, result_summary, requested_at FROM accountability.pull_requests WHERE id = $1',
+        [req.params.id]
+      );
+      const p = r.rows[0];
+      if (!p) throw new AppError('NP-ACC-0001', { id: req.params.id });
+      if (req.query.format === 'json') return p;
+
+      const summary = p.result_summary ?? {};
+      const metrics = Array.isArray(summary.processMetrics) ? (summary.processMetrics as Array<Record<string, unknown>>) : [];
+      const vacs = Array.isArray(summary.vacancies) ? (summary.vacancies as Array<Record<string, unknown>>) : [];
+      const headers = ['Section', 'Area/Department', 'Metric/Stage', 'Filed/Sanctioned', 'Resolved/Vacant', 'SLA Breach/Advertised'];
+      const tableRows: Array<Array<string | number>> = [
+        ...metrics.map((m) => ['ProcessMetrics', String(m.nodeId ?? ''), String(m.metricDate ?? ''), Number(m.filedCount ?? 0), Number(m.resolvedCount ?? 0), Number(m.slaBreachedCount ?? 0)]),
+        ...vacs.map((v) => ['VacancyPipeline', String(v.department ?? ''), String(v.stage ?? ''), Number(v.sanctioned ?? 0), Number(v.vacant ?? 0), Number(v.advertised ?? 0)])
+      ];
+      if (tableRows.length === 0) tableRows.push(['Summary', p.node_id, p.reason_code, 0, 0, 0]);
+
+      if (req.query.format === 'csv') {
+        void reply.header('content-type', 'text/csv; charset=utf-8').header('content-disposition', `attachment; filename="leadership-pull-${p.node_id}.csv"`);
+        return buildCsvReport(headers, tableRows);
+      }
+      if (req.query.format === 'xlsx') {
+        void reply.header('content-type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').header('content-disposition', `attachment; filename="leadership-pull-${p.node_id}.xlsx"`);
+        return buildXlsxReport('LeadershipPull', headers, tableRows);
+      }
+      const pdfLines = [
+        `Node: ${p.node_id} | Reason: ${p.reason_code} | Generated: ${p.requested_at}`,
+        '---',
+        ...tableRows.map((tr) => tr.join(' | '))
+      ];
+      void reply.header('content-type', 'application/pdf').header('content-disposition', `attachment; filename="leadership-pull-${p.node_id}.pdf"`);
+      return buildPdfReport(p.title ?? `Leadership Pull (${p.node_id})`, `Reason: ${p.reason_code}`, pdfLines);
     }
   );
 }

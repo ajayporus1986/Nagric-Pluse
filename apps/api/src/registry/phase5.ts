@@ -21,6 +21,7 @@ import type { FastifyRequest } from 'fastify';
 import { AppError } from '../core/errors.js';
 import { query, withTx } from '../db/pools.js';
 import { writeAudit } from '../audit/outbox.js';
+import { scrubPersonalData } from '../intake/scrub.js';
 import type { App, AppDeps } from '../http/app.js';
 
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
@@ -93,15 +94,26 @@ export function registerRegistryPhase5Routes(app: App, deps: AppDeps): void {
     );
     const s = r.rows[0];
     if (!s) throw new AppError('NP-REG-0003', { id: req.params.id });
-    const rule = await query<{ first_appeal_window_days: number; first_appeal_decision_days: number; second_appeal_window_days: number; source_reference: string }>(
-      pools.appeal, 'SELECT first_appeal_window_days, first_appeal_decision_days, second_appeal_window_days, source_reference FROM appeal.service_rules WHERE service_id = $1', [s.id]
-    );
+    const [rule, docs] = await Promise.all([
+      query<{ first_appeal_window_days: number; first_appeal_decision_days: number; second_appeal_window_days: number; source_reference: string }>(
+        pools.appeal, 'SELECT first_appeal_window_days, first_appeal_decision_days, second_appeal_window_days, source_reference FROM appeal.service_rules WHERE service_id = $1', [s.id]
+      ),
+      query(
+        pools.registry,
+        `SELECT id, doc_code AS "docCode", version_no AS "versionNo", title_en AS "titleEn", title_hi AS "titleHi",
+                category, format, description_en AS "descriptionEn", external_url AS "externalUrl",
+                file_id AS "fileId", sample_pii_scrubbed AS "samplePiiScrubbed", published_at AS "publishedAt"
+           FROM registry.service_documents WHERE service_id = $1 AND status = 'PUBLISHED' ORDER BY category, version_no DESC`,
+        [s.id]
+      )
+    ]);
     return {
       id: s.id, nameEn: s.name_en, nameHi: s.name_hi, departmentEn: s.department_en, departmentHi: s.department_hi,
       slaDays: s.sla_days, actEn: s.source_act_en, actHi: s.source_act_hi,
       decidedBy: s.do_en ? { en: s.do_en, hi: s.do_hi } : null,
       firstAppealTo: s.fa_en ? { en: s.fa_en, hi: s.fa_hi } : null,
       secondAppealTo: s.second_en ? { en: s.second_en, hi: s.second_hi } : null,
+      documents: docs.rows,
       template: s.citation
         ? { documentsEn: s.documents_en ?? [], documentsHi: s.documents_hi ?? [], feeEn: s.fee_en, feeHi: s.fee_hi, howToApplyEn: s.how_en, howToApplyHi: s.how_hi, citation: s.citation }
         : null,
@@ -111,24 +123,155 @@ export function registerRegistryPhase5Routes(app: App, deps: AppDeps): void {
     };
   });
 
-  // ===== F34 geofence radius per service =====================================
+  // ===== F06b Centralized Service Document Repository =======================
+  app.get(
+    '/api/v1/registry/services/:id/documents',
+    { config: { access: { kind: 'feature', feature: 'registry.services', action: 'view', node: nodeOf('services') } }, schema: { params: uuidParam } },
+    async (req) => {
+      const r = await query(
+        pools.registry,
+        `SELECT id, doc_code AS "docCode", version_no AS "versionNo", title_en AS "titleEn", title_hi AS "titleHi",
+                category, format, description_en AS "descriptionEn", description_hi AS "descriptionHi",
+                external_url AS "externalUrl", file_id AS "fileId", sample_pii_scrubbed AS "samplePiiScrubbed",
+                status, published_at AS "publishedAt", archived_at AS "archivedAt"
+           FROM registry.service_documents WHERE service_id = $1 ORDER BY doc_code, version_no DESC`,
+        [req.params.id]
+      );
+      return { documents: r.rows };
+    }
+  );
+
+  app.post(
+    '/api/v1/registry/services/:id/documents',
+    {
+      config: { access: { kind: 'feature', feature: 'registry.services', action: 'update', node: nodeOf('services') } },
+      schema: {
+        params: uuidParam,
+        body: z.object({
+          docCode: z.string().regex(/^[A-Z0-9_-]{3,60}$/),
+          titleEn: z.string().trim().min(2).max(240),
+          titleHi: z.string().trim().min(2).max(240),
+          category: z.enum(['APPLICATION_FORM', 'CHECKLIST', 'WORKFLOW', 'ELIGIBILITY_CRITERIA', 'FEE_STRUCTURE', 'STATUTORY_ACT', 'SAMPLE_FORM', 'CIRCULAR', 'FAQ']),
+          format: z.enum(['PDF', 'DOCX', 'XLSX', 'HTML', 'LINK']).default('PDF'),
+          descriptionEn: z.string().trim().max(2000).optional(),
+          descriptionHi: z.string().trim().max(2000).optional(),
+          externalUrl: z.string().url().max(500).optional(),
+          fileId: z.string().uuid().optional()
+        }).strict()
+      }
+    },
+    async (req, reply) => {
+      const auth = req.auth!;
+      const b = req.body;
+      const node = await nodeOf('services')(req);
+      // Automatically scrub any personal data in sample form descriptions before publishing
+      const safeDescEn = b.descriptionEn ? scrubPersonalData(b.descriptionEn).scrubbed : null;
+      const safeDescHi = b.descriptionHi ? scrubPersonalData(b.descriptionHi).scrubbed : null;
+
+      const doc = await withTx(pools.registry, async (c) => {
+        const ver = await c.query<{ next: number }>('SELECT COALESCE(MAX(version_no), 0) + 1 AS next FROM registry.service_documents WHERE service_id = $1 AND doc_code = $2', [req.params.id, b.docCode]);
+        const nextVer = ver.rows[0]!.next;
+        await c.query(`UPDATE registry.service_documents SET status = 'ARCHIVED', archived_at = now() WHERE service_id = $1 AND doc_code = $2 AND status = 'PUBLISHED'`, [req.params.id, b.docCode]);
+        const ins = await c.query<{ id: string }>(
+          `INSERT INTO registry.service_documents
+             (service_id, node_id, version_no, doc_code, title_en, title_hi, category, format, description_en, description_hi, file_id, external_url, sample_pii_scrubbed, status, published_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,true,'PUBLISHED',$13) RETURNING id`,
+          [req.params.id, node, nextVer, b.docCode, b.titleEn, b.titleHi, b.category, b.format, safeDescEn, safeDescHi, b.fileId ?? null, b.externalUrl ?? null, auth.userId]
+        );
+        await writeAudit(c, 'registry', {
+          action: 'registry.service_document.published', actorId: auth.userId, featureCode: 'registry.services', scopePath: policy.pathOf(node).join('.'),
+          targetType: 'service_document', targetId: ins.rows[0]!.id, ip: req.ip, detail: { serviceId: req.params.id, docCode: b.docCode, versionNo: nextVer }
+        });
+        return { id: ins.rows[0]!.id, versionNo: nextVer };
+      });
+      void reply.status(201);
+      return doc;
+    }
+  );
+
+  // ===== F34 geofence radius, center & supervisor exceptions =================
   app.put(
     '/api/v1/registry/services/:id/geofence',
     {
       config: { access: { kind: 'feature', feature: 'registry.services', action: 'update', node: nodeOf('services') } },
-      schema: { params: uuidParam, body: z.object({ radiusM: z.number().int().min(10).max(50000).nullable() }).strict() }
+      schema: {
+        params: uuidParam,
+        body: z.object({
+          radiusM: z.number().int().min(10).max(50000).nullable(),
+          enforce: z.boolean().optional(),
+          centerLat: z.number().min(-90).max(90).nullable().optional(),
+          centerLng: z.number().min(-180).max(180).nullable().optional(),
+          allowException: z.boolean().optional()
+        }).strict()
+      }
     },
     async (req) => {
       const auth = req.auth!;
+      const b = req.body;
       const node = await nodeOf('services')(req);
       await withTx(pools.registry, async (c) => {
-        await c.query('UPDATE registry.services SET geofence_radius_m = $2, updated_at = now() WHERE id = $1', [req.params.id, req.body.radiusM]);
+        await c.query(
+          `UPDATE registry.services
+              SET geofence_radius_m = $2,
+                  geofence_enforce = COALESCE($3, geofence_enforce),
+                  geofence_center_lat = COALESCE($4, geofence_center_lat),
+                  geofence_center_lng = COALESCE($5, geofence_center_lng),
+                  geofence_allow_exception = COALESCE($6, geofence_allow_exception),
+                  updated_at = now()
+            WHERE id = $1`,
+          [req.params.id, b.radiusM, b.enforce ?? null, b.centerLat ?? null, b.centerLng ?? null, b.allowException ?? null]
+        );
         await writeAudit(c, 'registry', {
           action: 'registry.service.geofence_set', actorId: auth.userId, featureCode: 'registry.services', scopePath: policy.pathOf(node).join('.'),
-          targetType: 'service', targetId: req.params.id, ip: req.ip, detail: req.body
+          targetType: 'service', targetId: req.params.id, ip: req.ip, detail: b
         });
       });
-      return req.body;
+      return b;
+    }
+  );
+
+  app.get(
+    '/api/v1/registry/geofence-events',
+    {
+      config: { access: { kind: 'feature', feature: 'registry.services', action: 'view', node: (req) => (req.query as { nodeId: string }).nodeId } },
+      schema: { querystring: z.object({ nodeId: nodeIdField }).strict() }
+    },
+    async (req) => {
+      const subtree = policy.subtree(req.query.nodeId, 5000);
+      const r = await query(
+        pools.registry,
+        `SELECT id, grievance_id AS "grievanceId", service_id AS "serviceId", node_id AS "nodeId", officer_id AS "officerId",
+                radius_m AS "radiusM", distance_m AS "distanceM", within_geofence AS "withinGeofence",
+                exception_requested AS "exceptionRequested", exception_reason AS "exceptionReason",
+                exception_status AS "exceptionStatus", decision_note AS "decisionNote", created_at AS "createdAt"
+           FROM registry.closure_geofence_events WHERE node_id = ANY($1::text[]) ORDER BY created_at DESC LIMIT 100`,
+        [subtree]
+      );
+      return { events: r.rows };
+    }
+  );
+
+  app.post(
+    '/api/v1/registry/geofence-events/:id/decide',
+    {
+      config: { access: { kind: 'feature', feature: 'registry.services', action: 'update', node: () => policy.rootId() } },
+      schema: { params: uuidParam, body: z.object({ approve: z.boolean(), note: z.string().trim().min(3).max(500) }).strict() }
+    },
+    async (req) => {
+      const auth = req.auth!;
+      const b = req.body;
+      await withTx(pools.registry, async (c) => {
+        const up = await c.query<{ node_id: string }>(
+          `UPDATE registry.closure_geofence_events SET exception_status = $2, approved_by = $3, approved_at = now(), decision_note = $4 WHERE id = $1 RETURNING node_id`,
+          [req.params.id, b.approve ? 'APPROVED' : 'REJECTED', auth.userId, b.note]
+        );
+        if (!up.rows[0]) throw new AppError('NP-REG-0001', { id: req.params.id });
+        await writeAudit(c, 'registry', {
+          action: 'registry.geofence_exception.decided', actorId: auth.userId, featureCode: 'registry.services',
+          scopePath: policy.pathOf(up.rows[0].node_id).join('.'), targetType: 'closure_geofence_event', targetId: req.params.id, ip: req.ip, detail: b
+        });
+      });
+      return { ok: true, status: b.approve ? 'APPROVED' : 'REJECTED' };
     }
   );
 

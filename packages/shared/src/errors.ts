@@ -386,7 +386,22 @@ export const ERRORS = {
 
   // ---- Client-side (CLIENT) — reported by the web app ---------------------
   'NP-CLIENT-0001': { http: 0, level: 'warn', en: 'The server could not be reached. Check your connection.', hi: 'सर्वर से संपर्क नहीं हो सका। कनेक्शन जाँचें।' },
-  'NP-CLIENT-0002': { http: 0, level: 'error', en: 'Something went wrong on this page.', hi: 'इस पृष्ठ पर कुछ गड़बड़ हुई।' },
+  'NP-CLIENT-0002': { http: 0, level: 'error', en: 'A UI rendering failure occurred on this view. Share the Diagnostic ID with support.', hi: 'इस दृश्य में एक UI रेंडरिंग त्रुटि हुई। कृपया डायग्नोस्टिक आईडी सहायता टीम के साथ साझा करें।' },
+
+  // ---- Phase 2 Remediation & Enterprise Workflows --------------------------
+  'NP-VAC-0003': { http: 409, level: 'info', en: 'This recruitment stage transition is not permitted or mandatory prerequisites are missing.', hi: 'यह भर्ती चरण परिवर्तन अनुमत नहीं है या अनिवार्य पूर्वापेक्षाएँ अधूरी हैं।' },
+  'NP-JIT-0004': { http: 403, level: 'warn', en: 'Selected or acting approver does not hold an authorized approver role for this JIT request.', hi: 'चयनित या कार्यवाहक अनुमोदक के पास इस JIT अनुरोध के लिए अधिकृत भूमिका नहीं है।' },
+  'NP-ORG-0004': { http: 409, level: 'warn', en: 'Active dependent offices, services, vacancies, officers, or grievances block archival without reassignment.', hi: 'सक्रिय आश्रित कार्यालय, सेवाएँ, रिक्तियाँ, अधिकारी या शिकायतें बिना पुनः आवंटन के अभिलेखन रोकती हैं।' },
+  'NP-REG-0007': { http: 409, level: 'info', en: 'Closure location is outside the configured service geofence radius; supervisor exception approval is required.', hi: 'समापन स्थान निर्धारित सेवा जियोफ़ेंस त्रिज्या से बाहर है; पर्यवेक्षक अपवाद स्वीकृति आवश्यक है।' },
+  'NP-REG-0008': { http: 400, level: 'info', en: 'Invalid Indian PIN code or jurisdiction hierarchy mismatch.', hi: 'अमान्य भारतीय पिन कोड या क्षेत्राधिकार पदानुक्रम असंगति।' },
+  'NP-CASE-0011': { http: 409, level: 'info', en: 'This responder task action or transition is invalid from the current workflow state.', hi: 'वर्तमान कार्यप्रवाह स्थिति से यह उत्तरदायी कार्रवाई या परिवर्तन अमान्य है।' },
+  'NP-CASE-0012': { http: 400, level: 'info', en: 'Invalid escalation ladder configuration or circular routing detected.', hi: 'अमान्य वृद्धि सीढ़ी कॉन्फ़िगरेशन या चक्रीय रूटिंग पाई गई।' },
+  'NP-HIER-0001': { http: 400, level: 'info', en: 'Invalid hierarchy parent-child relationship or tier boundary.', hi: 'अमान्य पदानुक्रम माता-पिता/संतान संबंध या स्तर सीमा।' },
+  'NP-NOTIFY-0003': { http: 503, level: 'warn', en: 'Notification channel provider is not configured or awaiting verified external credentials.', hi: 'सूचना चैनल प्रदाता कॉन्फ़िगर नहीं है या बाह्य सत्यापित क्रेडेंशियल की प्रतीक्षा में है।' },
+  'NP-AI-0005': { http: 403, level: 'warn', en: 'AI guardrail or classification policy blocked external model egress for this request.', hi: 'AI गार्डरेल या वर्गीकरण नीति ने इस अनुरोध के लिए बाह्य मॉडल प्रेषण को रोक दिया।' },
+  'NP-INTEG-0005': { http: 502, level: 'warn', en: 'Integration health probe or external sync verification failed.', hi: 'एकीकरण स्वास्थ्य जाँच या बाह्य सिंक सत्यापन विफल रहा।' },
+  'NP-HUB-0005': { http: 400, level: 'warn', en: 'POD onboarding certificate or mTLS trust configuration failed validation.', hi: 'POD ऑनबोर्डिंग प्रमाणपत्र या mTLS विश्वास विन्यास सत्यापन विफल रहा।' },
+  'NP-CIT-0010': { http: 409, level: 'warn', en: 'Civil death registration not found, duplicate certificate, or approval separation violated.', hi: 'मृत्यु पंजीकरण नहीं मिला, डुप्लिकेट प्रमाणपत्र है, या अनुमोदन पृथक्करण नियम का उल्लंघन हुआ।' },
 
   // ---- Catch-all (INT) -----------------------------------------------------
   'NP-INT-0001': { http: 500, level: 'error', en: 'Something went wrong. The incident has been logged.', hi: 'कुछ गड़बड़ हुई। घटना दर्ज कर ली गई है।' }
@@ -428,7 +443,13 @@ const CATEGORY_METADATA: Record<string, { category: string; module: string; acti
   FILES: { category: 'FILE', module: 'Document & File Tracker', action: 'Check file ID, MIME type, size limit, and clean AV status.' },
   MEDIA: { category: 'FILE', module: 'Media Vault', action: 'Upload a permitted image/video/audio/PDF within size and scan rules.' },
   AUDIT: { category: 'SYS', module: 'Immutable Audit Ledger', action: 'Contact Security Audit Admin immediately; integrity verification failed.' },
-  CLIENT: { category: 'API', module: 'Web Client', action: 'Check network connectivity and retry.' },
+  HIER: { category: 'HIER', module: 'Hierarchy & POD Governance', action: 'Verify parent-child administrative tier rules and active scope nodes.' },
+  NOTIFY: { category: 'COMMS', module: 'Multichannel Notification Engine', action: 'Configure and test channel provider credentials in Notification Engine / Health Centre.' },
+  INTEG: { category: 'INTEG', module: 'Integrations & Health Centre', action: 'Check connector credentials, allowlisted host, and live health probe logs.' },
+  HUB: { category: 'FED', module: 'POD Federation & Hub', action: 'Verify POD mTLS certificate, key fingerprint, and onboarding approval stage.' },
+  AI: { category: 'AI', module: 'LLM/SLM Gateway & Guardrails', action: 'Route classified workloads to local/in-pod SLM or adjust approved guardrail policies.' },
+  CIT: { category: 'CIT', module: 'Citizen Identity & Vital Events', action: 'Verify citizen session, mobile OTP, or civil death registration prerequisites.' },
+  CLIENT: { category: 'API', module: 'Web Client', action: 'Check network connectivity and share Diagnostic ID if UI error persists.' },
   INT: { category: 'SYS', module: 'System Core', action: 'Share requestId with platform support to inspect structured logs.' }
 };
 
@@ -474,6 +495,8 @@ export interface ApiErrorBody {
     message: string;
     /** Correlates the response with server log lines. */
     requestId?: string;
+    /** Explicit technical diagnostic identifier for tracing & support tickets. */
+    diagnosticId?: string;
     /** Safe actionable guidance for end users. */
     guidance?: string;
     /** Field-level validation problems, when code is NP-VAL-0001. */

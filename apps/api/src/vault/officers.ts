@@ -18,7 +18,65 @@ import type { App, AppDeps } from '../http/app.js';
 import { authOf, rolesOf } from '../http/app.js';
 
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
-const EMP_STATUSES = ['ACTIVE', 'ON_LEAVE', 'DEPUTATION', 'ADDITIONAL_CHARGE', 'SUSPENDED', 'TRANSFERRED', 'RETIRED'] as const;
+const EMP_STATUSES = ['ACTIVE', 'INITIAL_APPOINTMENT', 'POSTED', 'ON_LEAVE', 'LEAVE', 'DEPUTATION', 'ADDITIONAL_CHARGE', 'PROMOTED', 'SUSPENDED', 'TRANSFERRED', 'RESIGNED', 'RETIRED', 'DECEASED'] as const;
+const MOVEMENT_TYPES = ['INITIAL_APPOINTMENT', 'POSTING', 'TRANSFER', 'PROMOTION', 'DEPUTATION', 'ADDITIONAL_CHARGE', 'LEAVE', 'RETIREMENT', 'RESIGNATION', 'SUSPENSION', 'STATUS_CHANGE'] as const;
+
+async function applyPostingMovement(
+  c: import('pg').PoolClient,
+  oid: string,
+  prevLocation: string | null,
+  b: {
+    movementType: string; nodeId: string; country: string; stateUt?: string; division?: string; district?: string;
+    city?: string; municipality?: string; blockName?: string; village?: string; departmentEn: string;
+    ministryName?: string; officeId?: string; officeName?: string; officeAddress?: string; pinCode?: string;
+    latitude?: number; longitude?: number; designationEn: string; orderRef?: string;
+  }
+): Promise<void> {
+  if (b.movementType !== 'ADDITIONAL_CHARGE') {
+    await c.query(`UPDATE vault.posting_history SET is_current = false, effective_to = COALESCE(effective_to, CURRENT_DATE) WHERE oid = $1 AND is_current = true AND created_at < now()`, [oid]);
+    await c.query(`UPDATE vault.postings SET to_date = CURRENT_DATE WHERE oid = $1 AND charge_type = 'SUBSTANTIVE' AND to_date IS NULL`, [oid]);
+  }
+  const newLoc = [b.officeName, b.city ?? b.blockName, b.district, b.stateUt, b.pinCode].filter(Boolean).join(', ') || b.nodeId;
+  const nextEmpStatus =
+    b.movementType === 'LEAVE' ? 'ON_LEAVE'
+      : b.movementType === 'RETIREMENT' ? 'RETIRED'
+        : b.movementType === 'RESIGNATION' ? 'RESIGNED'
+          : b.movementType === 'SUSPENSION' ? 'SUSPENDED'
+            : b.movementType === 'DEPUTATION' ? 'DEPUTATION'
+              : b.movementType === 'ADDITIONAL_CHARGE' ? 'ADDITIONAL_CHARGE'
+                : b.movementType === 'PROMOTION' ? 'PROMOTED'
+                  : 'ACTIVE';
+  await c.query(
+    `UPDATE vault.officials
+        SET employment_status = $2,
+            designation_en = COALESCE(NULLIF($3, ''), designation_en),
+            department_en = COALESCE(NULLIF($4, ''), department_en),
+            ministry_name = COALESCE($5, ministry_name),
+            node_id = $6,
+            country = $7, state_ut = COALESCE($8, state_ut), division = COALESCE($9, division),
+            district = COALESCE($10, district), city = COALESCE($11, city), municipality = COALESCE($12, municipality),
+            block_name = COALESCE($13, block_name), village = COALESCE($14, village),
+            office_id = COALESCE($15, office_id), office_name = COALESCE($16, office_name),
+            office_address = COALESCE($17, office_address), pin_code = COALESCE($18, pin_code),
+            latitude = COALESCE($19, latitude), longitude = COALESCE($20, longitude),
+            previous_posting_location = COALESCE($21, current_posting_location),
+            current_posting_location = $22,
+            updated_at = now()
+      WHERE oid = $1`,
+    [
+      oid, nextEmpStatus, b.designationEn, b.departmentEn, b.ministryName ?? null, b.nodeId,
+      b.country, b.stateUt ?? null, b.division ?? null, b.district ?? null, b.city ?? null,
+      b.municipality ?? null, b.blockName ?? null, b.village ?? null, b.officeId ?? null,
+      b.officeName ?? null, b.officeAddress ?? null, b.pinCode ?? null, b.latitude ?? null,
+      b.longitude ?? null, prevLocation, newLoc
+    ]
+  );
+  await c.query(
+    `INSERT INTO vault.postings (oid, office_ref, node_id, from_date, charge_type, order_ref)
+     VALUES ($1,$2,$3,CURRENT_DATE,$4,$5)`,
+    [oid, b.officeName ?? b.departmentEn, b.nodeId, b.movementType === 'ADDITIONAL_CHARGE' ? 'ADDITIONAL' : 'SUBSTANTIVE', b.orderRef ?? `MOV-${Date.now()}`]
+  );
+}
 
 export function registerOfficerWorkloadRoutes(app: App, deps: AppDeps): void {
   const { pools, policy, ring, cfg } = deps;
@@ -40,27 +98,21 @@ export function registerOfficerWorkloadRoutes(app: App, deps: AppDeps): void {
     },
     async (req) => {
       const subtree = policy.subtree(req.query.nodeId, 5000);
-      const r = await query<{
-        oid: string; user_id: string | null; employee_code: string | null; cadre: string | null;
-        status: string; employment_status: string; designation_en: string | null; designation_hi: string | null;
-        department_en: string | null; department_hi: string | null; entity_code: string | null;
-        node_id: string | null; entity_id: string | null; email_official: string | null;
-        phone_enc: Buffer | null; joining_date: string | null; appointment_date: string | null;
-        tenure_end_date: string | null; reporting_official_oid: string | null;
-        additional_responsibilities: unknown[]; transfer_promotion_history: unknown[];
-        kpi_citizen_rating: string | null;
-      }>(
+      const r = await query<Record<string, unknown>>(
         pools.vault,
         `SELECT oid, user_id, employee_code, cadre, status, employment_status,
                 designation_en, designation_hi, department_en, department_hi, entity_code,
                 node_id, entity_id, email_official, phone_enc, joining_date::text,
                 appointment_date::text, tenure_end_date::text, reporting_official_oid,
-                additional_responsibilities, transfer_promotion_history, kpi_citizen_rating::text
+                additional_responsibilities, transfer_promotion_history, kpi_citizen_rating::text,
+                country, state_ut, division, district, city, municipality, block_name, village,
+                ministry_name, office_id, office_name, office_address, pin_code,
+                latitude::text, longitude::text, current_posting_location, previous_posting_location
            FROM vault.officials
           WHERE (node_id IS NULL OR node_id = ANY($1::text[]))
             AND ($2::text IS NULL OR employment_status = $2)
             AND ($3::text IS NULL OR department_en ILIKE '%' || $3 || '%')
-            AND ($4::text IS NULL OR employee_code ILIKE '%' || $4 || '%' OR designation_en ILIKE '%' || $4 || '%' OR department_en ILIKE '%' || $4 || '%')
+            AND ($4::text IS NULL OR employee_code ILIKE '%' || $4 || '%' OR designation_en ILIKE '%' || $4 || '%' OR department_en ILIKE '%' || $4 || '%' OR COALESCE(district,'') ILIKE '%' || $4 || '%' OR COALESCE(city,'') ILIKE '%' || $4 || '%' OR COALESCE(pin_code,'') ILIKE '%' || $4 || '%')
           ORDER BY updated_at DESC LIMIT 300`,
         [subtree, req.query.status ?? null, req.query.department ?? null, req.query.q ?? null]
       );
@@ -83,12 +135,12 @@ export function registerOfficerWorkloadRoutes(app: App, deps: AppDeps): void {
           let phone: string | null = null;
           if (o.phone_enc) {
             try {
-              phone = decryptField(ring, o.phone_enc.toString('utf8'), `vault.phone:${o.oid}`);
+              phone = decryptField(ring, (o.phone_enc as Buffer).toString('utf8'), `vault.phone:${String(o.oid)}`);
             } catch {
               phone = null;
             }
           }
-          const myPostings = postMap.get(o.oid) ?? [];
+          const myPostings = postMap.get(String(o.oid)) ?? [];
           return {
             oid: o.oid,
             userId: o.user_id,
@@ -112,6 +164,23 @@ export function registerOfficerWorkloadRoutes(app: App, deps: AppDeps): void {
             additionalResponsibilities: o.additional_responsibilities,
             transferPromotionHistory: o.transfer_promotion_history,
             kpiCitizenRating: o.kpi_citizen_rating ? Number(o.kpi_citizen_rating) : null,
+            country: o.country ?? 'India',
+            stateUt: o.state_ut ?? null,
+            division: o.division ?? null,
+            district: o.district ?? null,
+            city: o.city ?? null,
+            municipality: o.municipality ?? null,
+            blockName: o.block_name ?? null,
+            village: o.village ?? null,
+            ministryName: o.ministry_name ?? null,
+            officeId: o.office_id ?? null,
+            officeName: o.office_name ?? null,
+            officeAddress: o.office_address ?? null,
+            pinCode: o.pin_code ?? null,
+            latitude: o.latitude ? Number(o.latitude) : null,
+            longitude: o.longitude ? Number(o.longitude) : null,
+            currentPostingLocation: o.current_posting_location ?? null,
+            previousPostingLocation: o.previous_posting_location ?? null,
             currentPosting: myPostings.find((p) => !p.to_date) ?? myPostings[0] ?? null,
             previousPostings: myPostings
           };
@@ -144,7 +213,22 @@ export function registerOfficerWorkloadRoutes(app: App, deps: AppDeps): void {
           employmentStatus: z.enum(EMP_STATUSES).default('ACTIVE'),
           reportingOfficialOid: z.string().max(80).optional(),
           additionalResponsibilities: z.array(z.string().trim().min(2).max(200)).max(15).default([]),
-          officeRef: z.string().trim().max(200).optional()
+          officeRef: z.string().trim().max(200).optional(),
+          country: z.string().trim().max(80).default('India'),
+          stateUt: z.string().trim().max(120).optional(),
+          division: z.string().trim().max(120).optional(),
+          district: z.string().trim().max(120).optional(),
+          city: z.string().trim().max(120).optional(),
+          municipality: z.string().trim().max(160).optional(),
+          blockName: z.string().trim().max(120).optional(),
+          village: z.string().trim().max(120).optional(),
+          ministryName: z.string().trim().max(200).optional(),
+          officeId: z.string().uuid().optional(),
+          officeName: z.string().trim().max(200).optional(),
+          officeAddress: z.string().trim().max(500).optional(),
+          pinCode: z.string().regex(/^[1-9][0-9]{5}$/).optional(),
+          latitude: z.number().min(-90).max(90).optional(),
+          longitude: z.number().min(-180).max(180).optional()
         }).strict()
       }
     },
@@ -163,13 +247,15 @@ export function registerOfficerWorkloadRoutes(app: App, deps: AppDeps): void {
         );
         if (dup.rowCount) throw new AppError('NP-OFF-0002', { employeeCode: b.employeeCode });
         const phoneEnc = b.phone ? Buffer.from(encryptField(ring, b.phone, `vault.phone:${oid}`), 'utf8') : null;
+        const currentLoc = [b.officeName ?? b.officeRef, b.city ?? b.blockName, b.district, b.stateUt, b.pinCode].filter(Boolean).join(', ') || b.nodeId;
         await c.query(
           `INSERT INTO vault.officials
              (oid, user_id, employee_code, cadre, custodian, status, employment_status,
               designation_en, designation_hi, department_en, department_hi, entity_code, entity_id, node_id,
               email_official, phone_enc, joining_date, appointment_date, tenure_end_date, reporting_official_oid,
-              additional_responsibilities)
-           VALUES ($1,$2,$3,$4,'PUBLIC_ADMIN','ACTIVE',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,COALESCE($15::date, CURRENT_DATE),$15::date,$16::date,$17,$18::jsonb)
+              additional_responsibilities, country, state_ut, division, district, city, municipality, block_name,
+              village, ministry_name, office_id, office_name, office_address, pin_code, latitude, longitude, current_posting_location)
+           VALUES ($1,$2,$3,$4,'PUBLIC_ADMIN','ACTIVE',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,COALESCE($15::date, CURRENT_DATE),$15::date,$16::date,$17,$18::jsonb,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34)
            ON CONFLICT (oid) DO UPDATE SET
              employee_code = EXCLUDED.employee_code,
              employment_status = EXCLUDED.employment_status,
@@ -185,13 +271,47 @@ export function registerOfficerWorkloadRoutes(app: App, deps: AppDeps): void {
              tenure_end_date = COALESCE(EXCLUDED.tenure_end_date, vault.officials.tenure_end_date),
              reporting_official_oid = COALESCE(EXCLUDED.reporting_official_oid, vault.officials.reporting_official_oid),
              additional_responsibilities = EXCLUDED.additional_responsibilities,
+             country = EXCLUDED.country,
+             state_ut = COALESCE(EXCLUDED.state_ut, vault.officials.state_ut),
+             division = COALESCE(EXCLUDED.division, vault.officials.division),
+             district = COALESCE(EXCLUDED.district, vault.officials.district),
+             city = COALESCE(EXCLUDED.city, vault.officials.city),
+             municipality = COALESCE(EXCLUDED.municipality, vault.officials.municipality),
+             block_name = COALESCE(EXCLUDED.block_name, vault.officials.block_name),
+             village = COALESCE(EXCLUDED.village, vault.officials.village),
+             ministry_name = COALESCE(EXCLUDED.ministry_name, vault.officials.ministry_name),
+             office_id = COALESCE(EXCLUDED.office_id, vault.officials.office_id),
+             office_name = COALESCE(EXCLUDED.office_name, vault.officials.office_name),
+             office_address = COALESCE(EXCLUDED.office_address, vault.officials.office_address),
+             pin_code = COALESCE(EXCLUDED.pin_code, vault.officials.pin_code),
+             latitude = COALESCE(EXCLUDED.latitude, vault.officials.latitude),
+             longitude = COALESCE(EXCLUDED.longitude, vault.officials.longitude),
+             current_posting_location = EXCLUDED.current_posting_location,
              updated_at = now()`,
           [
             oid, b.userId ?? null, b.employeeCode, b.cadre, b.employmentStatus,
             b.designationEn, b.designationHi, b.departmentEn, b.departmentHi,
             b.entityCode ?? null, b.entityId ?? null, b.nodeId, b.officialEmail ?? null,
             phoneEnc, b.appointmentDate ?? null, b.tenureEndDate ?? null,
-            b.reportingOfficialOid ?? null, JSON.stringify(b.additionalResponsibilities)
+            b.reportingOfficialOid ?? null, JSON.stringify(b.additionalResponsibilities),
+            b.country, b.stateUt ?? null, b.division ?? null, b.district ?? null, b.city ?? null,
+            b.municipality ?? null, b.blockName ?? null, b.village ?? null, b.ministryName ?? null,
+            b.officeId ?? null, b.officeName ?? b.officeRef ?? null, b.officeAddress ?? null,
+            b.pinCode ?? null, b.latitude ?? null, b.longitude ?? null, currentLoc
+          ]
+        );
+        await c.query(
+          `INSERT INTO vault.posting_history
+             (oid, movement_type, country, state_ut, division, district, city, municipality, block_name, village,
+              department_en, ministry_name, office_id, office_name, office_address, pin_code, latitude, longitude,
+              designation_en, node_id, order_ref, approval_status, requested_by, approver_id, approver_name, decided_at, reason)
+           VALUES ($1,'INITIAL_APPOINTMENT',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,'APPROVED',$21,$21,$22,now(),'Initial registration posting record')`,
+          [
+            oid, b.country, b.stateUt ?? null, b.division ?? null, b.district ?? null, b.city ?? null,
+            b.municipality ?? null, b.blockName ?? null, b.village ?? null, b.departmentEn, b.ministryName ?? null,
+            b.officeId ?? null, b.officeName ?? b.officeRef ?? null, b.officeAddress ?? null, b.pinCode ?? null,
+            b.latitude ?? null, b.longitude ?? null, b.designationEn, b.nodeId, `REG-${b.employeeCode}`,
+            auth.userId, auth.displayName
           ]
         );
         if (b.officeRef) {
@@ -306,6 +426,176 @@ export function registerOfficerWorkloadRoutes(app: App, deps: AppDeps): void {
         });
       });
       return { ok: true, oid: req.params.oid };
+    }
+  );
+
+  /** Lists complete chronological Historical Posting Register & pending movement approvals for an officer. */
+  app.get(
+    '/api/v1/officers/:oid/postings',
+    {
+      config: { access: { kind: 'feature', feature: 'vault.officers', action: 'view', node: () => policy.rootId() } },
+      schema: { params: z.object({ oid: z.string().min(8).max(128) }).strict() }
+    },
+    async (req) => {
+      const r = await query(
+        pools.vault,
+        `SELECT id, oid, movement_type AS "movementType", country, state_ut AS "stateUt", division, district, city,
+                municipality, block_name AS "blockName", village, department_en AS "departmentEn",
+                ministry_name AS "ministryName", office_id AS "officeId", office_name AS "officeName",
+                office_address AS "officeAddress", pin_code AS "pinCode",
+                latitude::text, longitude::text, designation_en AS "designationEn", node_id AS "nodeId",
+                order_ref AS "orderRef", effective_from::text AS "effectiveFrom", effective_to::text AS "effectiveTo",
+                is_current AS "isCurrent", approval_status AS "approvalStatus",
+                approver_name AS "approverName", approver_designation AS "approverDesignation",
+                decision_note AS "decisionNote", decided_at AS "decidedAt", reason, created_at AS "createdAt"
+           FROM vault.posting_history
+          WHERE oid = $1 ORDER BY effective_from DESC, created_at DESC LIMIT 100`,
+        [req.params.oid]
+      );
+      return { postings: r.rows };
+    }
+  );
+
+  /** Submits an officer lifecycle movement (Transfer, Posting, Promotion, Deputation, Additional Charge, Leave, Retirement, Resignation, Suspension). */
+  app.post(
+    '/api/v1/officers/:oid/movements',
+    {
+      config: { access: { kind: 'feature', feature: 'vault.officers', action: 'update', node: () => policy.rootId() } },
+      schema: {
+        params: z.object({ oid: z.string().min(8).max(128) }).strict(),
+        body: z.object({
+          movementType: z.enum(MOVEMENT_TYPES),
+          nodeId: nodeIdField,
+          country: z.string().trim().max(80).default('India'),
+          stateUt: z.string().trim().max(120).optional(),
+          division: z.string().trim().max(120).optional(),
+          district: z.string().trim().max(120).optional(),
+          city: z.string().trim().max(120).optional(),
+          municipality: z.string().trim().max(160).optional(),
+          blockName: z.string().trim().max(120).optional(),
+          village: z.string().trim().max(120).optional(),
+          departmentEn: z.string().trim().min(2).max(160),
+          ministryName: z.string().trim().max(200).optional(),
+          officeId: z.string().uuid().optional(),
+          officeName: z.string().trim().max(200).optional(),
+          officeAddress: z.string().trim().max(500).optional(),
+          pinCode: z.string().regex(/^[1-9][0-9]{5}$/).optional(),
+          latitude: z.number().min(-90).max(90).optional(),
+          longitude: z.number().min(-180).max(180).optional(),
+          designationEn: z.string().trim().min(2).max(160),
+          orderRef: z.string().trim().max(120).optional(),
+          effectiveFrom: z.string().date().optional(),
+          requiresApproval: z.boolean().default(true),
+          reason: z.string().trim().min(3).max(1000)
+        }).strict()
+      }
+    },
+    async (req, reply) => {
+      const auth = authOf(req);
+      const b = req.body;
+      policy.node(b.nodeId);
+      const out = await withTx(pools.vault, async (c) => {
+        const cur = await c.query<{ oid: string; current_posting_location: string | null }>(
+          'SELECT oid, current_posting_location FROM vault.officials WHERE oid = $1 FOR UPDATE',
+          [req.params.oid]
+        );
+        if (!cur.rows[0]) throw new AppError('NP-OFF-0001', { oid: req.params.oid });
+        const status = b.requiresApproval ? 'PENDING' : 'APPROVED';
+        const ins = await c.query<{ id: string }>(
+          `INSERT INTO vault.posting_history
+             (oid, movement_type, country, state_ut, division, district, city, municipality, block_name, village,
+              department_en, ministry_name, office_id, office_name, office_address, pin_code, latitude, longitude,
+              designation_en, node_id, order_ref, effective_from, is_current, approval_status, requested_by,
+              approver_id, approver_name, decided_at, reason)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,COALESCE($22::date, CURRENT_DATE),$23,$24,$25,$26,$27,$28,$29)
+           RETURNING id`,
+          [
+            req.params.oid, b.movementType, b.country, b.stateUt ?? null, b.division ?? null, b.district ?? null,
+            b.city ?? null, b.municipality ?? null, b.blockName ?? null, b.village ?? null,
+            b.departmentEn, b.ministryName ?? null, b.officeId ?? null, b.officeName ?? null, b.officeAddress ?? null,
+            b.pinCode ?? null, b.latitude ?? null, b.longitude ?? null, b.designationEn, b.nodeId, b.orderRef ?? null,
+            b.effectiveFrom ?? null, !b.requiresApproval, status, auth.userId,
+            b.requiresApproval ? null : auth.userId, b.requiresApproval ? null : auth.displayName,
+            b.requiresApproval ? null : new Date().toISOString(), b.reason
+          ]
+        );
+        if (!b.requiresApproval) {
+          await applyPostingMovement(c, req.params.oid, cur.rows[0].current_posting_location, b);
+        }
+        await writeAudit(c, 'vault', {
+          action: `vault.officer_movement.${b.requiresApproval ? 'requested' : 'applied'}`,
+          actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'vault.officers',
+          scopePath: policy.pathOf(b.nodeId).join('.'), targetType: 'official', targetId: req.params.oid,
+          ip: req.ip, detail: { movementId: ins.rows[0]!.id, movementType: b.movementType, approvalStatus: status }
+        });
+        return { id: ins.rows[0]!.id, approvalStatus: status };
+      });
+      void reply.status(201);
+      return out;
+    }
+  );
+
+  /** Approves or rejects a pending Officer Posting / Transfer / Status change (enforces SoD). */
+  app.post(
+    '/api/v1/officers/movements/:id/decide',
+    {
+      config: { access: { kind: 'feature', feature: 'vault.officers', action: 'update', node: () => policy.rootId() } },
+      schema: {
+        params: z.object({ id: z.string().uuid() }).strict(),
+        body: z.object({
+          approve: z.boolean(),
+          approverDesignation: z.string().trim().min(2).max(160).default('Competent Authority'),
+          decisionNote: z.string().trim().max(500).optional()
+        }).strict()
+      }
+    },
+    async (req) => {
+      const auth = authOf(req);
+      const b = req.body;
+      const status = await withTx(pools.vault, async (c) => {
+        const cur = await c.query<Record<string, unknown>>('SELECT * FROM vault.posting_history WHERE id = $1 FOR UPDATE', [req.params.id]);
+        const mv = cur.rows[0];
+        if (!mv) throw new AppError('NP-OFF-0001', { id: req.params.id });
+        if (mv.approval_status !== 'PENDING') throw new AppError('NP-CR-0002', { status: mv.approval_status });
+        if (mv.requested_by === auth.userId) throw new AppError('NP-JIT-0002', { reason: 'Cannot self-approve officer transfer/posting' });
+        const finalStatus = b.approve ? 'APPROVED' : 'REJECTED';
+        await c.query(
+          `UPDATE vault.posting_history SET approval_status = $2, is_current = $3, approver_id = $4, approver_name = $5, approver_designation = $6, decision_note = $7, decided_at = now() WHERE id = $1`,
+          [req.params.id, finalStatus, b.approve, auth.userId, auth.displayName, b.approverDesignation, b.decisionNote ?? null]
+        );
+        if (b.approve) {
+          const off = await c.query<{ current_posting_location: string | null }>('SELECT current_posting_location FROM vault.officials WHERE oid = $1 FOR UPDATE', [mv.oid]);
+          await applyPostingMovement(c, String(mv.oid), off.rows[0]?.current_posting_location ?? null, {
+            movementType: String(mv.movement_type),
+            nodeId: String(mv.node_id),
+            country: String(mv.country ?? 'India'),
+            stateUt: mv.state_ut ? String(mv.state_ut) : undefined,
+            division: mv.division ? String(mv.division) : undefined,
+            district: mv.district ? String(mv.district) : undefined,
+            city: mv.city ? String(mv.city) : undefined,
+            municipality: mv.municipality ? String(mv.municipality) : undefined,
+            blockName: mv.block_name ? String(mv.block_name) : undefined,
+            village: mv.village ? String(mv.village) : undefined,
+            departmentEn: String(mv.department_en ?? ''),
+            ministryName: mv.ministry_name ? String(mv.ministry_name) : undefined,
+            officeId: mv.office_id ? String(mv.office_id) : undefined,
+            officeName: mv.office_name ? String(mv.office_name) : undefined,
+            officeAddress: mv.office_address ? String(mv.office_address) : undefined,
+            pinCode: mv.pin_code ? String(mv.pin_code) : undefined,
+            latitude: mv.latitude ? Number(mv.latitude) : undefined,
+            longitude: mv.longitude ? Number(mv.longitude) : undefined,
+            designationEn: String(mv.designation_en ?? ''),
+            orderRef: mv.order_ref ? String(mv.order_ref) : undefined
+          });
+        }
+        await writeAudit(c, 'vault', {
+          action: `vault.officer_movement.${finalStatus.toLowerCase()}`,
+          actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'vault.officers',
+          targetType: 'official', targetId: String(mv.oid), ip: req.ip, detail: { movementId: req.params.id, approve: b.approve }
+        });
+        return finalStatus;
+      });
+      return { ok: true, approvalStatus: status };
     }
   );
 
