@@ -124,11 +124,13 @@ export async function seedDemoCitizens(db: pg.Client, haveNodes: ReadonlySet<str
       `INSERT INTO intake.grievances
          (id, reference_code, node_id, service_id, entity_id, citizen_id, complainant_type, subject, description,
           locale, subtype, sla_days, sla_due_at, summary_scrubbed, escalation_level, shareable,
-          pin_code, post_office, address_line, location_lat, location_lng, resolved_at)
+          pin_code, post_office, address_line, location_lat, location_lng, status, resolved_at)
        VALUES ($1,$2,$3,$4,$5,$6,'CITIZEN',$7,$8,'en','STANDARD',7,${dueExpr},$8,$9,true,
-               '201306','Surajpur SO','Demo address line, Sector 20', 28.5355, 77.3910,
-               CASE WHEN $10 IN ('RESOLVED','CLOSED') THEN now() - interval '2 days' ELSE NULL END)`,
-      [id, g.ref, g.nodeId, g.svcId, g.entId, g.citizenId, g.subject, g.desc, g.escalation ?? 0, g.status]
+               '201306','Surajpur SO','Demo address line, Sector 20', 28.5355, 77.3910, $10, $11)`,
+      [
+        id, g.ref, g.nodeId, g.svcId, g.entId, g.citizenId, g.subject, g.desc, g.escalation ?? 0, g.status,
+        g.status === 'RESOLVED' || g.status === 'CLOSED' ? new Date(Date.now() - 2 * 86_400_000) : null
+      ]
     );
     await db.query(
       `INSERT INTO intake.grievance_events (grievance_id, from_status, to_status, note) VALUES ($1, NULL, 'NEW', 'Demo grievance registered')`,
@@ -284,10 +286,12 @@ export async function seedDemoCitizens(db: pg.Client, haveNodes: ReadonlySet<str
     const d = spec('CONSENT_WITHDRAWN');
     const cid = await ensureCitizen(d.mobile, d.displayName, d.locale, 'D144');
     for (const purpose of ['GOVT_FOLLOWUP', 'PARTY_CONTACT', 'PUBLISHER_POLLS']) {
+      // consent.records keeps a history rather than one row per purpose, so there
+      // is no unique key for ON CONFLICT to catch: guard on NOT EXISTS instead, or
+      // every re-run appends another withdrawal for the same purpose.
       await db.query(
         `INSERT INTO consent.records (citizen_id, purpose, granted, notice_version)
-         VALUES ($1, $2, false, 1)
-         ON CONFLICT DO NOTHING`,
+         SELECT $1, $2, false, 1 WHERE NOT EXISTS (SELECT 1 FROM consent.records WHERE citizen_id = $1 AND purpose = $2)`,
         [cid, purpose]
       );
       // A row that already said "granted" is flipped, so re-running the seeder
@@ -479,6 +483,19 @@ export async function seedDemoCoverage(db: pg.Client, haveNodes: ReadonlySet<str
       await db.query(
         `INSERT INTO platform.custom_roles (code, realm, name_en, name_hi, levels, sensitive, change_request_id)
          VALUES ('DEMO_WARD_LIAISON', 'GOVERNMENT', 'Demo Ward Liaison', 'डेमो वार्ड संपर्क अधिकारी', ARRAY['WARD','DISTRICT'], false, $1)
+         ON CONFLICT DO NOTHING`,
+        [appliedCr]
+      );
+    });
+    // A per-node permission override, which is what platform.permissions holds.
+    // It is deliberately granted to DEMO_WARD_LIAISON, the custom role seeded just
+    // above: nobody is assigned to it, so the override cannot widen or narrow any
+    // real user's access, while still giving the permissions table and the
+    // PERMISSION change-request kind a record that can be traced end to end.
+    await ifEmpty('platform.permissions', async () => {
+      await db.query(
+        `INSERT INTO platform.permissions (node_id, feature_code, role, actions, change_request_id)
+         VALUES ('D144', 'intake.grievances', 'DEMO_WARD_LIAISON', ARRAY['view'], $1)
          ON CONFLICT DO NOTHING`,
         [appliedCr]
       );
