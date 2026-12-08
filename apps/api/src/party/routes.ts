@@ -87,12 +87,16 @@ export function registerPartyRoutes(app: App, deps: AppDeps): void {
         nomination_history: unknown[]; affiliation: string; agent_kind: string; training_status: string; active: boolean;
       }>(
         pools.party,
+        // sort_name is selected explicitly: PostgreSQL requires every ORDER BY
+        // expression to appear in the select list of a SELECT DISTINCT. It is a
+        // function of two already-selected columns, so it adds no distinctness.
         `SELECT DISTINCT w.id, w.unit_id, w.user_id, u.display_name, w.full_name, w.phone_enc, w.email_enc,
                 pu.party_code, pu.name_en AS party_name, w.designation, w.position_category, w.selection_mode,
                 w.appointing_authority, w.appointed_at::text, w.tenure_start::text, w.tenure_end::text, w.status,
                 w.state_node_id, w.district_node_id, w.city_node_id, w.node_id, w.associated_office,
                 w.additional_responsibilities, w.supporting_media_ids, w.nomination_history,
-                w.affiliation, w.agent_kind, w.training_status, w.active
+                w.affiliation, w.agent_kind, w.training_status, w.active,
+                COALESCE(w.full_name, u.display_name) AS sort_name
            FROM party.workers w
            JOIN iam.users u ON u.id = w.user_id
            LEFT JOIN party.assignments a ON a.worker_id = w.id AND a.revoked_at IS NULL
@@ -102,7 +106,7 @@ export function registerPartyRoutes(app: App, deps: AppDeps): void {
             AND ($3::text IS NULL OR w.status = $3)
             AND ($4::text IS NULL OR w.designation ILIKE '%' || $4 || '%')
             AND ($5::text IS NULL OR COALESCE(w.full_name, u.display_name) ILIKE '%' || $5 || '%' OR COALESCE(pu.party_code,'') ILIKE '%' || $5 || '%')
-          ORDER BY COALESCE(w.full_name, u.display_name) LIMIT 500`,
+          ORDER BY sort_name LIMIT 500`,
         [subtree, req.query.category ?? null, req.query.status ?? null, req.query.designation ?? null, req.query.q ?? null]
       );
       const today = new Date().toISOString().slice(0, 10);
@@ -638,13 +642,15 @@ export function registerPartyRoutes(app: App, deps: AppDeps): void {
         tenure_end: string | null; node_id: string | null; associated_office: string | null;
       }>(
         pools.party,
+        // sort_name is selected explicitly: see the note on the workers query above.
         `SELECT DISTINCT w.full_name, u.display_name, w.position_category, w.designation, pu.party_code,
-                w.selection_mode, w.status, w.tenure_start::text, w.tenure_end::text, w.node_id, w.associated_office
+                w.selection_mode, w.status, w.tenure_start::text, w.tenure_end::text, w.node_id, w.associated_office,
+                COALESCE(w.full_name, u.display_name) AS sort_name
            FROM party.workers w
            JOIN iam.users u ON u.id = w.user_id
            LEFT JOIN party.units pu ON pu.id = w.unit_id
           WHERE w.node_id = ANY($1::text[]) OR pu.node_id = ANY($1::text[])
-          ORDER BY COALESCE(w.full_name, u.display_name)`,
+          ORDER BY sort_name`,
         [subtree]
       );
       await withTx(pools.party, (c) =>

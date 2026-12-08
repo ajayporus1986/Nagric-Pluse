@@ -14,8 +14,16 @@ export interface MigrationResult {
 /**
  * Applies db/migrations/NNNN_name.sql in order, one transaction each.
  * - Refuses to run if an already-applied file was edited (checksum mismatch).
- * - Refuses gaps or duplicate numbers.
+ * - Refuses duplicate numbers or names that do not match NNNN_name.sql.
+ * - Refuses to run if the database holds a migration the repository does not.
  * - Serialised with an advisory lock so concurrent deploys cannot race.
+ *
+ * Numbers must be unique and are applied in ascending order, but they need not
+ * be contiguous: several branches reserve disjoint ranges and develop in
+ * parallel, so a gap is normal until they merge and is only logged. Because a
+ * later-numbered migration may therefore reach a database before a lower-
+ * numbered one from another branch, a migration must never depend on the
+ * numbering of a migration outside its own module.
  */
 export async function migrate(client: pg.Client, dir: string, log: (m: string) => void = () => {}): Promise<MigrationResult> {
   const files = (await readdir(dir)).filter((f) => f.endsWith('.sql')).sort();
@@ -26,9 +34,12 @@ export async function migrate(client: pg.Client, dir: string, log: (m: string) =
     if (numbers.has(m[1]!)) throw new Error(`duplicate migration number ${m[1]}`);
     numbers.add(m[1]!);
   }
-  files.forEach((f, i) => {
-    if (Number(f.slice(0, 4)) !== i + 1) throw new Error(`migration numbering has a gap at ${f}`);
-  });
+  // Report gaps without failing: a gap means another branch holds that number.
+  const nums = files.map((f) => Number(f.slice(0, 4)));
+  const missing = nums.length
+    ? Array.from({ length: nums[nums.length - 1]! }, (_, i) => i + 1).filter((n) => !nums.includes(n))
+    : [];
+  if (missing.length) log(`migration numbers not present in this checkout: ${missing.join(', ')}`);
 
   await client.query('SELECT pg_advisory_lock($1)', [LOCK_KEY]);
   try {
