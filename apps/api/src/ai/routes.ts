@@ -25,7 +25,7 @@ import { writeAudit } from '../audit/outbox.js';
 import { moduleRateLimit } from '../db/module-rate-limit.js';
 import { scrubPersonalData } from '../intake/scrub.js';
 import { authOf, rolesOf, type App, type AppDeps } from '../http/app.js';
-import { sha256 } from '../security/crypto.js';
+import { randomToken, safeEqual, sha256 } from '../security/crypto.js';
 import { ipBucket, ipPseudonymKey } from '../security/pseudonym.js';
 import { AI_FEATURES, AI_FEATURE_CODES, aiFeature } from './features.js';
 import { callProvider, isApprovedLocalHost, type AiInput, type ProviderRow } from './providers.js';
@@ -110,7 +110,7 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
    */
   async function run(
     req: { ip: string },
-    actor: { id: string; roles: string[] },
+    actor: { kind: 'STAFF' | 'CITIZEN' | 'ANONYMOUS'; id: string | null; roles: string[] },
     nodeId: string,
     featureCode: string,
     input: AiInput,
@@ -143,7 +143,7 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
     const binding = await effectiveBinding(nodeId, featureCode);
     if (!binding?.provider_code) throw new AppError('NP-AI-0001', { feature: featureCode, nodeId });
     const effectiveProviderCode: string = binding.provider_code;
-    await moduleRateLimit(pools.ai, 'ai', `user:${actor.id}`, 60, 60);
+    await moduleRateLimit(pools.ai, 'ai', actor.id ? `user:${actor.id}` : ipBucket(ipKey, 'ai-anon', req.ip), 60, 60);
 
     const opts = { allowedHosts, timeoutMs: cfg.AI_TIMEOUT_MS, maxOutputTokens: binding.max_output_tokens ?? 400, env: process.env };
     const started = Date.now();
@@ -178,12 +178,15 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
     await withTx(pools.ai, async (c) => {
       await c.query(
         `INSERT INTO ai.invocations (feature, node_id, provider_code, actor_kind, actor_id, input_chars, output_chars, scrubbed, latency_ms, outcome)
-         VALUES ($1,$2,$3,'STAFF',$4,$5,$6,$7,$8,$9)`,
-        [featureCode, nodeId, used, actor.id, inputChars, answer.length, scrubbed, latency, outcome]
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [featureCode, nodeId, used, actor.kind, actor.id, inputChars, answer.length, scrubbed, latency, outcome]
       );
       await writeAudit(c, 'ai', {
         action: 'ai.invoked', actorId: actor.id, actorRoles: actor.roles, featureCode: 'ai.use', scopePath: policy.pathOf(nodeId).join('.'),
-        targetType: 'ai_feature', targetId: featureCode, ip: req.ip, detail: { provider: used, outcome, latencyMs: latency, inputChars, scrubbed }
+        targetType: 'ai_feature', targetId: featureCode,
+        // An anonymous caller's IP is not recorded: that is the point of the route.
+        ip: actor.kind === 'ANONYMOUS' ? null : req.ip,
+        detail: { provider: used, outcome, latencyMs: latency, inputChars, scrubbed, actorKind: actor.kind }
       });
     });
     if (failure) throw failure;
@@ -255,11 +258,22 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
       const auth = authOf(req);
       const b = req.body;
       const u = new URL(b.endpoint);
-      if (b.isLocal && u.protocol === 'http:' && !isApprovedLocalHost(u, allowedHosts)) {
-        throw new AppError('NP-AI-0003', { reason: 'HTTP endpoint must target a local/private SLM host or be in AI_ALLOWED_HOSTS', host: u.host });
+      // Only the http case used to be checked, so `isLocal: true` with an
+      // https endpoint anywhere in the world was accepted here — and
+      // callProvider then treated `is_local` as a licence to skip the egress
+      // allowlist. One ai.admin holder could therefore point a feature at a
+      // model of their choosing and send citizen text to it, while this
+      // module's own docstring says providers change only by quorum change
+      // request. `is_local` now has to be true of the endpoint, not merely
+      // asserted about it.
+      if (b.isLocal && !isApprovedLocalHost(u, allowedHosts)) {
+        throw new AppError('NP-SEC-0006', { host: u.host, reason: 'endpoint is not a local in-pod address or an allow-listed host' });
       }
       if (!b.isLocal && u.protocol !== 'https:') {
         throw new AppError('NP-AI-0003', { reason: 'Remote hosted model endpoints must use HTTPS', host: u.host });
+      }
+      if (!b.isLocal && !allowedHosts.includes(u.host) && !allowedHosts.includes(u.hostname)) {
+        throw new AppError('NP-AI-0003', { reason: 'Remote hosted model endpoints must be in AI_ALLOWED_HOSTS', host: u.host });
       }
       await withTx(pools.ai, async (c) => {
         await c.query(
@@ -495,7 +509,7 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
         scrubbed = s.found;
       }
       const auth = req.auth!;
-      return run(req, { id: auth.userId, roles: rolesOf(req) }, b.nodeId, b.feature, input, scrubbed, b.classification);
+      return run(req, { kind: 'STAFF', id: auth.userId, roles: rolesOf(req) }, b.nodeId, b.feature, input, scrubbed, b.classification);
     }
   );
 
@@ -512,7 +526,7 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
         throw new AppError('NP-AI-0004', { reason: 'send the voice note as the request body with an audio content type' });
       }
       const auth = req.auth!;
-      const out = await run(req, { id: auth.userId, roles: rolesOf(req) }, req.query.nodeId, 'voice.transcribe', { kind: 'AUDIO', bytes: req.body, mime }, []);
+      const out = await run(req, { kind: 'STAFF', id: auth.userId, roles: rolesOf(req) }, req.query.nodeId, 'voice.transcribe', { kind: 'AUDIO', bytes: req.body, mime }, []);
       // The transcript itself may contain personal details the speaker said; it goes back only to the caller and is scrubbed for display.
       const s = scrubPersonalData(out.answer);
       return { ...out, answer: s.scrubbed, scrubbed: s.found };
@@ -533,24 +547,37 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
       if (!(AUDIO_MIMES as readonly string[]).includes(mime) || !Buffer.isBuffer(req.body) || req.body.length < 100) {
         throw new AppError('NP-AI-0004', { reason: 'send raw audio body with audio/* content type' });
       }
-      const binding = await effectiveBinding(req.query.nodeId, 'voice.transcribe');
-      if (binding?.provider_code) {
-        const p = await provider(binding.provider_code);
-        if (p?.enabled && p.protocol === 'OPENAI_COMPATIBLE') {
-          try {
-            const answer = await callProvider(p, aiFeature('voice.transcribe')!, { kind: 'AUDIO', bytes: req.body, mime }, {
-              allowedHosts, timeoutMs: cfg.AI_TIMEOUT_MS, maxOutputTokens: 400, env: process.env
-            });
-            return { ok: true, transcript: scrubPersonalData(answer).scrubbed, providerCode: p.code, usedAsr: true };
-          } catch { /* fall through cleanly */ }
-        }
+      // This used to call callProvider directly, which is the one thing the
+      // gateway exists to prevent: it skipped the egress classification check,
+      // the ai.invocations row, the audit record and the human-decides
+      // labelling. Audio cannot be scrubbed — a scrubber works on text — so a
+      // citizen's spoken name and address went verbatim to whichever provider
+      // was bound, with nothing recording that it had happened. It goes through
+      // run() like every other AI call, as an ANONYMOUS actor.
+      try {
+        const out = await run(
+          req,
+          { kind: 'ANONYMOUS', id: null, roles: [] },
+          req.query.nodeId,
+          'voice.transcribe',
+          { kind: 'AUDIO', bytes: req.body, mime },
+          [],
+          // Speech from a member of the public, unscrubbable: it must not reach
+          // an external model unless a routing policy says RESTRICTED may.
+          'RESTRICTED'
+        );
+        const t = scrubPersonalData(out.answer);
+        return { ok: true, transcript: t.scrubbed, providerCode: out.provider.code, usedAsr: true, suggestion: true };
+      } catch {
+        // No reachable ASR, or egress refused: say so plainly rather than
+        // pretending the audio was understood.
+        return {
+          ok: true,
+          transcript: '',
+          usedAsr: false,
+          note: 'Audio captured. No live Whisper ASR server reachable — use browser speech recognition or type/edit below.'
+        };
       }
-      return {
-        ok: true,
-        transcript: '',
-        usedAsr: false,
-        note: 'Audio captured. No live Whisper ASR server reachable — use browser speech recognition or type/edit below.'
-      };
     }
   );
 
@@ -561,6 +588,10 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
       schema: {
         body: z.object({
           sessionId: z.string().uuid().optional(),
+          // Returned once when the session is created. Continuing a session is
+          // reading and writing a half-written report, so it needs the secret:
+          // a bare uuid travels in logs, proxies and shared links.
+          sessionSecret: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional(),
           nodeId: nodeIdField,
           locale: z.enum(['hi', 'en']).default('hi'),
           workflow: z.enum(['AUTO', 'GRIEVANCE', 'BUSINESS_CASE', 'CRIME_REPORT', 'JUDICIARY_REQUEST', 'HEARING_REQUEST', 'COMMUNITY_POLL', 'GROUND_AUDIT']).default('AUTO'),
@@ -584,12 +615,24 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
         id: string; workflow: VoiceWorkflow; captured: VoiceCapturedState; turns: { role: 'user' | 'assistant'; text: string }[];
       } | null = null;
       if (b.sessionId && !b.reset) {
-        const r = await query<{ id: string; workflow: VoiceWorkflow; captured: VoiceCapturedState; turns: { role: 'user' | 'assistant'; text: string }[] }>(
+        const r = await query<{
+          id: string; workflow: VoiceWorkflow; captured: VoiceCapturedState;
+          turns: { role: 'user' | 'assistant'; text: string }[]; receipt_hash: Buffer | null;
+        }>(
           pools.ai,
-          'SELECT id, workflow, captured, turns FROM ai.voice_sessions WHERE id = $1',
+          'SELECT id, workflow, captured, turns, receipt_hash FROM ai.voice_sessions WHERE id = $1',
           [b.sessionId]
         );
-        if (r.rows[0]) existing = r.rows[0];
+        const row = r.rows[0];
+        // Continuing a session returns its captured state and prior turns, so
+        // without this check the session id alone read a stranger's draft
+        // report, GPS and address included.
+        if (row) {
+          if (!b.sessionSecret || !row.receipt_hash || !safeEqual(row.receipt_hash, sha256(b.sessionSecret))) {
+            throw new AppError('NP-SEC-0002', {});
+          }
+          existing = row;
+        }
       }
 
       const resolvedWorkflow: Exclude<VoiceWorkflow, 'AUTO'> =
@@ -644,6 +687,8 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
       const nextTurns = [...(existing?.turns ?? []), { role: 'user' as const, text: scrubbedTurn }, { role: 'assistant' as const, text: step.assistantReply }].slice(-24);
 
       let sessionId = existing?.id;
+      // Handed back exactly once, on creation.
+      let newSecret: string | undefined;
       if (sessionId) {
         await query(
           pools.ai,
@@ -653,11 +698,12 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
           [sessionId, b.nodeId, b.locale, resolvedWorkflow, JSON.stringify(updatedCaptured), JSON.stringify(nextTurns), providerUsed, step.readyToSubmit]
         );
       } else {
+        newSecret = randomToken();
         const ins = await query<{ id: string }>(
           pools.ai,
-          `INSERT INTO ai.voice_sessions (node_id, locale, workflow, captured, turns, provider_used, ready_to_submit)
-           VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-          [b.nodeId, b.locale, resolvedWorkflow, JSON.stringify(updatedCaptured), JSON.stringify(nextTurns), providerUsed, step.readyToSubmit]
+          `INSERT INTO ai.voice_sessions (node_id, locale, workflow, captured, turns, provider_used, ready_to_submit, receipt_hash)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+          [b.nodeId, b.locale, resolvedWorkflow, JSON.stringify(updatedCaptured), JSON.stringify(nextTurns), providerUsed, step.readyToSubmit, sha256(newSecret)]
         );
         sessionId = ins.rows[0]!.id;
       }
@@ -665,6 +711,7 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
       void reply.status(existing ? 200 : 201);
       return {
         sessionId,
+        ...(newSecret ? { sessionSecret: newSecret } : {}),
         providerUsed,
         turns: nextTurns,
         ...step
@@ -672,23 +719,37 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
     }
   );
 
+  /**
+   * Reads back a voice session. This returned a stranger's draft report plus
+   * gpsLat, gpsLng and addressLine to anyone with the id, with no auth, no
+   * ownership check and no rate limit. The session secret is the ownership
+   * check; the rate limit is there so the route cannot be used to grind ids.
+   */
   app.get(
     '/api/v1/public/voice/session/:id',
     {
       config: { access: { kind: 'public' } },
-      schema: { params: z.object({ id: z.string().uuid() }).strict() }
+      schema: {
+        params: z.object({ id: z.string().uuid() }).strict(),
+        querystring: z.object({ secret: z.string().regex(/^[A-Za-z0-9_-]{43}$/) }).strict()
+      }
     },
     async (req) => {
+      await moduleRateLimit(pools.ai, 'ai', ipBucket(ipKey, 'pub-voice-read', req.ip), 120, 3600);
       const r = await query<{
         id: string; node_id: string; locale: 'hi' | 'en'; workflow: VoiceWorkflow;
         captured: VoiceCapturedState; turns: unknown; provider_used: string | null; ready_to_submit: boolean;
+        receipt_hash: Buffer | null;
       }>(
         pools.ai,
-        'SELECT id, node_id, locale, workflow, captured, turns, provider_used, ready_to_submit FROM ai.voice_sessions WHERE id = $1',
+        'SELECT id, node_id, locale, workflow, captured, turns, provider_used, ready_to_submit, receipt_hash FROM ai.voice_sessions WHERE id = $1',
         [req.params.id]
       );
-      if (!r.rows[0]) throw new AppError('NP-HTTP-0001', { sessionId: req.params.id });
-      const s = r.rows[0];
+      const found = r.rows[0];
+      if (!found || !found.receipt_hash || !safeEqual(found.receipt_hash, sha256(req.query.secret))) {
+        throw new AppError('NP-SEC-0002', {});
+      }
+      const s = found;
       return {
         sessionId: s.id,
         nodeId: s.node_id,

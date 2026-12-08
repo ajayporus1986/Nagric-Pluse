@@ -321,12 +321,18 @@ export function registerWorksRoutes(app: App, deps: AppDeps): void {
       const phoneHash = b.phone ? lookupHash(hmacKey, 'works:phone', b.phone) : null;
       const id = await withTx(pools.works, async (c) => {
         const ins = await c.query<{ id: string }>(
-          `INSERT INTO works.contractors (legal_name, pan_hash, pan_enc, gstin_hash, gstin_enc, phone_hash, grade, created_by)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+          // `nodeId` was validated and authorised against, and used for the
+          // audit scope path, but never stored: every contractor registered
+          // through this route had primary_node_id NULL. That silently dropped
+          // them from the area-filtered listings further up this file (which
+          // select on `c.primary_node_id = ANY(...)`), and it left the sanction
+          // routes with no area of their own to authorise against.
+          `INSERT INTO works.contractors (legal_name, pan_hash, pan_enc, gstin_hash, gstin_enc, phone_hash, grade, primary_node_id, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
           [
             b.legalName, panHash, b.pan ? encryptField(ring, b.pan, `works.pan:${b.legalName}`) : null,
             gstHash, b.gstin ? encryptField(ring, b.gstin, `works.gstin:${b.legalName}`) : null,
-            phoneHash, b.grade, auth.userId
+            phoneHash, b.grade, b.nodeId, auth.userId
           ]
         );
         const cid = ins.rows[0]!.id;
