@@ -778,14 +778,20 @@ export async function seedDemoCoverage(db: pg.Client, haveNodes: ReadonlySet<str
       `INSERT INTO party.assignments (worker_id, area_kind, area_id, node_id, valid_from, valid_to) VALUES ($1, 'ELECTION_AREA', 'AC_DEMO_DADRI', 'D144', now() - interval '300 days', now() - interval '160 days')`,
       [wid]
     );
+  });
+  // Its own guard, not nested inside the party.workers one: the field verification
+  // depends on a demo grievance, so if the worker already exists but the grievance
+  // was recreated the verification must still be able to land.
+  await ifEmpty('party.verifications', async () => {
+    const worker = await db.query<{ id: string }>('SELECT id FROM party.workers ORDER BY created_at LIMIT 1');
     const gr = await db.query<{ id: string }>(`SELECT id FROM intake.grievances WHERE reference_code = 'NP-DEMO-0003-01'`);
-    if (gr.rows[0]) {
-      await db.query(
-        `INSERT INTO party.verifications (grievance_id, worker_id, consent_ref, outcome, note_scrubbed) VALUES
-           ($1, $2, 'demo-consent-ref-1', 'CONFIRMED_GENUINE', 'Demo: visited the site and confirmed the valve replacement held.')`,
-        [gr.rows[0].id, wid]
-      );
-    }
+    if (!worker.rows[0] || !gr.rows[0]) return;
+    await db.query(
+      `INSERT INTO party.verifications (grievance_id, worker_id, consent_ref, outcome, note_scrubbed) VALUES
+         ($1, $2, 'demo-consent-ref-1', 'CONFIRMED_GENUINE', 'Demo: visited the site and confirmed the valve replacement held.'),
+         ($1, $2, 'demo-consent-ref-2', 'NEEDS_INFO', 'Demo: follow-up visit needed; the complainant was unavailable.')`,
+      [gr.rows[0].id, worker.rows[0].id]
+    );
   });
 
   // --- iam: attributes, a break-glass grant run to its end, a delegation ----

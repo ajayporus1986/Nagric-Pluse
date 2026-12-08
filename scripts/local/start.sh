@@ -26,11 +26,16 @@ if [ ! -f "$ENV" ]; then
     echo "NP_HTTP_PORT=8081"
     echo "NP_AUDIT_SIGNING_KEY_FILE=./secrets/audit-signing.pem"
     echo "NP_SMS_PROVIDER=console"
+    # Local trial only: fixed, documented OTP codes for the demo numbers, so the
+    # citizen journey is testable without grepping the api log. The API refuses to
+    # start with this true in production (apps/api/src/core/config.ts).
+    echo "NP_DEMO_OTP=true"
   } > "$ENV"
 else
   for m in PLATFORM IAM AUDIT RELAY REGISTRY CITIZEN ORG INTAKE CASE ACCOUNTABILITY MEDIA NOTIFY CONSENT APPEAL AI INTEG AGG MOVER HUB BRIDGE GEO PARTY MCC GOV FORUM LEARN WORKS AUDIT_GROUND INTEGRITY EMERGENCY DROPBOX FILES VAULT POLL PUB CHANNEL INTEL CRISIS BUSINESS CRIME JUDICIARY; do
     grep -q "^NP_DB_PASSWORD_$m=" "$ENV" || echo "NP_DB_PASSWORD_$m=$(rnd 33 32)" >> "$ENV"
   done
+  grep -q "^NP_DEMO_OTP=" "$ENV" || echo "NP_DEMO_OTP=true" >> "$ENV"
 fi
 
 if [ "${1:-}" != "--no-build" ]; then $C build; fi
@@ -71,3 +76,17 @@ if [ ! -f docker/secrets/first-users.txt ]; then
 fi
 $C run --rm --no-deps migrate node dist/scripts/seed-public.js
 echo "Open Public portal: http://localhost:8081/  (PWA: http://localhost:8081/citizen/ | Staff console: http://localhost:8081/console/)"
+
+# The demo sign-in identities, printed where the operator is already looking.
+# Codes are fixed and documented (docs/operations.md); the facility cannot be
+# enabled in production.
+if grep -q "^NP_DEMO_OTP=true" "$ENV"; then
+  echo ""
+  echo "Demo citizen sign-in (development only; these numbers cannot reach a real subscriber):"
+  echo "  +915550000001  code 100001  brand new citizen, registers on first sign-in"
+  echo "  +915550000002  code 100002  two grievances in flight (one NEW, one IN_PROGRESS)"
+  echo "  +915550000003  code 100003  grievance CLOSED with the citizen confirmation recorded"
+  echo "  +915550000004  code 100004  REJECTED grievance with a level-1 appeal listed for hearing"
+  echo "  +915550000005  code 100005  every DPDP consent withdrawn, open erasure request"
+  echo "  Sign in at http://localhost:8081/citizen/  then open #mine"
+fi

@@ -144,6 +144,89 @@ Audit verification failures log at `fatal` with `NP-AUDIT-0001` (chain broken) o
 
 `OTP_TTL_SECONDS` and `OTP_MAX_ATTEMPTS` are ordinary config, not Lego settings, the same way session lifetimes are: they are operational/security parameters, not civic data that varies per district.
 
+## Demo sign-in identities (development only)
+
+`NP_DEMO_OTP=true` gives a small, fixed set of demo mobile numbers a documented,
+deterministic OTP, so the verified-citizen journey can be exercised without
+reading the API log for a `console`-sender code. **The process refuses to start
+in production with it set**, exactly as it refuses `SMS_PROVIDER=console`
+(`core/config.ts`); when it is active the API logs every number and code at
+`warn` on startup, and `GET /api/v1/citizen/demo-identities` lists them
+(`NP-DEMO-0001` when the facility is off).
+
+| Mobile number | Code | State you land in at `/citizen/#mine` |
+| --- | --- | --- |
+| `+91 5550000001` | `100001` | Brand new: the account is created on first verification and has no grievances |
+| `+91 5550000002` | `100002` | Two grievances in flight — one `NEW`, one `IN_PROGRESS` with a four-step responder action trail |
+| `+91 5550000003` | `100003` | One grievance at `CLOSED` with the citizen closure confirmation recorded and a six-step trail |
+| `+91 5550000004` | `100004` | A `REJECTED` grievance with a level-1 statutory appeal filed and listed for hearing |
+| `+91 5550000005` | `100005` | Every DPDP consent purpose withdrawn, plus an open erasure request |
+
+Why these numbers are safe to hardcode: India publishes no reserved fictional or
+test range, so one had to be chosen that cannot route to a real subscriber.
+TRAI's numbering reviews (Recommendations 29.05.2020, paras 2.18/2.24/2.25;
+Recommendations 06.02.2025) allocate mobile service on levels 6, 7, 8 and 9
+only — the spare sub-levels of 7 and 8 are recorded as exhausted — while level 5
+carries fixed-line sub-levels appended to SDCA codes and content short codes,
+never a bare ten-digit mobile number. A ten-digit number beginning `5` is
+therefore unroutable, and it is **already rejected by the production validator**
+`normalizeIndianMobile` (`/^[6-9]\d{9}$/`), which is the second half of the
+gate: even if `NP_DEMO_OTP` somehow reached production, these numbers would
+still fail with `NP-CIT-0002`.
+
+The facility changes exactly one thing: which six digits are stored in the
+challenge row. The challenge, its TTL, the attempt cap, the single-use
+consumption and both rate-limit buckets are the ordinary code path, and a real
+number's behaviour — including timing — is unchanged. Signing in as
+`+915550000001` once makes it no longer brand new; rebuild the database (or
+delete that citizen row) to get the first-registration journey back.
+
+The demo citizens are created by `seed-public.js`, which also fills the module
+tables the sample seeders leave empty (`apps/api/src/scripts/seed-demo.ts`).
+That file's header records which tables are deliberately left alone and why —
+chiefly the runtime-only ones (`*.audit_outbox`, `*.rate_limits`, sessions,
+challenges, idempotency and access logs) and the Ed25519 audit chain, which is
+produced by `audit-key.js generate|register` plus the relay and checkpoint
+worker jobs rather than by seeding.
+
+## Demo data provenance
+
+Seeded demo data stays in place for testing, but it must never be readable as an
+official statistic. `db/migrations/0055_demo_provenance.sql` adds
+`is_demo boolean NOT NULL DEFAULT false` to `judiciary.courts`,
+`works.contracts`, `works.contractors` and `registry.services`; the default is
+`false`, so a real deployment's own rows are untouched and only the seeders mark
+what they own.
+
+The public read paths then label or withhold:
+
+- **`judiciary.courts`** carries invented `pending_civil` / `pending_criminal` /
+  `disposed_last_12m` / `oldest_pending_years` for 19 real courts (the Supreme
+  Court and nine High Courts among them), because no eCourts/NJDG feed is wired
+  up. `GET /api/v1/judiciary/dashboard` no longer sums these into the
+  citizen-facing `clearanceRatePct`: demo courts are counted into a separate
+  `demoKpis` block, the response carries a `provenance` summary, and each court
+  carries `isDemo` with a bilingual `statsLabel`. The courts stay listed, so the
+  directory, Lok Adalat and legal-aid flows remain testable.
+- **`works.contracts`** holds invented contracts that were stamped with real
+  portal URLs (`gem.gov.in`, `omms.nic.in`, `egramswaraj.gov.in`) and a fresh
+  `last_synced_at`. For a demo row the public routes return `sourceUrl: null`
+  and `lastSyncedAt: null` and prefix the portal name `DEMO:`, rather than
+  implying a government portal supplied the record. `POST /works/sync-portals`
+  fabricates its catalogue in code, so everything it writes is now `is_demo`.
+- **`registry.services.source_act_en/_hi`** had a column DEFAULT naming
+  *Uttar Pradesh Janhit Guarantee Adhiniyam, 2011*, which 59 seeded services
+  inherited silently — including central services such as PAN and GST that the
+  Act does not govern — and which `intake/phase5c.ts` wrote into a citizen's
+  outgoing CPGRAMS letter as a statutory deadline. The default is dropped, rows
+  that still carried it are relabelled, seeded services carry
+  `DEMO DATA — statutory source not verified`, and a new `source_act_verified`
+  flag now gates that sentence: until a human confirms the notifying Act for a
+  service at a node, the letter asks for action and a written reply **without
+  asserting a legal deadline**. The services themselves are kept. Set the Act
+  and `sourceActVerified` together on `POST /api/v1/registry/services` to
+  restore the statutory wording for a service you have checked.
+
 ## Capacity (measured)
 
 Single API replica on 2 shared vCPUs (Postgres, nginx and the load generator on the same machine), 50 concurrent connections, authenticated requests:
