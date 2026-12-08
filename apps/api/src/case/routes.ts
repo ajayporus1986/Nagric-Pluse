@@ -7,6 +7,13 @@
  *   GET  /case/tasks/:id                           full task detail + responder action timeline + intake status + geofence
  *   POST /case/tasks/:id/action                    responder actions (Accept, Acknowledge, Process, Request Info, Forward, Escalate, Request/Approve Extension, Submit Response, Resolve w/ Geofence, Return/Reject, Close)
  *   POST /case/grievances/:id/confirm-closure      citizen confirms or disputes a RESOLVED grievance
+ *
+ * The responder state machine itself (which action is legal from which state,
+ * the escalation ceiling, the extension ceiling and who may approve or close)
+ * lives in ./workflow.ts, and docs/workflow-state-machines.md describes it.
+ * Every action here is checked against it: before, `prevState` was read and
+ * recorded but never enforced, so ASSIGNED -> CLOSED was one call away and
+ * skipped both the geofence check and the citizen's confirmation window.
  */
 import { z } from 'zod';
 import { AppError } from '../core/errors.js';
@@ -17,6 +24,10 @@ import { authOf, rolesOf } from '../http/app.js';
 import { citizenCookieName, csrfValid, loadCitizenSession } from '../citizen/sessions.js';
 import { bucketKey, dbRateLimit } from './rate-limit.js';
 import { haversineMeters } from '../works/routes.js';
+import {
+  ACTION_ALLOWED_FROM, ACTION_TO_STATE, MAX_ESCALATION_LEVEL, MAX_SLA_EXTENSIONS,
+  SUPERVISORY_ROLES, TERMINAL_TASK_STATES, type TaskState
+} from './workflow.js';
 
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
@@ -270,12 +281,28 @@ export function registerCaseRoutes(app: App, deps: AppDeps): void {
           throw new AppError('NP-CASE-0011', { status: g.status, actionKind: b.actionKind });
         }
 
-        const curStateRes = await c.query<{ workflow_state: string; sla_extension_count: number; extension_requested_until: string | null }>(
-          'SELECT workflow_state, sla_extension_count, extension_requested_until FROM "case".task_states WHERE grievance_id = $1 FOR UPDATE',
+        const curStateRes = await c.query<{ workflow_state: string; sla_extension_count: number; extension_requested_until: string | null; extension_requested_by: string | null }>(
+          'SELECT workflow_state, sla_extension_count, extension_requested_until, extension_requested_by FROM "case".task_states WHERE grievance_id = $1 FOR UPDATE',
           [req.params.id]
         );
-        const prevState = curStateRes.rows[0]?.workflow_state ?? 'ASSIGNED';
-        let nextState = prevState;
+        const prevState = (curStateRes.rows[0]?.workflow_state ?? 'ASSIGNED') as TaskState;
+        const extensionCount = Number(curStateRes.rows[0]?.sla_extension_count ?? 0);
+
+        // The transition guard. Until now `prevState` was read and recorded
+        // but never checked, and the switch below was driven purely by
+        // actionKind -- so ASSIGNED -> CLOSED was reachable in one call,
+        // skipping RESOLVE and with it the geofence check and the citizen's
+        // confirmation window.
+        if (TERMINAL_TASK_STATES.includes(prevState)) {
+          throw new AppError('NP-CASE-0011', { status: prevState, actionKind: b.actionKind });
+        }
+        const allowedFrom = ACTION_ALLOWED_FROM[b.actionKind] ?? [];
+        if (!allowedFrom.includes(prevState)) {
+          if (b.actionKind === 'CLOSE') throw new AppError('NP-FLOW-0004', { workflowState: prevState, intakeStatus: g.status });
+          throw new AppError('NP-CASE-0011', { workflowState: prevState, actionKind: b.actionKind, allowedFrom });
+        }
+
+        const nextState: TaskState = ACTION_TO_STATE[b.actionKind] ?? prevState;
         let nextIntakeStatus = g.status;
         let extendedDue: string | null = null;
         let nextOwner: string | null = auth.userId;
@@ -288,22 +315,18 @@ export function registerCaseRoutes(app: App, deps: AppDeps): void {
                SELECT $1,$2,$3,$3 WHERE NOT EXISTS (SELECT 1 FROM "case".assignments WHERE grievance_id = $1 AND assignee_user_id = $3 AND unassigned_at IS NULL)`,
               [req.params.id, g.node_id, auth.userId]
             );
-            nextState = 'ACCEPTED';
             if (g.status === 'NEW') nextIntakeStatus = 'ACKNOWLEDGED';
             break;
           case 'ACKNOWLEDGE':
-            nextState = 'ACKNOWLEDGED';
             if (g.status === 'NEW') nextIntakeStatus = 'ACKNOWLEDGED';
             break;
           case 'START_PROCESSING':
-            nextState = 'IN_PROGRESS';
             if (['NEW', 'ACKNOWLEDGED'].includes(g.status)) nextIntakeStatus = 'IN_PROGRESS';
             break;
           case 'REQUEST_INFO':
             if (!b.comment || b.comment.length < 5) {
               throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'comment', message: 'Specify what information or document is requested (min 5 chars).' }] });
             }
-            nextState = 'PENDING_INFO';
             if (g.citizen_id && !g.sla_paused_at && ['ACKNOWLEDGED', 'IN_PROGRESS'].includes(g.status)) {
               await c.query('INSERT INTO intake.sla_pauses (grievance_id, documents, paused_by) VALUES ($1,$2,$3)', [req.params.id, b.comment, auth.userId]);
               await c.query('UPDATE intake.grievances SET sla_paused_at = now() WHERE id = $1', [req.params.id]);
@@ -313,7 +336,6 @@ export function registerCaseRoutes(app: App, deps: AppDeps): void {
             if (!b.targetUserId && !b.targetEntityId) {
               throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'targetUserId', message: 'Select a target officer or department to forward.' }] });
             }
-            nextState = 'ASSIGNED';
             if (b.targetUserId) {
               const u = await c.query<{ status: string }>('SELECT status FROM iam.users WHERE id = $1', [b.targetUserId]);
               if (!u.rows[0] || u.rows[0].status !== 'ACTIVE') throw new AppError('NP-CASE-0002', { assigneeUserId: b.targetUserId });
@@ -329,31 +351,48 @@ export function registerCaseRoutes(app: App, deps: AppDeps): void {
             if (!b.comment || b.comment.length < 5) {
               throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'comment', message: 'Provide escalation reason.' }] });
             }
-            nextState = 'ESCALATED';
-            await c.query('INSERT INTO "case".sla_escalations (grievance_id, from_level, to_level) VALUES ($1,$2,$3)', [req.params.id, g.escalation_level, g.escalation_level + 1]);
-            await c.query('UPDATE intake.grievances SET escalation_level = escalation_level + 1 WHERE id = $1', [req.params.id]);
+            // The ladder has MAX_ESCALATION_LEVEL rungs. Above the top rung a
+            // case used to drop out of /case/escalations/mine entirely, so
+            // the ceiling is enforced here rather than left to run away.
+            if (g.escalation_level >= MAX_ESCALATION_LEVEL) {
+              throw new AppError('NP-FLOW-0001', { level: g.escalation_level, maxLevel: MAX_ESCALATION_LEVEL });
+            }
+            await c.query(
+              `INSERT INTO "case".sla_escalations (grievance_id, from_level, to_level) VALUES ($1,$2,$3)
+               ON CONFLICT (grievance_id, to_level) DO NOTHING`,
+              [req.params.id, g.escalation_level, g.escalation_level + 1]
+            );
+            await c.query('UPDATE intake.grievances SET escalation_level = LEAST(escalation_level + 1, $2::int), updated_at = now() WHERE id = $1', [req.params.id, MAX_ESCALATION_LEVEL]);
             break;
           case 'REQUEST_EXTENSION':
-            nextState = 'AWAITING_APPROVAL';
+            if (extensionCount >= MAX_SLA_EXTENSIONS) {
+              throw new AppError('NP-FLOW-0002', { count: extensionCount, maxExtensions: MAX_SLA_EXTENSIONS });
+            }
             extendedDue = new Date((g.sla_due_at ? new Date(g.sla_due_at).getTime() : Date.now()) + (b.extendHours ?? 48) * 3600_000).toISOString();
             break;
           case 'APPROVE_EXTENSION': {
-            if (!rolesOf(req).some((r) => ['OFFICE_HEAD', 'DEPARTMENT_HEAD', 'DISTRICT_MAGISTRATE', 'STATE_LEADERSHIP', 'NATIONAL_LEADERSHIP', 'SUPER_ADMIN'].includes(r))) {
+            if (!rolesOf(req).some((r) => SUPERVISORY_ROLES.includes(r))) {
               throw new AppError('NP-POL-0001', { action: 'APPROVE_EXTENSION' });
             }
-            nextState = 'IN_PROGRESS';
+            // Separation of duties: the officer who asked for the extension
+            // may not grant it to themselves.
+            if (curStateRes.rows[0]?.extension_requested_by === auth.userId) {
+              throw new AppError('NP-FLOW-0003', { action: 'APPROVE_EXTENSION' });
+            }
+            if (extensionCount >= MAX_SLA_EXTENSIONS) {
+              throw new AppError('NP-FLOW-0002', { count: extensionCount, maxExtensions: MAX_SLA_EXTENSIONS });
+            }
             const baseTime = curStateRes.rows[0]?.extension_requested_until
               ? new Date(curStateRes.rows[0].extension_requested_until).getTime()
               : (g.sla_due_at ? new Date(g.sla_due_at).getTime() : Date.now()) + (b.extendHours ?? 48) * 3600_000;
             extendedDue = new Date(baseTime).toISOString();
-            await c.query('UPDATE intake.grievances SET sla_due_at = $2::timestamptz WHERE id = $1', [req.params.id, extendedDue]);
+            await c.query('UPDATE intake.grievances SET sla_due_at = $2::timestamptz, updated_at = now() WHERE id = $1', [req.params.id, extendedDue]);
             break;
           }
           case 'SUBMIT_RESPONSE':
             if (!b.comment || b.comment.length < 5) {
               throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'comment', message: 'Action taken / official response text is mandatory.' }] });
             }
-            nextState = 'RESPONSE_SUBMITTED';
             if (['NEW', 'ACKNOWLEDGED'].includes(g.status)) nextIntakeStatus = 'IN_PROGRESS';
             break;
           case 'RESOLVE': {
@@ -394,26 +433,60 @@ export function registerCaseRoutes(app: App, deps: AppDeps): void {
                 }
               }
             }
-            nextState = 'REVIEWED';
             nextIntakeStatus = 'RESOLVED';
             await c.query('UPDATE intake.grievances SET resolved_at = now(), sla_paused_at = NULL WHERE id = $1', [req.params.id]);
-            await c.query(
-              `INSERT INTO "case".closure_confirmations (grievance_id, window_expires_at)
-               VALUES ($1, now() + interval '7 days') ON CONFLICT (grievance_id) DO NOTHING`,
-              [req.params.id]
-            );
+            // A confirmation window only means something when there is
+            // somebody to ask. An anonymous or business filing has no
+            // citizen_id, so it used to get a window that no one could ever
+            // answer and the worker then auto-closed it -- exactly what the
+            // worker's own header promises never happens. The window length
+            // is the one setting both sides read.
+            //
+            // A grievance can be resolved more than once (a dispute reopens
+            // it), so a window whose previous cycle already concluded is
+            // replaced rather than skipped: with DO NOTHING, a re-resolved
+            // case kept its old `confirmed = false` row and the citizen was
+            // never asked a second time. Same upsert as the worker's
+            // sweepClosureConfirmations, so the two cannot disagree.
+            if (g.citizen_id) {
+              await c.query(
+                `INSERT INTO "case".closure_confirmations (grievance_id, window_expires_at)
+                 VALUES ($1, now() + make_interval(days => $2::int))
+                 ON CONFLICT (grievance_id) DO UPDATE SET
+                   window_expires_at = excluded.window_expires_at, confirmed = NULL, confirmed_at = NULL,
+                   dispute_note = NULL, auto_closed = false
+                 WHERE "case".closure_confirmations.confirmed IS NOT NULL`,
+                [req.params.id, cfg.CASE_CLOSURE_CONFIRMATION_WINDOW_DAYS]
+              );
+            }
             break;
           }
           case 'RETURN_REJECT':
             if (!b.comment || b.comment.length < 5) {
               throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'comment', message: 'Return / rejection reason is mandatory.' }] });
             }
-            nextState = 'RETURNED';
             nextIntakeStatus = 'REJECTED';
             break;
           case 'CLOSE':
-            nextState = 'CLOSED';
+            // Closing is the terminal act: it needs a reason on the record and
+            // a supervisory officer, and (via the transition guard above) a
+            // case that has already been resolved or returned.
+            if (!b.comment || b.comment.length < 5) {
+              throw new AppError('NP-VAL-0001', {}, { fields: [{ path: 'comment', message: 'Closing remark is required.' }] });
+            }
+            if (!rolesOf(req).some((r) => SUPERVISORY_ROLES.includes(r))) {
+              throw new AppError('NP-FLOW-0005', { action: 'CLOSE' });
+            }
+            if (!['RESOLVED', 'REJECTED'].includes(g.status)) {
+              throw new AppError('NP-FLOW-0004', { workflowState: prevState, intakeStatus: g.status });
+            }
             nextIntakeStatus = 'CLOSED';
+            // Nothing is left to confirm once staff have closed it by hand.
+            await c.query(
+              `UPDATE "case".closure_confirmations SET confirmed = true, confirmed_at = now()
+                WHERE grievance_id = $1 AND confirmed IS NULL`,
+              [req.params.id]
+            );
             break;
         }
 
@@ -431,10 +504,12 @@ export function registerCaseRoutes(app: App, deps: AppDeps): void {
            ON CONFLICT (grievance_id) DO UPDATE SET
              workflow_state = EXCLUDED.workflow_state,
              current_owner_id = COALESCE(EXCLUDED.current_owner_id, "case".task_states.current_owner_id),
-             sla_extension_count = "case".task_states.sla_extension_count + CASE WHEN $10 = 'APPROVE_EXTENSION' THEN 1 ELSE 0 END,
+             sla_extension_count = LEAST("case".task_states.sla_extension_count + CASE WHEN $10 = 'APPROVE_EXTENSION' THEN 1 ELSE 0 END, $12::int),
              pending_info_prompt = CASE WHEN $10 = 'REQUEST_INFO' THEN $6 ELSE "case".task_states.pending_info_prompt END,
              latest_response_summary = CASE WHEN $10 IN ('SUBMIT_RESPONSE','RESOLVE') THEN $7 ELSE "case".task_states.latest_response_summary END,
              extension_requested_until = CASE WHEN $10 = 'REQUEST_EXTENSION' THEN $8::timestamptz WHEN $10 = 'APPROVE_EXTENSION' THEN NULL ELSE "case".task_states.extension_requested_until END,
+             extension_requested_by = CASE WHEN $10 = 'REQUEST_EXTENSION' THEN $11::uuid WHEN $10 = 'APPROVE_EXTENSION' THEN NULL ELSE "case".task_states.extension_requested_by END,
+             extension_approved_by = CASE WHEN $10 = 'APPROVE_EXTENSION' THEN $11::uuid ELSE "case".task_states.extension_approved_by END,
              escalation_reason = CASE WHEN $10 = 'ESCALATE' THEN $9 ELSE "case".task_states.escalation_reason END,
              last_action_at = now()`,
           [
@@ -443,7 +518,7 @@ export function registerCaseRoutes(app: App, deps: AppDeps): void {
             ['SUBMIT_RESPONSE', 'RESOLVE'].includes(b.actionKind) ? b.comment ?? null : null,
             b.actionKind === 'REQUEST_EXTENSION' ? extendedDue : null,
             b.actionKind === 'ESCALATE' ? b.comment ?? null : null,
-            b.actionKind
+            b.actionKind, auth.userId, MAX_SLA_EXTENSIONS
           ]
         );
 
@@ -492,8 +567,8 @@ export function registerCaseRoutes(app: App, deps: AppDeps): void {
 
       const b = req.body;
       await withTx(pools.case, async (c) => {
-        const g = await c.query<{ status: string; citizen_id: string | null; node_id: string }>(
-          'SELECT status, citizen_id, node_id FROM intake.grievances WHERE id = $1 FOR UPDATE', [req.params.id]
+        const g = await c.query<{ status: string; citizen_id: string | null; node_id: string; escalation_level: number }>(
+          'SELECT status, citizen_id, node_id, escalation_level FROM intake.grievances WHERE id = $1 FOR UPDATE', [req.params.id]
         );
         if (!g.rows[0]) throw new AppError('NP-CASE-0001', { id: req.params.id });
         if (g.rows[0].citizen_id !== citizen.citizenId) throw new AppError('NP-CASE-0004', {});
@@ -506,12 +581,21 @@ export function registerCaseRoutes(app: App, deps: AppDeps): void {
         if (new Date(conf.rows[0].window_expires_at).getTime() < Date.now()) throw new AppError('NP-CASE-0005', {});
 
         const toStatus = b.confirmed ? 'CLOSED' : 'IN_PROGRESS';
+        // A dispute raises the escalation level, capped: it used to increment
+        // without a ceiling, and a case above the top rung of the ladder fell
+        // out of /case/escalations/mine for everybody.
+        //
+        // sla_due_at is deliberately not moved. The statutory deadline does
+        // not restart because the office reported a fix the citizen says is
+        // not a fix: the case stays overdue, and the escalation sweep (which
+        // paces itself off "case".sla_escalations, not off this column)
+        // carries on raising it one rung per step interval.
         await c.query(
           `UPDATE intake.grievances SET status = $2, updated_at = now(),
              resolved_at = CASE WHEN $2 = 'CLOSED' THEN resolved_at ELSE NULL END,
-             escalation_level = CASE WHEN $2 = 'IN_PROGRESS' THEN escalation_level + 1 ELSE escalation_level END
+             escalation_level = CASE WHEN $2 = 'IN_PROGRESS' THEN LEAST(escalation_level + 1, $3::int) ELSE escalation_level END
            WHERE id = $1`,
-          [req.params.id, toStatus]
+          [req.params.id, toStatus, MAX_ESCALATION_LEVEL]
         );
         await c.query('INSERT INTO intake.grievance_events (grievance_id, from_status, to_status, note) VALUES ($1, $2, $3, $4)', [
           req.params.id, 'RESOLVED', toStatus, b.confirmed ? 'Citizen confirmed resolution' : (b.note || 'Citizen disputed resolution')
@@ -519,10 +603,31 @@ export function registerCaseRoutes(app: App, deps: AppDeps): void {
         await c.query('UPDATE "case".closure_confirmations SET confirmed = $2, confirmed_at = now(), dispute_note = $3 WHERE grievance_id = $1', [
           req.params.id, b.confirmed, b.confirmed ? null : (b.note || null)
         ]);
+        // The responder inbox reads "case".task_states, which this route never
+        // touched: a confirmed case still showed REVIEWED to the officer while
+        // intake said CLOSED, and a disputed one showed REVIEWED while intake
+        // said IN_PROGRESS. Both now move with the citizen's answer, and the
+        // timeline records who caused it.
+        const taskState = b.confirmed ? 'CLOSED' : 'IN_PROGRESS';
+        const upd = await c.query(
+          `UPDATE "case".task_states SET workflow_state = $2, last_action_at = now() WHERE grievance_id = $1`,
+          [req.params.id, taskState]
+        );
+        if (upd.rowCount) {
+          await c.query(
+            `INSERT INTO "case".task_actions
+               (grievance_id, node_id, action_kind, from_state, to_state, actor_user_id, actor_name, actor_role, comment)
+             VALUES ($1,$2,$3,'REVIEWED',$4,$5,'Citizen','CITIZEN',$6)`,
+            [
+              req.params.id, g.rows[0]!.node_id, b.confirmed ? 'CLOSE' : 'RETURN_REJECT', taskState,
+              citizen.citizenId, b.confirmed ? 'Citizen confirmed resolution' : (b.note || 'Citizen disputed resolution')
+            ]
+          );
+        }
         await writeAudit(c, 'case', {
           action: 'case.closure.confirmed', actorId: citizen.citizenId, featureCode: 'case.assignments', ip: req.ip,
           scopePath: policy.pathOf(g.rows[0]!.node_id).join('.'), targetType: 'grievance', targetId: req.params.id,
-          detail: { confirmed: b.confirmed }
+          detail: { confirmed: b.confirmed, toStatus, workflowState: taskState }
         });
       });
       return { ok: true };
