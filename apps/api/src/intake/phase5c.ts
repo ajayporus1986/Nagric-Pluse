@@ -153,7 +153,11 @@ export function registerIntakePhase5cRoutes(app: App, deps: AppDeps): void {
   app.get('/api/v1/citizen/grievances/:id/bridge-pack', { config: { access: { kind: 'public' } }, schema: { params: uuidParam } }, async (req) => {
     const g = await ownGrievance(req, req.params.id);
     const svc = g.service_id
-      ? (await query<{ name_en: string; name_hi: string; department_en: string; sla_days: number; source_act_en: string }>(pools.intake, 'SELECT name_en, name_hi, department_en, sla_days, source_act_en FROM registry.services WHERE id = $1', [g.service_id])).rows[0]
+      ? (await query<{ name_en: string; name_hi: string; department_en: string; sla_days: number; source_act_en: string; source_act_verified: boolean }>(
+          pools.intake,
+          'SELECT name_en, name_hi, department_en, sla_days, source_act_en, source_act_verified FROM registry.services WHERE id = $1',
+          [g.service_id]
+        )).rows[0]
       : undefined;
     // The responsible office: nearest office in the complaint's area or above it, of the service's department.
     const path = policy.pathOf(g.node_id);
@@ -167,15 +171,33 @@ export function registerIntakePhase5cRoutes(app: App, deps: AppDeps): void {
     const office = offices.rows.sort((a, b) => path.indexOf(b.node_id) - path.indexOf(a.node_id))[0] ?? null;
     const onPlatform = office ? ['L2', 'L3', 'L4'].includes(office.participation_level) : false;
     const area = policy.node(g.node_id);
+    // This letter is addressed to CPGRAMS/an RTI PIO in the citizen's own name, so it
+    // must never assert a legal deadline the platform cannot stand behind. Until
+    // 0055_demo_provenance.sql, registry.services.source_act_en carried a column
+    // DEFAULT naming a UP state Act that 59 seeded services inherited silently —
+    // central services such as PAN and GST among them — and this letter cited it as
+    // the statute fixing the deadline. The statutory sentence is now emitted ONLY
+    // when a human has confirmed the Act for this service at this node
+    // (source_act_verified). Otherwise the letter still asks for action and a reply,
+    // and says plainly that the service's own timeline should be confirmed.
+    const actVerified = svc?.source_act_verified === true;
     const text = [
       `Subject: ${g.subject}`,
       `Reference (Nagrik Pulse): ${g.reference_code}, filed ${new Date(g.created_at).toISOString().slice(0, 10)}`,
       `Area: ${area.nameEn}`,
-      svc ? `Service: ${svc.name_en} (notified; time limit ${svc.sla_days} days under ${svc.source_act_en})` : null,
+      svc
+        ? actVerified
+          ? `Service: ${svc.name_en} (notified; time limit ${svc.sla_days} days under ${svc.source_act_en})`
+          : `Service: ${svc.name_en}`
+        : null,
       '',
       g.description,
       '',
-      svc ? `The statutory time limit for this service is ${svc.sla_days} days. I request disposal within it.` : 'I request action on this complaint and a written reply.'
+      svc && actVerified
+        ? `The statutory time limit for this service is ${svc.sla_days} days. I request disposal within it.`
+        : svc
+          ? 'I request action on this complaint and a written reply stating the timeline notified for this service.'
+          : 'I request action on this complaint and a written reply.'
     ].filter((x) => x !== null).join('\n');
     const destinations = [
       { channel: 'CPGRAMS', url: 'https://pgportal.gov.in', organisation: office?.cpgrams_org ?? null },

@@ -27,6 +27,39 @@ import { citizenLookupKey, encryptField, lookupHash } from '../security/crypto.j
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
 
+/**
+ * Public-facing provenance fields for one contract row.
+ *
+ * The seeded and `sync-portals`-generated contracts are invented but were
+ * stamped with real portal URLs (gem.gov.in, omms.nic.in, egramswaraj.gov.in)
+ * and a fresh `last_synced_at`, which reads as "this came from the government's
+ * own procurement portal moments ago". For a demo row that claim is false, so
+ * the source link and sync time are withheld and the portal name is returned
+ * prefixed, alongside an explicit `isDemo` flag and a bilingual label. Real
+ * rows are returned exactly as before.
+ */
+function demoProvenance(w: { is_demo: boolean; source_portal: string | null; source_url: string | null; last_synced_at?: string | null }) {
+  if (!w.is_demo) {
+    return {
+      isDemo: false,
+      sourcePortal: w.source_portal,
+      sourceUrl: w.source_url,
+      ...(w.last_synced_at === undefined ? {} : { lastSyncedAt: w.last_synced_at }),
+      demoLabelEn: null as string | null,
+      demoLabelHi: null as string | null
+    };
+  }
+  return {
+    isDemo: true,
+    sourcePortal: w.source_portal === null ? null : `DEMO:${w.source_portal}`,
+    // Deliberately dropped: a demo row was never fetched from this portal.
+    sourceUrl: null as string | null,
+    ...(w.last_synced_at === undefined ? {} : { lastSyncedAt: null as string | null }),
+    demoLabelEn: 'DEMO DATA — invented contract, not synced from any government portal',
+    demoLabelHi: 'डेमो डेटा — कल्पित अनुबंध, किसी सरकारी पोर्टल से सिंक नहीं'
+  };
+}
+
 export function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const R = 6_371_000;
   const rad = Math.PI / 180;
@@ -67,24 +100,29 @@ export function registerWorksRoutes(app: App, deps: AppDeps): void {
         contractor_id: string; contractor_name: string; contractor_status: string; contractor_grade: string;
         value_inr: string; awarded_on: string; completed_on: string | null; dlp_months: number;
         fund_source: string | null; fund_ref: string | null; source_portal: string | null;
-        source_url: string | null; last_synced_at: string | null; site_lat: string | null; site_lng: string | null; status: string;
+        source_url: string | null; last_synced_at: string | null; site_lat: string | null; site_lng: string | null; status: string; is_demo: boolean;
       }>(
         pools.works,
         `SELECT w.id, w.contract_number, w.title_en, w.title_hi, w.node_id, w.contractor_id,
                 c.legal_name AS contractor_name, c.status AS contractor_status, c.grade AS contractor_grade,
                 w.value_inr::text, w.awarded_on::text, w.completed_on::text, w.dlp_months, w.fund_source, w.fund_ref,
-                w.source_portal, w.source_url, w.last_synced_at, w.site_lat::text, w.site_lng::text, w.status
+                w.source_portal, w.source_url, w.last_synced_at, w.site_lat::text, w.site_lng::text, w.status, w.is_demo
            FROM works.contracts w JOIN works.contractors c ON c.id = w.contractor_id
           WHERE w.node_id = ANY($1::text[]) ORDER BY w.created_at DESC LIMIT 200`,
         [subtree]
       );
       return {
+        provenance: {
+          demoWorks: r.rows.filter((w) => w.is_demo).length,
+          noteEn: 'A work marked isDemo is demonstration data. It was not synced from any government portal, so its source link and sync time are withheld rather than implying a real procurement record.',
+          noteHi: 'isDemo चिह्नित कार्य प्रदर्शन (डेमो) डेटा है। यह किसी सरकारी पोर्टल से सिंक नहीं हुआ, इसलिए इसका स्रोत लिंक और सिंक समय नहीं दिखाया जाता।'
+        },
         works: r.rows.map((w) => ({
           id: w.id, contractNumber: w.contract_number, titleEn: w.title_en, titleHi: w.title_hi, nodeId: w.node_id,
           contractorId: w.contractor_id, contractorName: w.contractor_name, contractorStatus: w.contractor_status, contractorGrade: w.contractor_grade,
           valueInr: Number(w.value_inr), awardedOn: w.awarded_on, completedOn: w.completed_on,
           dlpMonths: w.dlp_months, fundSource: w.fund_source, fundRef: w.fund_ref,
-          sourcePortal: w.source_portal, sourceUrl: w.source_url, lastSyncedAt: w.last_synced_at,
+          ...demoProvenance(w),
           siteLat: w.site_lat === null ? null : Number(w.site_lat), siteLng: w.site_lng === null ? null : Number(w.site_lng), status: w.status
         }))
       };
@@ -100,11 +138,13 @@ export function registerWorksRoutes(app: App, deps: AppDeps): void {
         contractor_id: string; contractor_name: string; value_inr: string; awarded_on: string; completed_on: string | null;
         dlp_months: number; fund_source: string | null; fund_ref: string | null; source_portal: string | null;
         source_url: string | null; site_lat: string | null; site_lng: string | null; status: string;
+        is_demo: boolean; last_synced_at: string | null;
       }>(
         pools.works,
         `SELECT w.id, w.contract_number, w.title_en, w.title_hi, w.node_id, w.contractor_id,
                 c.legal_name AS contractor_name, w.value_inr::text, w.awarded_on::text, w.completed_on::text,
-                w.dlp_months, w.fund_source, w.fund_ref, w.source_portal, w.source_url, w.site_lat::text, w.site_lng::text, w.status
+                w.dlp_months, w.fund_source, w.fund_ref, w.source_portal, w.source_url, w.site_lat::text, w.site_lng::text, w.status,
+                w.is_demo, w.last_synced_at
            FROM works.contracts w JOIN works.contractors c ON c.id = w.contractor_id WHERE w.id = $1`,
         [req.params.id]
       );
@@ -126,7 +166,8 @@ export function registerWorksRoutes(app: App, deps: AppDeps): void {
           id: w.id, contractNumber: w.contract_number, titleEn: w.title_en, titleHi: w.title_hi, nodeId: w.node_id,
           contractorId: w.contractor_id, contractorName: w.contractor_name, valueInr: Number(w.value_inr),
           awardedOn: w.awarded_on, completedOn: w.completed_on, dlpMonths: w.dlp_months,
-          fundSource: w.fund_source, fundRef: w.fund_ref, sourcePortal: w.source_portal, sourceUrl: w.source_url,
+          fundSource: w.fund_source, fundRef: w.fund_ref,
+          ...demoProvenance(w),
           siteLat: w.site_lat === null ? null : Number(w.site_lat), siteLng: w.site_lng === null ? null : Number(w.site_lng), status: w.status
         },
         milestones: milestones.rows.map((m) => ({ id: m.id, name: m.name, dueOn: m.due_on, claimedPct: m.claimed_pct, paidAmount: Number(m.paid_amount) })),
@@ -144,10 +185,10 @@ export function registerWorksRoutes(app: App, deps: AppDeps): void {
       const r = await query<{
         id: string; legal_name: string; grade: string; status: string; registration_no: string | null;
         cin_gst_masked: string | null; years_active: number | null; contracts_n: string; total_val: string;
-        penalties_inr: string; active_debar_n: string;
+        penalties_inr: string; active_debar_n: string; is_demo: boolean;
       }>(
         pools.works,
-        `SELECT c.id, c.legal_name, c.grade, c.status, c.registration_no, c.cin_gst_masked, c.years_active,
+        `SELECT c.id, c.legal_name, c.grade, c.status, c.registration_no, c.cin_gst_masked, c.years_active, c.is_demo,
                 COUNT(DISTINCT w.id)::text AS contracts_n,
                 COALESCE(SUM(DISTINCT w.value_inr), 0)::text AS total_val,
                 COALESCE((SELECT SUM(p.amount_inr) FROM works.penalties p JOIN works.contracts wc ON wc.id = p.contract_id WHERE wc.contractor_id = c.id AND p.status = 'APPROVED'), 0)::text AS penalties_inr,
@@ -165,7 +206,10 @@ export function registerWorksRoutes(app: App, deps: AppDeps): void {
           id: c.id, legalName: c.legal_name, grade: c.grade, status: c.status,
           registrationNo: c.registration_no, cinGstMasked: c.cin_gst_masked, yearsActive: c.years_active ?? 5,
           contractsCount: Number(c.contracts_n), totalValueInr: Number(c.total_val),
-          approvedPenaltiesInr: Number(c.penalties_inr), activeDebarments: Number(c.active_debar_n)
+          approvedPenaltiesInr: Number(c.penalties_inr), activeDebarments: Number(c.active_debar_n),
+          isDemo: c.is_demo,
+          demoLabelEn: c.is_demo ? 'DEMO DATA — invented contractor, not a real registered firm' : null,
+          demoLabelHi: c.is_demo ? 'डेमो डेटा — कल्पित ठेकेदार, वास्तविक पंजीकृत फर्म नहीं' : null
         }))
       };
     }
@@ -635,19 +679,24 @@ export function registerWorksRoutes(app: App, deps: AppDeps): void {
         for (const portal of b.portals) {
           const item = portalCatalog[portal]!;
           const existingCtr = await c.query<{ id: string }>('SELECT id FROM works.contractors WHERE legal_name = $1 LIMIT 1', [item.contractor]);
+          // `portalCatalog` above is a hardcoded fiction, not a live portal fetch: no
+          // connector runs, no HTTP call is made and the contractor names, registration
+          // numbers and values are invented. Everything it writes is therefore stamped
+          // is_demo = true so the public read paths withhold the portal URL and sync
+          // time instead of implying these records came from gem.gov.in and friends.
           const ctrId = existingCtr.rows[0]?.id ?? (
             await c.query<{ id: string }>(
-              `INSERT INTO works.contractors (legal_name, grade, registration_no, primary_node_id, years_active, created_by)
-               VALUES ($1, 'CLASS_A', $2, $3, 7, $4) RETURNING id`,
+              `INSERT INTO works.contractors (legal_name, grade, registration_no, primary_node_id, years_active, created_by, is_demo)
+               VALUES ($1, 'CLASS_A', $2, $3, 7, $4, true) RETURNING id`,
               [item.contractor, item.reg, b.nodeId, auth.userId]
             )
           ).rows[0]!.id;
           const cNum = `${item.contractNumPrefix}-${b.nodeId}-2026`;
           await c.query(
             `INSERT INTO works.contracts
-               (contract_number, title_en, title_hi, node_id, contractor_id, value_inr, awarded_on, dlp_months, fund_source, source_portal, source_url, last_synced_at, site_lat, site_lng, source_ref, status)
-             VALUES ($1,$2,$3,$4,$5,$6,CURRENT_DATE - 30,24,$7,$8,$9,now(),28.5355,77.3910,$1,'IN_PROGRESS')
-             ON CONFLICT (contract_number) DO UPDATE SET last_synced_at = now(), source_portal = $8, source_url = $9`,
+               (contract_number, title_en, title_hi, node_id, contractor_id, value_inr, awarded_on, dlp_months, fund_source, source_portal, source_url, last_synced_at, site_lat, site_lng, source_ref, status, is_demo)
+             VALUES ($1,$2,$3,$4,$5,$6,CURRENT_DATE - 30,24,$7,$8,$9,now(),28.5355,77.3910,$1,'IN_PROGRESS',true)
+             ON CONFLICT (contract_number) DO UPDATE SET last_synced_at = now(), source_portal = $8, source_url = $9, is_demo = true`,
             [cNum, item.titleEn, item.titleHi, b.nodeId, ctrId, item.value, item.fund, portal, item.url]
           );
           upserted++;

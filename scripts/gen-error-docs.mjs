@@ -20,7 +20,7 @@ const names = {
   EMERG: 'Emergency fast lane', DROP: 'Whistleblower encrypted dropbox', FILES: 'Citizen application file tracker',
   VAULT: 'Official Vault and HRMS feed', POLL: 'Civic polls and surveys', PUB: 'Public action records and snapshots',
   CHAN: 'Omnichannel messaging and IVR', CRISIS: 'Crisis mode and relief resources',
-  FLOW: 'Workflow end states'
+  FLOW: 'Workflow end states', DEMO: 'Demo and sample data'
 };
 let out = '# Error codes\n\n_Generated from `packages/shared/src/errors.ts` by `scripts/gen-error-docs.mjs`. Do not edit by hand._\n\n';
 out += 'Every failure carries one of these codes in the API response (`error.code`), in the server log (`errCode`) and in the console, together with a request reference (`requestId` / `reqId`). To investigate a report, search the logs for the reference.\n\n';

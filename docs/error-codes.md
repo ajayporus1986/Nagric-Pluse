@@ -651,6 +651,13 @@ Every failure carries one of these codes in the API response (`error.code`), in 
 | `NP-FLOW-0005` | 403 | warn | Only a supervisory officer may close a case. | केवल पर्यवेक्षी अधिकारी ही किसी मामले को बंद कर सकता है। |
 | `NP-FLOW-0006` | 500 | error | A background lifecycle sweep could not complete. | पृष्ठभूमि जीवनचक्र सफ़ाई पूरी नहीं हो सकी। |
 
+## Demo and sample data
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-DEMO-0001` | 404 | info | Demo sign-in identities are not available on this server. | इस सर्वर पर डेमो साइन-इन पहचान उपलब्ध नहीं है। |
+| `NP-DEMO-0002` | 409 | warn | This record is demonstration data and must not be published or cited as an official figure. | यह रिकॉर्ड प्रदर्शन (डेमो) डेटा है और इसे आधिकारिक आँकड़े के रूप में प्रकाशित या उद्धृत नहीं किया जा सकता। |
+
 ## Unexpected
 
 | Code | HTTP | Log level | English | Hindi |

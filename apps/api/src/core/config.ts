@@ -110,6 +110,11 @@ const schema = z
     // "webhook" POSTs to the operator's own SMS-gateway bridge. See
     // citizen/otp-sender.ts for why no vendor SDK is wired in directly.
     SMS_PROVIDER: z.enum(['console', 'webhook']).default('console'),
+    // Development-only fixed-OTP demo identities (citizen/demo-otp.ts). When true, the
+    // listed +915550000NNN demo numbers get a documented, deterministic code instead of
+    // a random one; every other number keeps the real random code, the real rate limits
+    // and the real attempt cap. Refused in production below, like the console SMS stub.
+    DEMO_OTP: bool.prefault('false'),
     // Key for citizen lookup hashes (HMAC of the mobile number and OTP). 32 bytes, base64.
     // Required in production; dev/test derive one from the field key (security/crypto.ts).
     CITIZEN_LOOKUP_KEY: z.string().optional(),
@@ -173,6 +178,9 @@ const schema = z
       // The console OTP sender only logs the code: never acceptable once real citizens use it.
       if (c.MEDIA_SCANNER !== 'clamd') ctx.addIssue({ code: 'custom', path: ['MEDIA_SCANNER'], message: 'clamd is required in production: files must be virus-scanned' });
       if (c.SMS_PROVIDER === 'console') ctx.addIssue({ code: 'custom', path: ['SMS_PROVIDER'], message: 'console stub cannot be used in production; set webhook' });
+      // Fixed, published OTP codes for a known set of numbers: a sign-in bypass for anyone
+      // who can read the documentation. Refused outright, exactly like the console stub.
+      if (c.DEMO_OTP) ctx.addIssue({ code: 'custom', path: ['DEMO_OTP'], message: 'fixed demo OTP codes cannot be enabled in production' });
       if (c.SMS_PROVIDER === 'webhook' && c.SMS_WEBHOOK_URL && !c.SMS_WEBHOOK_URL.startsWith('https://')) {
         ctx.addIssue({ code: 'custom', path: ['SMS_WEBHOOK_URL'], message: 'must be https in production' });
       }
@@ -281,6 +289,7 @@ export function describeConfig(c: Config): Record<string, unknown> {
       citizen: host(c.db.citizen), org: host(c.db.org), intake: host(c.db.intake), case: host(c.db.case), accountability: host(c.db.accountability), media: host(c.db.media), notify: host(c.db.notify), consent: host(c.db.consent), appeal: host(c.db.appeal), ai: host(c.db.ai), integ: host(c.db.integ), agg: host(c.db.agg), mover: host(c.db.mover), hub: host(c.db.hub), bridge: host(c.db.bridge), geo: host(c.db.geo), party: host(c.db.party), mcc: host(c.db.mcc), gov: host(c.db.gov), forum: host(c.db.forum), learn: host(c.db.learn), works: host(c.db.works), audit_ground: host(c.db.audit_ground), integrity: host(c.db.integrity), emergency: host(c.db.emergency), dropbox: host(c.db.dropbox), files: host(c.db.files), vault: host(c.db.vault), poll: host(c.db.poll), pub: host(c.db.pub), channel: host(c.db.channel), intel: host(c.db.intel), crisis: host(c.db.crisis), business: host(c.db.business), crime: host(c.db.crime), judiciary: host(c.db.judiciary)
     },
     smsProvider: c.SMS_PROVIDER,
+    demoOtp: c.DEMO_OTP,
     sharedDbUrl: !c.DATABASE_URL_PLATFORM,
     encryptionKeyIds: c.FIELD_ENCRYPTION_KEYS.map((k) => k.split(':')[0]),
     activeKey: c.FIELD_ENCRYPTION_ACTIVE_KEY
