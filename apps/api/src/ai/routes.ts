@@ -26,6 +26,7 @@ import { moduleRateLimit } from '../db/module-rate-limit.js';
 import { scrubPersonalData } from '../intake/scrub.js';
 import { authOf, rolesOf, type App, type AppDeps } from '../http/app.js';
 import { sha256 } from '../security/crypto.js';
+import { ipBucket, ipPseudonymKey } from '../security/pseudonym.js';
 import { AI_FEATURES, AI_FEATURE_CODES, aiFeature } from './features.js';
 import { callProvider, isApprovedLocalHost, type AiInput, type ProviderRow } from './providers.js';
 import { buildConversationalStep, detectWorkflow, extractSlotsFromSpeech, type VoiceCapturedState, type VoiceWorkflow } from './conversational.js';
@@ -39,6 +40,13 @@ type Binding = { node_id: string; feature: string; provider_code: string | null;
 
 export function registerAiRoutes(app: App, deps: AppDeps): void {
   const { pools, policy, cfg } = deps;
+  // A rate-limit bucket keyed on an unkeyed hash of the client IP, stored with a
+  // window_start in the same schema as the records themselves, is a reversible
+  // log of who was here and when: the whole IPv4 space hashes in minutes. The
+  // keyed pseudonym in security/pseudonym.ts is what crypto.ts and
+  // iam/rate-limit.ts already mandate for any low-entropy identifier.
+  const ipKey = ipPseudonymKey(deps.ring);
+
   const allowedHosts = cfg.AI_ALLOWED_HOSTS.split(',').map((h) => h.trim()).filter(Boolean);
 
   // Raw audio bodies for transcription. audio/ogg and audio/mp4 are already parsed as buffers by the media module.
@@ -520,7 +528,7 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
       schema: { querystring: z.object({ nodeId: nodeIdField }).strict() }
     },
     async (req) => {
-      await moduleRateLimit(pools.ai, 'ai', `pub-asr:${sha256(req.ip).toString('hex')}`, 30, 3600);
+      await moduleRateLimit(pools.ai, 'ai', ipBucket(ipKey, 'pub-asr', req.ip), 30, 3600);
       const mime = String(req.headers['content-type'] ?? '').split(';')[0]!.trim();
       if (!(AUDIO_MIMES as readonly string[]).includes(mime) || !Buffer.isBuffer(req.body) || req.body.length < 100) {
         throw new AppError('NP-AI-0004', { reason: 'send raw audio body with audio/* content type' });
@@ -568,7 +576,7 @@ export function registerAiRoutes(app: App, deps: AppDeps): void {
       }
     },
     async (req, reply) => {
-      await moduleRateLimit(pools.ai, 'ai', `pub-voice:${sha256(req.ip).toString('hex')}`, 120, 3600);
+      await moduleRateLimit(pools.ai, 'ai', ipBucket(ipKey, 'pub-voice', req.ip), 120, 3600);
       const b = req.body;
       policy.node(b.nodeId);
 

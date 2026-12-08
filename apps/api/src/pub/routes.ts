@@ -17,6 +17,7 @@ import { authOf, rolesOf } from '../http/app.js';
 import { activeMccRestriction } from '../mcc/routes.js';
 import { scrubPersonalData } from '../intake/scrub.js';
 import { computeTopIssues } from '../accountability/routes.js';
+import { K_THRESHOLD, belowK, floorRows } from '../agg/privacy.js';
 
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
 const idParam = z.object({ id: nodeIdField }).strict();
@@ -158,16 +159,29 @@ export function registerPubRoutes(app: App, deps: AppDeps): void {
       const filed = Number(r.rows[0]?.filed ?? 0);
       const resolved = Number(r.rows[0]?.resolved ?? 0);
       const closed = Number(r.rows[0]?.closed ?? 0);
-      const suppressed = (filed > 0 && filed < 20) || (filed === 0 && (resolved > 0 || closed > 0));
+      // The threshold here was hand-rolled and 20 was written out as a literal;
+      // it now comes from the one place that defines the floor (agg/privacy.ts),
+      // so raising k raises it everywhere at once.
+      const suppressed = belowK(filed, K_THRESHOLD) || (filed === 0 && (resolved > 0 || closed > 0));
       return {
         nodeId: req.params.id,
         suppressed,
         filed: suppressed ? null : filed,
         resolved: suppressed ? null : resolved,
         closed: suppressed ? null : closed,
+        // These two count rows that are published by design and already listed
+        // in full by GET /public/actions and GET /public/commendations: an
+        // action record is an office's own announcement and a commendation is
+        // public praise, so neither is a disclosure about a citizen and
+        // suppressing the count while serving the rows would be incoherent.
         actionRecordsPublished: Number(counts.rows[0]?.actions_n ?? 0),
         commendationsCount: Number(counts.rows[0]?.comm_n ?? 0),
-        recentMetrics: suppressed ? [] : daily.rows.map((d) => ({ metricDate: d.metric_date, countValue: d.filed_count }))
+        // The per-day series needed its own floor. A 90-day total of 25 passes
+        // the gate above and then published fourteen daily counts, some of them
+        // 1 — the date a single household complained.
+        recentMetrics: suppressed
+          ? []
+          : floorRows(daily.rows, (d) => d.filed_count).map((d) => ({ metricDate: d.metric_date, countValue: d.filed_count }))
       };
     }
   );
@@ -187,31 +201,31 @@ export function registerPubRoutes(app: App, deps: AppDeps): void {
       const subtree = policy.subtree(req.query.nodeId, 5000);
       const [
         topIssues,
-        recentComplaints,
         commendations,
         actions,
         penalties,
-        needs,
         promises,
         worksStats,
         crimeStats,
         judStats,
         vaultStats
       ] = await Promise.all([
-        computeTopIssues(pools, policy, req.query.nodeId, 90),
-        query<{
-          reference_code: string; status: string; subject: string; summary_scrubbed: string;
-          complainant_type: string; created_at: string; dept_en: string | null;
-        }>(
-          pools.intake,
-          `SELECT g.reference_code, g.status, g.subject, g.summary_scrubbed, g.complainant_type, g.created_at,
-                  e.name_en AS dept_en
-             FROM intake.grievances g
-             LEFT JOIN org.entities e ON e.id = g.entity_id
-            WHERE g.node_id = ANY($1::text[])
-            ORDER BY g.created_at DESC LIMIT 20`,
-          [subtree]
-        ),
+        // k-anonymity: this route is unauthenticated and nodeId may be a ward or
+        // a village, so the issue counts go through the floor (S7).
+        computeTopIssues(pools, policy, req.query.nodeId, 90, { kAnonymity: true }),
+        // `recentComplaints` used to live here: the twenty most recent
+        // grievances for any node, with reference_code, subject,
+        // summary_scrubbed, complainant_type and created_at, to anybody. At a
+        // village node that is a readable list of who complained about what,
+        // and `intake/scrub.ts` catches only phone, Aadhaar, PAN and e-mail —
+        // not names, addresses or vehicle numbers — so `summary_scrubbed` was
+        // never safe to publish in the first place. The frontend never consumed
+        // it. The citizen's own route to their own complaint is unchanged:
+        // GET /intake/grievances/lookup with the reference code, and
+        // POST /receipts/lookup with the receipt.
+        //
+        // `forum.needs` went with it, for the same reason: it published the raw
+        // `body` a resident typed.
         query<{ id: string; node_id: string; note: string; created_at: string }>(
           pools.pub,
           'SELECT id, node_id, note, created_at FROM pub.commendations WHERE node_id = ANY($1::text[]) ORDER BY created_at DESC LIMIT 25',
@@ -230,12 +244,6 @@ export function registerPubRoutes(app: App, deps: AppDeps): void {
              JOIN appeal.appeals a ON a.id = o.appeal_id
             WHERE a.routed_node_id = ANY($1::text[])
             ORDER BY pr.entered_at DESC LIMIT 25`,
-          [subtree]
-        ),
-        query<{ id: string; title: string; body: string; status: string; created_at: string }>(
-          pools.forum,
-          `SELECT id, title, body, status, created_at
-             FROM forum.needs WHERE node_id = ANY($1::text[]) ORDER BY created_at DESC LIMIT 20`,
           [subtree]
         ),
         query<{ id: string; made_by_kind: string; text: string; due_on: string; status: string }>(
@@ -279,10 +287,6 @@ export function registerPubRoutes(app: App, deps: AppDeps): void {
       return {
         nodeId: req.query.nodeId,
         topIssues,
-        recentComplaints: recentComplaints.rows.map((r) => ({
-          referenceCode: r.reference_code, status: r.status, subject: r.subject, summary: r.summary_scrubbed,
-          complainantType: r.complainant_type, department: r.dept_en, createdAt: r.created_at
-        })),
         commendations: commendations.rows.map((c) => ({ id: c.id, nodeId: c.node_id, note: c.note, createdAt: c.created_at })),
         actions: actions.rows.map((a) => ({
           id: a.id, titleEn: a.title_en, titleHi: a.title_hi, summaryEn: a.summary_en, summaryHi: a.summary_hi,
@@ -291,7 +295,6 @@ export function registerPubRoutes(app: App, deps: AppDeps): void {
         penalties: penalties.rows.map((p) => ({
           kind: p.kind, amountInr: Math.round(Number(p.amount_paise) / 100), orderReference: p.order_reference, enteredAt: p.entered_at
         })),
-        needs: needs.rows,
         promises: promises.rows.map((p) => ({ id: p.id, madeByKind: p.made_by_kind, text: p.text, dueOn: p.due_on, status: p.status })),
         summaries: {
           worksCount: Number(worksStats.rows[0]?.total_works ?? 0),

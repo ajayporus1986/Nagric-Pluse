@@ -21,11 +21,14 @@ import { moduleRateLimit } from '../db/module-rate-limit.js';
 import type { App, AppDeps } from '../http/app.js';
 import { authOf, rolesOf } from '../http/app.js';
 import { citizenCookieName, csrfValid, loadCitizenSession, type CitizenAuthContext } from '../citizen/sessions.js';
-import { randomToken, sha256 } from '../security/crypto.js';
+import { randomToken, safeEqual, sha256 } from '../security/crypto.js';
+import { ipBucket, ipPseudonymKey } from '../security/pseudonym.js';
 
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
 const refCodeField = z.string().regex(/^JUD-[A-Za-z0-9_]{1,64}-\d{6,}$/);
+/** The 256-bit tracking receipt returned once when the request was filed. */
+const secretField = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 
 export const LEGAL_REQUEST_TYPES = [
   'FREE_LEGAL_AID_DLSA', 'LOK_ADALAT_REFERRAL', 'CERTIFIED_COPY_DELAY',
@@ -38,6 +41,13 @@ export const LEGAL_REQUEST_STATUSES = [
 
 export function registerJudiciaryRoutes(app: App, deps: AppDeps): void {
   const { pools, policy, cfg } = deps;
+  // A rate-limit bucket keyed on an unkeyed hash of the client IP, stored with a
+  // window_start in the same schema as the records themselves, is a reversible
+  // log of who was here and when: the whole IPv4 space hashes in minutes. The
+  // keyed pseudonym in security/pseudonym.ts is what crypto.ts and
+  // iam/rate-limit.ts already mandate for any low-entropy identifier.
+  const ipKey = ipPseudonymKey(deps.ring);
+
   const cookieName = citizenCookieName(cfg.COOKIE_SECURE);
   const times = { idleMinutes: cfg.CITIZEN_SESSION_IDLE_MINUTES, absoluteHours: cfg.CITIZEN_SESSION_ABSOLUTE_HOURS };
 
@@ -203,7 +213,7 @@ export function registerJudiciaryRoutes(app: App, deps: AppDeps): void {
       policy.node(b.nodeId);
       const cit = await optionalCitizen(req);
       if (cit && !csrfValid(cit.token, typeof req.headers['x-csrf-token'] === 'string' ? req.headers['x-csrf-token'] : undefined)) throw new AppError('NP-CSRF-0001', {});
-      await moduleRateLimit(pools.judiciary, 'judiciary', `jud-req:${sha256(req.ip).toString('hex')}`, 20, 3600);
+      await moduleRateLimit(pools.judiciary, 'judiciary', ipBucket(ipKey, 'jud-req', req.ip), 20, 3600);
 
       const receiptSecret = randomToken();
       const created = await withTx(pools.judiciary, async (c) => {
@@ -235,21 +245,37 @@ export function registerJudiciaryRoutes(app: App, deps: AppDeps): void {
     }
   );
 
+  /**
+   * Tracking by reference code, with the receipt the applicant was given.
+   *
+   * This was the worst of the three enumerable lookups: no rate limit at all,
+   * one zero-padded sequence for the reference code, and a `case_cnr_number` in
+   * the answer — the national court identifier, which resolves to a named case
+   * with named parties on eCourts. Walking the sequence linked people to their
+   * legal-aid applications and their court matters.
+   */
   app.get(
     '/api/v1/judiciary/requests/lookup',
-    { config: { access: { kind: 'public' } }, schema: { querystring: z.object({ referenceCode: refCodeField }).strict() } },
+    {
+      config: { access: { kind: 'public' } },
+      schema: { querystring: z.object({ referenceCode: refCodeField, secret: secretField }).strict() }
+    },
     async (req) => {
+      await moduleRateLimit(pools.judiciary, 'judiciary', ipBucket(ipKey, 'jud-lu', req.ip), 60, 600);
       const r = await query<{
         id: string; reference_code: string; node_id: string; request_type: string;
         case_cnr_number: string | null; subject: string; status: string; note: string | null; created_at: string;
+        receipt_hash: Buffer | null;
       }>(
         pools.judiciary,
-        `SELECT id, reference_code, node_id, request_type, case_cnr_number, subject, status, note, created_at
+        `SELECT id, reference_code, node_id, request_type, case_cnr_number, subject, status, note, created_at, receipt_hash
            FROM judiciary.legal_requests WHERE reference_code = $1`,
         [req.query.referenceCode]
       );
       const row = r.rows[0];
-      if (!row) throw new AppError('NP-JUD-0001', {});
+      if (!row || !row.receipt_hash || !safeEqual(row.receipt_hash, sha256(req.query.secret))) {
+        throw new AppError('NP-SEC-0002', {});
+      }
       return {
         id: row.id,
         referenceCode: row.reference_code,

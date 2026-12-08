@@ -28,6 +28,7 @@ import { writeAudit } from '../audit/outbox.js';
 import type { App, AppDeps } from '../http/app.js';
 import { authOf, rolesOf } from '../http/app.js';
 import { bucketKey, dbRateLimit } from './rate-limit.js';
+import { floorRows } from '../agg/privacy.js';
 import { buildCsvReport, buildPdfReport, buildXlsxReport } from '../analytics/exporters.js';
 
 /** Postgres `numeric` arrives as a string from node-pg; the API contract (and the console) expects a number. */
@@ -76,7 +77,23 @@ export interface TopIssueItem {
   avgResolutionHours: number | null;
 }
 
-export async function computeTopIssues(pools: Pools, policy: PolicyService, nodeId: string, days = 90): Promise<TopIssueItem[]> {
+/**
+ * Ranked issue counts for one area and its subtree.
+ *
+ * Three unauthenticated routes publish this (`pub/routes.ts`,
+ * `/public/officials`), and `nodeId` may be a ward or a village, so those
+ * callers must pass `kAnonymity: true`: a cell of "2 complaints about this
+ * service in this village" is a disclosure about those two households however
+ * the number is framed. The staff routes that are feature-gated to the area
+ * keep the raw counts, because acting on the case requires them.
+ */
+export async function computeTopIssues(
+  pools: Pools,
+  policy: PolicyService,
+  nodeId: string,
+  days = 90,
+  opts: { kAnonymity?: boolean } = {}
+): Promise<TopIssueItem[]> {
   const subtree = policy.subtree(nodeId, 5000);
   const [citRows, bizRows, worksRows] = await Promise.all([
     query<{
@@ -176,7 +193,11 @@ export async function computeTopIssues(pools: Pools, policy: PolicyService, node
   ];
 
   combined.sort((a, b) => b.totalCount - a.totalCount || b.overdueCount - a.overdueCount);
-  return combined.slice(0, 10).map((item, idx) => ({ rank: idx + 1, ...item }));
+  // The floor is applied AFTER the three sources are combined and sorted,
+  // because the combining step is itself a filter: a WORKS row only survives
+  // when it has a defect, which can leave a single-case cell.
+  const published = opts.kAnonymity ? floorRows(combined, (c) => c.totalCount) : combined;
+  return published.slice(0, 10).map((item, idx) => ({ rank: idx + 1, ...item }));
 }
 
 export function registerAccountabilityRoutes(app: App, deps: AppDeps): void {

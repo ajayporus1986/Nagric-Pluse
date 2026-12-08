@@ -27,7 +27,9 @@ import { authOf, rolesOf } from '../http/app.js';
 import { citizenCookieName, csrfValid, loadCitizenSession, type CitizenAuthContext } from '../citizen/sessions.js';
 import { scrubPersonalData } from '../intake/scrub.js';
 import { verifyPow } from '../intake/limits.js';
-import { encryptField, randomToken, sha256 } from '../security/crypto.js';
+import { encryptField, randomToken, safeEqual, sha256 } from '../security/crypto.js';
+import { ipBucket, ipPseudonymKey } from '../security/pseudonym.js';
+import { coarseCoord, belowK, floorCount, floorRows } from '../agg/privacy.js';
 
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
@@ -171,6 +173,11 @@ const reportCreateBody = z
 
 export function registerCrimeRoutes(app: App, deps: AppDeps): void {
   const { pools, policy, cfg, ring } = deps;
+  // Rate-limit buckets live in crime.rate_limits, the same schema as the
+  // reports, each row carrying a window_start. An unkeyed sha256 of an IPv4
+  // address is reversible by enumerating all 2^32 of them, so those buckets
+  // used to be a join away from "which address filed this anonymous report".
+  const ipKey = ipPseudonymKey(ring);
   const cookieName = citizenCookieName(cfg.COOKIE_SECURE);
   const times = { idleMinutes: cfg.CITIZEN_SESSION_IDLE_MINUTES, absoluteHours: cfg.CITIZEN_SESSION_ABSOLUTE_HOURS };
 
@@ -221,15 +228,28 @@ export function registerCrimeRoutes(app: App, deps: AppDeps): void {
         [subtree]
       );
       const s = rows[0]!;
+      const total = Number(s.total);
+      // This route is unauthenticated and nodeId may be a village. Raw counts
+      // here were a disclosure in both directions: "1 urgent alert in this
+      // ward" points at an incident and the person who reported it, and
+      // protectedIdentityPct over a handful of reports resolves to exactly
+      // which of them were anonymous. The whole cell is suppressed together.
+      const suppressed = belowK(total);
       return {
         node: areaOf(req.query.nodeId),
+        suppressed,
         kpis: {
-          totalReports: Number(s.total),
-          actionedReports: Number(s.actioned),
-          urgentAlerts: Number(s.urgent),
-          protectedIdentityPct: s.anonymous_pct ? Number(s.anonymous_pct) : 0
+          totalReports: floorCount(total, total),
+          actionedReports: floorCount(total, Number(s.actioned)),
+          urgentAlerts: floorCount(total, Number(s.urgent)),
+          protectedIdentityPct: floorCount(total, s.anonymous_pct ? Number(s.anonymous_pct) : 0)
         },
-        byDepartment: byDept.rows.map((r) => ({ department: r.target_department, count: Number(r.count) }))
+        // The split is filtered, so each department cell needs its own floor:
+        // a safe total of 40 can still contain a department with one report.
+        byDepartment: floorRows(byDept.rows, (r) => Number(r.count)).map((r) => ({
+          department: r.target_department,
+          count: Number(r.count)
+        }))
       };
     }
   );
@@ -247,12 +267,20 @@ export function registerCrimeRoutes(app: App, deps: AppDeps): void {
       if (b.disclosureMode !== 'FULL_DETAILS' || !cit) {
         await verifyPow(deps, req.headers['x-pow']);
       }
-      await moduleRateLimit(pools.crime, 'crime', `crime-in:${sha256(req.ip).toString('hex')}`, 20, 3600);
+      await moduleRateLimit(pools.crime, 'crime', ipBucket(ipKey, 'crime-in', req.ip), 20, 3600);
 
       const receiptSecret = randomToken();
       const scrub = scrubPersonalData(b.description);
       const storeIp = b.disclosureMode === 'FULL_DETAILS' ? req.ip : null;
       const storeCitizenId = b.disclosureMode === 'ANONYMOUS' ? null : (cit?.citizenId ?? null);
+      // A reporter who chose ANONYMOUS is telling us they fear being identified.
+      // Keep the postal area, which holds thousands of people, and coarsen the
+      // coordinate to ~1.1 km; the exact place stays in `description`, which the
+      // investigating officer reads and which is never published.
+      const anon = b.disclosureMode === 'ANONYMOUS';
+      const storeLat = anon ? coarseCoord(b.location?.lat) : (b.location?.lat ?? null);
+      const storeLng = anon ? coarseCoord(b.location?.lng) : (b.location?.lng ?? null);
+      const storeAddress = anon ? null : (b.addressLine ?? null);
 
       const created = await withTx(pools.crime, async (c) => {
         const pre = await c.query<{ id: string }>('SELECT gen_random_uuid() AS id');
@@ -274,8 +302,8 @@ export function registerCrimeRoutes(app: App, deps: AppDeps): void {
           [
             newId, referenceCode, storeCitizenId, b.nodeId, b.targetDepartment, b.disclosureMode,
             b.bnsChapter, b.bnsSection, b.urgency, b.subject, b.description, scrub.scrubbed,
-            b.suspectDescription ?? null, b.incidentAt ?? null, b.pinCode ?? null, b.postOffice ?? null, b.addressLine ?? null,
-            b.location?.lat ?? null, b.location?.lng ?? null,
+            b.suspectDescription ?? null, b.incidentAt ?? null, b.pinCode ?? null, b.postOffice ?? null, storeAddress,
+            storeLat, storeLng,
             b.disclosureMode === 'ANONYMOUS' ? null : (b.reporterAlias ?? null),
             b.disclosureMode === 'FULL_DETAILS' ? (b.reporterName ?? null) : null,
             encryptedContact,
@@ -335,20 +363,43 @@ export function registerCrimeRoutes(app: App, deps: AppDeps): void {
     };
   }
 
+  /**
+   * Tracking by reference code, with the 256-bit receipt the reporter was given.
+   *
+   * The code alone used to be enough, and `crime.report_seq` is one global
+   * zero-padded sequence (`BNS-D144-000001`, `000002`, …), so the whole corpus
+   * could be walked by counting — and what came back was the subject, the
+   * scrubbed summary, the BNS section, the PIN code and the full event
+   * timeline, whose `note` field holds the informant's own follow-up tips. An
+   * official who had been reported anonymously could read the report against
+   * them by guessing a number.
+   *
+   * The receipt is what proves this is the reporter's own report, exactly as the
+   * whistleblower dropbox already requires. The reference code is still checked,
+   * so a receipt cannot be used to read a different report.
+   */
   app.get(
     '/api/v1/crime/reports/lookup',
-    { config: { access: { kind: 'public' } }, schema: { querystring: z.object({ referenceCode: refCodeField }).strict() } },
+    {
+      config: { access: { kind: 'public' } },
+      schema: { querystring: z.object({ referenceCode: refCodeField, secret: secretField }).strict() }
+    },
     async (req) => {
-      await moduleRateLimit(pools.crime, 'crime', `crime-lu:${sha256(req.ip).toString('hex')}`, 60, 600);
-      const r = await query<CrimePublicRow>(
+      await moduleRateLimit(pools.crime, 'crime', ipBucket(ipKey, 'crime-lu', req.ip), 60, 600);
+      const r = await query<CrimePublicRow & { receipt_hash: Buffer | null }>(
         pools.crime,
         `SELECT id, reference_code, node_id, target_department, disclosure_mode, bns_chapter, bns_section,
-                urgency, subject, summary_scrubbed, status, assigned_department_ref, pin_code, post_office, created_at
+                urgency, subject, summary_scrubbed, status, assigned_department_ref, pin_code, post_office, created_at, receipt_hash
            FROM crime.reports WHERE reference_code = $1`,
         [req.query.referenceCode]
       );
-      if (!r.rows[0]) throw new AppError('NP-CRIME-0001', {});
-      return formatCrimePublic(r.rows[0]);
+      const row = r.rows[0];
+      // One error for "no such code" and "wrong receipt": a distinguishable
+      // answer would turn this back into an enumeration oracle.
+      if (!row || !row.receipt_hash || !safeEqual(row.receipt_hash, sha256(req.query.secret))) {
+        throw new AppError('NP-SEC-0002', {});
+      }
+      return formatCrimePublic(row);
     }
   );
 
@@ -356,7 +407,7 @@ export function registerCrimeRoutes(app: App, deps: AppDeps): void {
     '/api/v1/crime/receipts/lookup',
     { config: { access: { kind: 'public' } }, schema: { body: z.object({ secret: secretField }).strict() } },
     async (req) => {
-      await moduleRateLimit(pools.crime, 'crime', `crime-rec:${sha256(req.ip).toString('hex')}`, 30, 600);
+      await moduleRateLimit(pools.crime, 'crime', ipBucket(ipKey, 'crime-rec', req.ip), 30, 600);
       const r = await query<CrimePublicRow>(
         pools.crime,
         `SELECT id, reference_code, node_id, target_department, disclosure_mode, bns_chapter, bns_section,

@@ -16,12 +16,20 @@ import type { App, AppDeps } from '../http/app.js';
 import { resolveActor, staffMay } from '../http/actor.js';
 import { scrubPersonalData } from '../intake/scrub.js';
 import { safeEqual, sha256 } from '../security/crypto.js';
+import { ipBucket, ipPseudonymKey } from '../security/pseudonym.js';
 
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
 
 export function registerBridgeRoutes(app: App, deps: AppDeps): void {
   const { pools, policy } = deps;
+  // A rate-limit bucket keyed on an unkeyed hash of the client IP, stored with a
+  // window_start in the same schema as the records themselves, is a reversible
+  // log of who was here and when: the whole IPv4 space hashes in minutes. The
+  // keyed pseudonym in security/pseudonym.ts is what crypto.ts and
+  // iam/rate-limit.ts already mandate for any low-entropy identifier.
+  const ipKey = ipPseudonymKey(deps.ring);
+
 
   app.get(
     '/api/v1/bridge/channels',
@@ -66,7 +74,7 @@ export function registerBridgeRoutes(app: App, deps: AppDeps): void {
     async (req, reply) => {
       const b = req.body;
       if (!b.consentConfirmed) throw new AppError('NP-BRIDGE-0004', {});
-      await moduleRateLimit(pools.bridge, 'bridge', `bridge-pack:${req.ip}`, 60, 3600);
+      await moduleRateLimit(pools.bridge, 'bridge', ipBucket(ipKey, 'bridge-pack', req.ip), 60, 3600);
       const actor = await resolveActor(req, deps);
 
       const gRes = await query<{

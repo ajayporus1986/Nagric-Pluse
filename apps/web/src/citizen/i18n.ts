@@ -65,6 +65,7 @@ const en = {
   // Track
   trackByRef: 'Reference number',
   trackByReceipt: 'Secret receipt',
+  trackRefNeedsReceipt: 'Both are needed. The reference number is a visible series, so the secret receipt is what proves the report is yours.',
   trackGo: 'Check status',
   // Status
   status: 'Status',
@@ -596,6 +597,7 @@ const hi: Dict = {
   fileAnother: 'एक और शिकायत दर्ज करें',
   trackByRef: 'संदर्भ संख्या',
   trackByReceipt: 'गुप्त रसीद',
+  trackRefNeedsReceipt: 'दोनों आवश्यक हैं। संदर्भ संख्या एक क्रमवार श्रृंखला है, इसलिए गुप्त रसीद ही सिद्ध करती है कि रिपोर्ट आपकी है।',
   trackGo: 'स्थिति देखें',
   status: 'स्थिति',
   filedOn: 'दर्ज',

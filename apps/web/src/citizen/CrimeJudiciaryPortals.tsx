@@ -128,9 +128,14 @@ export function CrimeBnsPortal({
 
   const runTrack = useAction(async (e: FormEvent) => {
     e.preventDefault();
+    // The reference code alone no longer opens a report: the receipt proves it
+    // is yours. Reference codes are a visible sequence, so the code on its own
+    // let anyone walk the corpus.
     const c =
       trackMode === 'ref'
-        ? await get<CrimeReportView>(`/api/v1/crime/reports/lookup?referenceCode=${encodeURIComponent(trackRef.trim())}`)
+        ? await get<CrimeReportView>(
+            `/api/v1/crime/reports/lookup?referenceCode=${encodeURIComponent(trackRef.trim())}&secret=${encodeURIComponent(trackSecret.trim())}`
+          )
         : await post<CrimeReportView>('/api/v1/crime/receipts/lookup', { secret: trackSecret.trim() });
     setTracked(c);
   });
@@ -140,7 +145,9 @@ export function CrimeBnsPortal({
     if (!tracked || !trackSecret.trim()) return;
     await post(`/api/v1/crime/reports/${tracked.id}/follow-up`, { secret: trackSecret.trim(), tip: followUpTip.trim() });
     setFollowUpTip('');
-    const updated = await get<CrimeReportView>(`/api/v1/crime/reports/lookup?referenceCode=${encodeURIComponent(tracked.referenceCode)}`);
+    const updated = await get<CrimeReportView>(
+      `/api/v1/crime/reports/lookup?referenceCode=${encodeURIComponent(tracked.referenceCode)}&secret=${encodeURIComponent(trackSecret.trim())}`
+    );
     setTracked(updated);
   });
 
@@ -315,10 +322,17 @@ export function CrimeBnsPortal({
           </div>
           <form onSubmit={(e) => void runTrack.run(e)}>
             {trackMode === 'ref' ? (
-              <label className="c-field">
-                <span>{t('trackByRef')}</span>
-                <input className="c-input" placeholder="BNS-D144-000001" value={trackRef} onChange={(e) => setTrackRef(e.target.value)} />
-              </label>
+              <>
+                <label className="c-field">
+                  <span>{t('trackByRef')}</span>
+                  <input className="c-input" placeholder="BNS-D144-000001" value={trackRef} onChange={(e) => setTrackRef(e.target.value)} />
+                </label>
+                <label className="c-field">
+                  <span>{t('trackByReceipt')}</span>
+                  <input className="c-input" value={trackSecret} onChange={(e) => setTrackSecret(e.target.value)} />
+                </label>
+                <p className="muted small">{t('trackRefNeedsReceipt')}</p>
+              </>
             ) : (
               <label className="c-field">
                 <span>{t('trackByReceipt')}</span>
@@ -425,6 +439,7 @@ export function JudiciaryPortal({
   const [description, setDescription] = useState('');
   const [createdReq, setCreatedReq] = useState<{ referenceCode: string; receiptSecret: string } | null>(null);
   const [trackRef, setTrackRef] = useState('');
+  const [trackSecret, setTrackSecret] = useState('');
   const [tracked, setTracked] = useState<{ referenceCode: string; requestType: string; subject: string; status: string; note: string | null } | null>(null);
 
   const fileReq = useAction(async (e: FormEvent) => {
@@ -442,13 +457,14 @@ export function JudiciaryPortal({
     });
     setCreatedReq(res);
     setTrackRef(res.referenceCode);
+    setTrackSecret(res.receiptSecret);
     dash.reload();
   });
 
   const lookupReq = useAction(async (e: FormEvent) => {
     e.preventDefault();
     const res = await get<{ referenceCode: string; requestType: string; subject: string; status: string; note: string | null }>(
-      `/api/v1/judiciary/requests/lookup?referenceCode=${encodeURIComponent(trackRef.trim())}`
+      `/api/v1/judiciary/requests/lookup?referenceCode=${encodeURIComponent(trackRef.trim())}&secret=${encodeURIComponent(trackSecret.trim())}`
     );
     setTracked(res);
   });
@@ -574,8 +590,10 @@ export function JudiciaryPortal({
             <h4>{t('judTrackTitle')}</h4>
             <div className="c-inline-form">
               <input className="c-input" placeholder="JUD-D144-000001" value={trackRef} onChange={(e) => setTrackRef(e.target.value)} />
+              <input className="c-input" aria-label={t('trackByReceipt')} placeholder={t('trackByReceipt')} value={trackSecret} onChange={(e) => setTrackSecret(e.target.value)} />
               <button type="submit" className="secondary" disabled={lookupReq.busy}>{t('trackGo')}</button>
             </div>
+            <p className="muted small">{t('trackRefNeedsReceipt')}</p>
             <ErrorBox error={lookupReq.error} />
             {tracked && (
               <div className="c-subbox">
