@@ -379,7 +379,9 @@ export function registerGovRoutes(app: App, deps: AppDeps): void {
       if (!co.rows[0]) throw new AppError('NP-GOV-0001', { councilId: req.params.id });
       const ins = await withTx(pools.gov, async (c) => {
         const r = await c.query<{ id: string }>(
-          'INSERT INTO gov.meetings (council_id, held_at, agenda, minutes_text, published_at) VALUES ($1,$2,$3,$4, CASE WHEN $4 IS NULL THEN NULL ELSE now() END) RETURNING id',
+          // $4 is cast explicitly: it appears both as a value and inside a CASE,
+          // so with a NULL minutes_text PostgreSQL cannot infer its type (42P08).
+          'INSERT INTO gov.meetings (council_id, held_at, agenda, minutes_text, published_at) VALUES ($1,$2,$3,$4::text, CASE WHEN $4::text IS NULL THEN NULL ELSE now() END) RETURNING id',
           [req.params.id, req.body.heldAt, req.body.agenda, req.body.minutesText ?? null]
         );
         await writeAudit(c, 'gov', {
