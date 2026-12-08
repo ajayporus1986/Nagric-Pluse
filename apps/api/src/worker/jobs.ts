@@ -23,6 +23,12 @@
  *   sweepExpiredPolls            poll: closes OPEN polls once closes_at has passed
  *   sweepExpiredCrises           crisis: ends ACTIVE crisis activations whose active_until has passed
  *   cleanupModuleRateLimits      deletes stale >1d rate-limit windows across Phase 1–10 module schemas
+ *
+ * Workflow end states (docs/workflow-state-machines.md):
+ *   sweepStaleConnectorRuns         integ: RUNNING runs that never reported back -> FAILED
+ *   sweepStaleMediaUploads          media: PENDING objects past their upload deadline -> REJECTED
+ *   sweepCaseTransfers              case: INITIATED transfers -> COMPLETED / FAILED from the envelope's state
+ *   sweepUndeliverableNotifications notify: QUEUED rows that can never be dispatched -> FAILED
  */
 import type { KeyObject } from 'node:crypto';
 import type pg from 'pg';
@@ -31,6 +37,7 @@ import { signCheckpoint } from '../audit/checkpoint.js';
 import { runAggregationWindow } from '../agg/routes.js';
 import { decryptEnvelopePayload } from '../mover/envelope.js';
 import type { KeyRing } from '../security/crypto.js';
+import { MAX_ESCALATION_LEVEL } from '../case/workflow.js';
 
 /** Advisory lock keys (arbitrary constants, one per job). */
 const LOCK = {
@@ -39,7 +46,8 @@ const LOCK = {
   accRollupProcess: 7_310_008, accRollupPerson: 7_310_009, accAlerts: 7_310_010, accPush: 7_310_011,
   aggRollup: 7_310_012, moverDeliver: 7_310_013, bridgeSweep: 7_310_014, caseloadAlerts: 7_310_015,
   forumQuestions: 7_310_016, govExpire: 7_310_017, forumPromises: 7_310_018, worksExpire: 7_310_019,
-  pollClose: 7_310_020, crisisExpire: 7_310_021, jitExpire: 7_310_022, retentionSweep: 7_310_023
+  pollClose: 7_310_020, crisisExpire: 7_310_021, jitExpire: 7_310_022, retentionSweep: 7_310_023,
+  integRunSweep: 7_310_024, mediaUploadSweep: 7_310_025, caseTransferSweep: 7_310_026, notifyStuckSweep: 7_310_027
 };
 
 /** Runs `fn` in a short READ COMMITTED transaction on `pool` without advisory locking. */
@@ -235,25 +243,61 @@ export async function cleanupCitizen(citizenPool: pg.Pool): Promise<{ sessions: 
 
 /**
  * Case engine: bumps escalation_level on grievances still open (NEW,
- * ACKNOWLEDGED or IN_PROGRESS) past their sla_due_at, once per tick per
- * grievance, up to `maxLevel`, and records the step in "case".sla_escalations.
- * Capped at maxLevel so a permanently-stuck case does not escalate forever;
- * a human (responder inbox, sorted by escalation_level) takes it from there.
+ * ACKNOWLEDGED or IN_PROGRESS) past their sla_due_at, **once per SLA breach
+ * step** rather than once per tick, up to MAX_ESCALATION_LEVEL, recording the
+ * step in "case".sla_escalations.
+ *
+ * The pacing comes from `"case".sla_escalations`: a grievance escalated within
+ * the last `stepHours` is skipped. Without that the row matched
+ * `sla_due_at < now()` again on the very next tick, so at the default
+ * five-minute sweep a case one second past its deadline walked from 0 to the
+ * ceiling in about a quarter of an hour -- the header of this function always
+ * claimed one escalation per breach step, and the code did one per tick.
+ *
+ * `sla_due_at` is deliberately left where it is. It is the statutory deadline:
+ * accountability's breach counters compare `resolved_at` against it, and
+ * appeal.service_rules starts the citizen's first-appeal window at it. Pushing
+ * it forward to pace escalation would quietly erase the breach and postpone
+ * the citizen's right to appeal. Only an approved extension moves it, and
+ * those are capped (MAX_SLA_EXTENSIONS).
+ *
+ * The unique constraint added in migration 0050 makes the step idempotent even
+ * if two replicas somehow run it at once, and it means an officer's manual
+ * ESCALATE and this sweep cannot both claim the same rung.
+ *
+ * At the ceiling the case stops escalating but keeps its level, so it stays at
+ * the top of the responder inbox and of /case/escalations/mine (the ladder
+ * clamps a level above its top rung to that rung); a human takes it from there.
  */
-export async function escalateOverdueCases(casePool: pg.Pool, maxLevel = 3): Promise<number> {
+export async function escalateOverdueCases(casePool: pg.Pool, maxLevel = MAX_ESCALATION_LEVEL, stepHours = 48): Promise<number> {
   const n = await exclusive(casePool, LOCK.caseEscalate, async (c) => {
     const due = await c.query<{ id: string; escalation_level: number }>(
-      `SELECT id, escalation_level FROM intake.grievances
-         WHERE status IN ('NEW','ACKNOWLEDGED','IN_PROGRESS') AND sla_due_at IS NOT NULL AND sla_due_at < now() AND sla_paused_at IS NULL AND escalation_level < $1
-         ORDER BY sla_due_at LIMIT 500`,
-      [maxLevel]
+      `SELECT g.id, g.escalation_level FROM intake.grievances g
+         WHERE g.status IN ('NEW','ACKNOWLEDGED','IN_PROGRESS')
+           AND g.sla_due_at IS NOT NULL AND g.sla_due_at < now() AND g.sla_paused_at IS NULL
+           AND g.escalation_level < $1
+           AND NOT EXISTS (
+             SELECT 1 FROM "case".sla_escalations se
+              WHERE se.grievance_id = g.id AND se.escalated_at > now() - make_interval(hours => $2::int)
+           )
+         ORDER BY g.sla_due_at LIMIT 500
+         FOR UPDATE OF g`,
+      [maxLevel, stepHours]
     );
+    let escalated = 0;
     for (const row of due.rows) {
       const toLevel = row.escalation_level + 1;
+      const step = await c.query(
+        `INSERT INTO "case".sla_escalations (grievance_id, from_level, to_level) VALUES ($1,$2,$3)
+         ON CONFLICT (grievance_id, to_level) DO NOTHING`,
+        [row.id, row.escalation_level, toLevel]
+      );
+      // Already recorded by another replica or by an officer's manual ESCALATE.
+      if (!step.rowCount) continue;
       await c.query('UPDATE intake.grievances SET escalation_level = $2, updated_at = now() WHERE id = $1', [row.id, toLevel]);
-      await c.query('INSERT INTO "case".sla_escalations (grievance_id, from_level, to_level) VALUES ($1,$2,$3)', [row.id, row.escalation_level, toLevel]);
+      escalated++;
     }
-    return due.rowCount ?? 0;
+    return escalated;
   });
   return n ?? 0;
 }
@@ -285,12 +329,19 @@ export async function sweepClosureConfirmations(casePool: pg.Pool, windowDays: n
        WHERE "case".closure_confirmations.confirmed IS NOT NULL`,
       [windowDays]
     );
+    // `g.citizen_id IS NOT NULL` is not redundant with the insert above: a
+    // window could have been opened for an anonymous filing by an earlier
+    // build of POST /case/tasks/:id/action, which did so unconditionally. This
+    // keeps the promise in the header -- an anonymous grievance is never
+    // auto-closed, because there was never anyone to ask.
     const due = await c.query<{ grievance_id: string }>(
       `SELECT cc.grievance_id FROM "case".closure_confirmations cc
          JOIN intake.grievances g ON g.id = cc.grievance_id
-         WHERE cc.confirmed IS NULL AND cc.window_expires_at < now() AND g.status = 'RESOLVED'
+         WHERE cc.confirmed IS NULL AND cc.window_expires_at < now()
+           AND g.status = 'RESOLVED' AND g.citizen_id IS NOT NULL
          FOR UPDATE OF g, cc`
     );
+    let autoClosed = 0;
     for (const row of due.rows) {
       const u = await c.query(`UPDATE intake.grievances SET status = 'CLOSED', updated_at = now() WHERE id = $1 AND status = 'RESOLVED'`, [row.grievance_id]);
       if (!u.rowCount) continue;
@@ -298,8 +349,12 @@ export async function sweepClosureConfirmations(casePool: pg.Pool, windowDays: n
         row.grievance_id, 'Auto-closed: no citizen response within the confirmation window'
       ]);
       await c.query(`UPDATE "case".closure_confirmations SET confirmed = true, confirmed_at = now(), auto_closed = true WHERE grievance_id = $1 AND confirmed IS NULL`, [row.grievance_id]);
+      // The responder inbox reads task_states, so it has to follow the
+      // grievance into its terminal state rather than sit on REVIEWED.
+      await c.query(`UPDATE "case".task_states SET workflow_state = 'CLOSED', last_action_at = now() WHERE grievance_id = $1 AND workflow_state <> 'CLOSED'`, [row.grievance_id]);
+      autoClosed++;
     }
-    return { opened: opened.rowCount ?? 0, autoClosed: due.rowCount ?? 0 };
+    return { opened: opened.rowCount ?? 0, autoClosed };
   });
   return r ?? { opened: 0, autoClosed: 0 };
 }
@@ -1036,6 +1091,146 @@ export async function sweepDueRetentionItems(consentPool: pg.Pool): Promise<numb
           SET disposal_status = 'REVIEW_DUE'
         WHERE shredded_at IS NULL AND legal_hold = false AND disposal_status = 'ACTIVE' AND due_at <= now()
        RETURNING id`
+    );
+    return r.rowCount ?? 0;
+  });
+  return n ?? 0;
+}
+
+// ---------------------------------------------------------------------------
+// Workflow end states (see docs/workflow-state-machines.md).
+//
+// Each sweep below exists because a record in that module had no path to any
+// terminal state: the row was written in its starting state and the step that
+// would have finished it was only ever taken on the happy path, by a process
+// that can crash, or by a party who may never answer.
+// ---------------------------------------------------------------------------
+
+/**
+ * Integrations: a connector run is inserted RUNNING and updated to
+ * OK/PARTIAL/FAILED when it finishes, so a worker that died mid-run (or lost
+ * the database between the fetch and the final UPDATE) left the row RUNNING
+ * for ever. Anything still RUNNING past `maxMinutes` is recorded as FAILED
+ * with NP-FLOW-0006, which is what it is: a run that never reported back.
+ */
+export async function sweepStaleConnectorRuns(integPool: pg.Pool, maxMinutes = 120): Promise<number> {
+  const n = await exclusive(integPool, LOCK.integRunSweep, async (c) => {
+    const r = await c.query<{ id: string; connector: string }>(
+      `UPDATE integ.runs
+          SET status = 'FAILED', finished_at = now(), error_code = 'NP-FLOW-0006',
+              error_detail = coalesce(error_detail, 'Run never reported a terminal status; marked failed by the lifecycle sweep.')
+        WHERE status = 'RUNNING' AND started_at < now() - make_interval(mins => $1::int)
+       RETURNING id, connector`,
+      [maxMinutes]
+    );
+    for (const row of r.rows) {
+      await c.query(
+        `INSERT INTO integ.audit_outbox (action, target_type, target_id, detail)
+         VALUES ('integ.run.abandoned', 'integ_run', $1, $2)`,
+        [String(row.id), { connector: row.connector, maxMinutes }]
+      );
+    }
+    return r.rowCount ?? 0;
+  });
+  return n ?? 0;
+}
+
+/**
+ * Evidence and media: an object is created PENDING with a one-time upload
+ * link, and PENDING -> READY happens in the upload transaction. An upload that
+ * never arrived left the row PENDING with nothing to move it, so the file
+ * tracker and the retention schedule both had a record with no end. Past its
+ * upload deadline the object becomes REJECTED, which is terminal and is what
+ * the citizen's own view already knows how to show.
+ *
+ * ('UPLOADED' is in the CHECK constraint but no code path writes it; the
+ * upload is one transaction. It is left unused rather than invented.)
+ */
+export async function sweepStaleMediaUploads(mediaPool: pg.Pool): Promise<number> {
+  const n = await exclusive(mediaPool, LOCK.mediaUploadSweep, async (c) => {
+    const r = await c.query<{ id: string; owner_kind: string }>(
+      `UPDATE media.objects
+          SET status = 'REJECTED', reject_reason = 'Upload window lapsed before the file arrived'
+        WHERE status = 'PENDING'
+          AND coalesce(upload_deadline_at, created_at + interval '24 hours') < now()
+       RETURNING id, owner_kind`
+    );
+    for (const row of r.rows) {
+      await c.query(
+        `INSERT INTO media.audit_outbox (action, target_type, target_id, detail)
+         VALUES ('media.upload.expired', 'media_object', $1, $2)`,
+        [row.id, { ownerKind: row.owner_kind }]
+      );
+    }
+    return r.rowCount ?? 0;
+  });
+  return n ?? 0;
+}
+
+/**
+ * Case engine: a cross-pod transfer wrote `"case".transfers` with state
+ * INITIATED and nothing ever advanced it, so every transfer ever made is still
+ * "in flight" on the record even once its envelope was delivered or dead
+ * lettered days earlier.
+ *
+ * The case engine reads the state of its own envelope through the column-level
+ * SELECT grant added in migration 0050 and writes only its own schema; the
+ * mover module's own terminal states (`mover.outbound`, `mover.sagas`) are
+ * mover's concern, not this job's.
+ */
+export async function sweepCaseTransfers(casePool: pg.Pool): Promise<{ completed: number; failed: number }> {
+  const r = await exclusive(casePool, LOCK.caseTransferSweep, async (c) => {
+    const rows = await c.query<{ id: string; grievance_id: string; node_id: string; state: string; env_state: string; last_error_code: string | null }>(
+      `SELECT t.id, t.grievance_id, t.from_node_id AS node_id, t.state, o.state AS env_state, o.last_error_code
+         FROM "case".transfers t JOIN mover.outbound o ON o.id = t.envelope_id
+        WHERE t.state IN ('INITIATED','SENT') AND o.state IN ('ACKED','DEAD_LETTER')
+        ORDER BY t.created_at
+        LIMIT 200
+        FOR UPDATE OF t`
+    );
+    let completed = 0;
+    let failed = 0;
+    for (const row of rows.rows) {
+      const next = row.env_state === 'ACKED' ? 'COMPLETED' : 'FAILED';
+      const upd = await c.query(
+        `UPDATE "case".transfers SET state = $2, completed_at = now() WHERE id = $1 AND state IN ('INITIATED','SENT')`,
+        [row.id, next]
+      );
+      if (!upd.rowCount) continue;
+      await c.query(
+        `INSERT INTO "case".audit_outbox (action, scope_path, target_type, target_id, detail)
+         VALUES ($1, (SELECT path::text FROM platform.scope_nodes WHERE id = $3), 'case_transfer', $2, $4)`,
+        [
+          next === 'COMPLETED' ? 'case.transfer.completed' : 'case.transfer.failed',
+          row.id, row.node_id,
+          { grievanceId: row.grievance_id, envelopeState: row.env_state, errorCode: row.last_error_code }
+        ]
+      );
+      if (next === 'COMPLETED') completed++; else failed++;
+    }
+    return { completed, failed };
+  });
+  return r ?? { completed: 0, failed: 0 };
+}
+
+/**
+ * Notifications: QUEUED -> SENT / FAILED / SUPPRESSED always terminates on a
+ * healthy install (the recipient row cannot disappear -- notify.outbox has a
+ * foreign key to citizen.citizens). It does not terminate when dispatch is not
+ * running at all, or when a deferral keeps re-arming: a row deferred past quiet
+ * hours, then past the one-per-day rule, then deferred again, can stay QUEUED
+ * indefinitely with nothing recording that the citizen was never told.
+ *
+ * Past `maxDays` the row is recorded as FAILED, which the operator console
+ * already surfaces, instead of sitting invisible in the queue for ever.
+ */
+export async function sweepUndeliverableNotifications(notifyPool: pg.Pool, maxDays = 30): Promise<number> {
+  const n = await exclusive(notifyPool, LOCK.notifyStuckSweep, async (c) => {
+    const r = await c.query(
+      `UPDATE notify.outbox
+          SET status = 'FAILED', reason = 'NP-FLOW-0006 never dispatched within the retention window'
+        WHERE status = 'QUEUED' AND created_at < now() - make_interval(days => $1::int)`,
+      [maxDays]
     );
     return r.rowCount ?? 0;
   });
