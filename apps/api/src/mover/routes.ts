@@ -16,6 +16,8 @@ import { writeAudit } from '../audit/outbox.js';
 import { moduleRateLimit } from '../db/module-rate-limit.js';
 import type { App, AppDeps } from '../http/app.js';
 import { authOf, rolesOf } from '../http/app.js';
+import { ipBucket, ipPseudonymKey } from '../security/pseudonym.js';
+import { callerScope } from '../http/scope.js';
 import { encryptEnvelope, verifyEnvelopeSignature } from './envelope.js';
 import { keyIdOf } from '../audit/checkpoint.js';
 
@@ -23,6 +25,18 @@ const uuidParam = z.object({ id: z.string().uuid() }).strict();
 
 export function registerMoverRoutes(app: App, deps: AppDeps): void {
   const { pools, policy, cfg, ring } = deps;
+  // A rate-limit bucket keyed on an unkeyed hash of the client IP, stored with a
+  // window_start in the same schema as the records themselves, is a reversible
+  // log of who was here and when: the whole IPv4 space hashes in minutes. The
+  // keyed pseudonym in security/pseudonym.ts is what crypto.ts and
+  // iam/rate-limit.ts already mandate for any low-entropy identifier.
+  const ipKey = ipPseudonymKey(deps.ring);
+
+
+  // Scope note: `mover.outbound` and `mover.dead_letters` are pod-wide
+  // federation records with no `node_id`, so there is no record scope to check
+  // and `callerScope` is the honest answer. It is used here only to make the
+  // node deterministic; the real gate is the mover feature grant.
   const allowedHosts = cfg.FEDERATION_ALLOWED_HOSTS.split(',').map((h) => h.trim()).filter(Boolean);
 
   async function signingKey() {
@@ -39,7 +53,7 @@ export function registerMoverRoutes(app: App, deps: AppDeps): void {
   app.post(
     '/api/v1/mover/movements',
     {
-      config: { access: { kind: 'feature', feature: 'mover.movements', action: 'create', node: (req) => req.auth?.assignments[0]?.nodeId ?? policy.rootId() } },
+      config: { access: { kind: 'feature', feature: 'mover.movements', action: 'create', node: (req) => callerScope(policy, req) } },
       schema: {
         body: z.object({
           contractId: z.enum(['M2', 'M3', 'M4', 'M5', 'M6', 'M7', 'M8', 'M9', 'M10']),
@@ -96,7 +110,7 @@ export function registerMoverRoutes(app: App, deps: AppDeps): void {
   app.get(
     '/api/v1/mover/movements/:id',
     {
-      config: { access: { kind: 'feature', feature: 'mover.movements', action: 'view', node: (req) => req.auth?.assignments[0]?.nodeId ?? policy.rootId() } },
+      config: { access: { kind: 'feature', feature: 'mover.movements', action: 'view', node: (req) => callerScope(policy, req) } },
       schema: { params: uuidParam }
     },
     async (req) => {
@@ -123,7 +137,7 @@ export function registerMoverRoutes(app: App, deps: AppDeps): void {
 
   app.get(
     '/api/v1/mover/dead-letters',
-    { config: { access: { kind: 'feature', feature: 'mover.dead_letters', action: 'view', node: (req) => (req.query as { nodeId?: string }).nodeId ?? req.auth?.assignments[0]?.nodeId ?? policy.rootId() } } },
+    { config: { access: { kind: 'feature', feature: 'mover.dead_letters', action: 'view', node: (req) => (req.query as { nodeId?: string }).nodeId ?? callerScope(policy, req) } } },
     async () => {
       const r = await query<{
         id: string; outbound_id: string | null; contract_id: string; failure_class: string; error_code: string; detail: string | null;
@@ -141,7 +155,7 @@ export function registerMoverRoutes(app: App, deps: AppDeps): void {
   app.post(
     '/api/v1/mover/dead-letters/:id/replay',
     {
-      config: { access: { kind: 'feature', feature: 'mover.dead_letters', action: 'approve', node: (req) => req.auth?.assignments[0]?.nodeId ?? policy.rootId() } },
+      config: { access: { kind: 'feature', feature: 'mover.dead_letters', action: 'approve', node: (req) => callerScope(policy, req) } },
       schema: { params: uuidParam }
     },
     async (req) => {
@@ -201,7 +215,7 @@ export function registerMoverRoutes(app: App, deps: AppDeps): void {
       }
     },
     async (req) => {
-      await moduleRateLimit(pools.mover, 'mover', `mover-in:${req.ip}`, 300, 60);
+      await moduleRateLimit(pools.mover, 'mover', ipBucket(ipKey, 'mover-in', req.ip), 300, 60);
       const b = req.body;
       if (new Date(b.expiresAt).getTime() <= Date.now()) throw new AppError('NP-MOVER-0002', { reason: 'expired' });
       const computed = createHash('sha256').update(JSON.stringify(b.payload), 'utf8').digest();

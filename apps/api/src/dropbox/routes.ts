@@ -15,13 +15,30 @@ import { moduleRateLimit } from '../db/module-rate-limit.js';
 import { actorHasRole, resolveActor } from '../http/actor.js';
 import type { App, AppDeps } from '../http/app.js';
 import { authOf, rolesOf } from '../http/app.js';
+import { callerScope } from '../http/scope.js';
 import { decryptField, encryptField, randomToken, sha256 } from '../security/crypto.js';
+import { ipBucket, ipPseudonymKey } from '../security/pseudonym.js';
 
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
 const secretField = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 
 export function registerDropboxRoutes(app: App, deps: AppDeps): void {
   const { pools, policy, ring } = deps;
+  // A rate-limit bucket keyed on an unkeyed hash of the client IP, stored with a
+  // window_start in the same schema as the records themselves, is a reversible
+  // log of who was here and when: the whole IPv4 space hashes in minutes. The
+  // keyed pseudonym in security/pseudonym.ts is what crypto.ts and
+  // iam/rate-limit.ts already mandate for any low-entropy identifier.
+  const ipKey = ipPseudonymKey(deps.ring);
+
+
+  // Scope note: the cell routes below use `callerScope`, not a record scope, on
+  // purpose. `dropbox.reports` carries a `scope_level` ('DISTRICT' | 'STATE' |
+  // 'NATIONAL') and no `node_id`: the cell is pod-wide and deliberately
+  // isolated from district staff, so there is no per-record area to authorise
+  // against. What gates these routes is the WHISTLE_REVIEWER role grant. The
+  // change here is only that the node checked is now deterministic instead of
+  // whichever assignment the session's UNION happened to return first.
 
   app.post(
     '/api/v1/dropbox/reports',
@@ -36,7 +53,7 @@ export function registerDropboxRoutes(app: App, deps: AppDeps): void {
       }
     },
     async (req, reply) => {
-      await moduleRateLimit(pools.dropbox, 'dropbox', `drop-in:${sha256(req.ip).toString('hex')}`, 20, 3600);
+      await moduleRateLimit(pools.dropbox, 'dropbox', ipBucket(ipKey, 'drop-in', req.ip), 20, 3600);
       const secret = randomToken();
       const receiptHash = sha256(secret);
       const id = await withTx(pools.dropbox, async (c) => {
@@ -64,7 +81,7 @@ export function registerDropboxRoutes(app: App, deps: AppDeps): void {
       schema: { body: z.object({ receiptSecret: secretField }).strict() }
     },
     async (req) => {
-      await moduleRateLimit(pools.dropbox, 'dropbox', `drop-read:${sha256(req.ip).toString('hex')}`, 60, 3600);
+      await moduleRateLimit(pools.dropbox, 'dropbox', ipBucket(ipKey, 'drop-read', req.ip), 60, 3600);
       const r = await query<{ id: string; category: string; scope_level: string; state: string; body_enc: string; created_at: string }>(
         pools.dropbox,
         'SELECT id, category, scope_level, state, body_enc, created_at FROM dropbox.reports WHERE receipt_hash = $1',
@@ -100,7 +117,7 @@ export function registerDropboxRoutes(app: App, deps: AppDeps): void {
       }
     },
     async (req, reply) => {
-      await moduleRateLimit(pools.dropbox, 'dropbox', `drop-msg:${sha256(req.ip).toString('hex')}`, 60, 3600);
+      await moduleRateLimit(pools.dropbox, 'dropbox', ipBucket(ipKey, 'drop-msg', req.ip), 60, 3600);
       const b = req.body;
       let resolvedRepId = b.reportId ?? '';
       let senderKind: 'REPORTER' | 'CELL' = 'REPORTER';
@@ -139,7 +156,7 @@ export function registerDropboxRoutes(app: App, deps: AppDeps): void {
 
   app.get(
     '/api/v1/dropbox/cell/reports',
-    { config: { access: { kind: 'feature', feature: 'dropbox.reports', action: 'view', node: (req) => req.auth?.assignments[0]?.nodeId ?? policy.rootId() } } },
+    { config: { access: { kind: 'feature', feature: 'dropbox.reports', action: 'view', node: (req) => callerScope(policy, req) } } },
     async () => {
       const r = await query<{ id: string; category: string; scope_level: string; body_enc: string; state: string; created_at: string }>(
         pools.dropbox,
@@ -157,7 +174,7 @@ export function registerDropboxRoutes(app: App, deps: AppDeps): void {
   app.patch(
     '/api/v1/dropbox/cell/reports/:id',
     {
-      config: { access: { kind: 'feature', feature: 'dropbox.reports', action: 'update', node: (req) => req.auth?.assignments[0]?.nodeId ?? policy.rootId() } },
+      config: { access: { kind: 'feature', feature: 'dropbox.reports', action: 'update', node: (req) => callerScope(policy, req) } },
       schema: { params: uuidParam, body: z.object({ state: z.enum(['NEW', 'UNDER_REVIEW', 'ESCALATED_EXTERNAL', 'CLOSED']) }).strict() }
     },
     async (req) => {

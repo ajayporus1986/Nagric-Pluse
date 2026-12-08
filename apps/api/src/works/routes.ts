@@ -22,6 +22,7 @@ import { query, withTx } from '../db/pools.js';
 import { writeAudit } from '../audit/outbox.js';
 import type { App, AppDeps } from '../http/app.js';
 import { authOf, rolesOf } from '../http/app.js';
+import { recordScope } from '../http/scope.js';
 import { citizenLookupKey, encryptField, lookupHash } from '../security/crypto.js';
 
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
@@ -71,6 +72,28 @@ export function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: 
 
 export function registerWorksRoutes(app: App, deps: AppDeps): void {
   const { pools, policy, ring, cfg } = deps;
+
+  /**
+   * The area a contractor belongs to, for `config.access.node`. Sanctions are
+   * authorised against the CONTRACTOR's area, never the caller's own — a
+   * debarment proposed or approved from outside that area is exactly the
+   * cross-scope write this guard exists to refuse.
+   */
+  async function nodeOfContractor(contractorId: string): Promise<string | null> {
+    const r = await query<{ primary_node_id: string | null }>(
+      pools.works, 'SELECT primary_node_id FROM works.contractors WHERE id = $1', [contractorId]
+    );
+    return r.rows[0]?.primary_node_id ?? null;
+  }
+  /** The contractor area behind a proposed debarment. */
+  async function nodeOfDebarment(debarmentId: string): Promise<string | null> {
+    const r = await query<{ contractor_id: string }>(
+      pools.works, 'SELECT contractor_id FROM works.debarments WHERE id = $1', [debarmentId]
+    );
+    const cid = r.rows[0]?.contractor_id;
+    return cid ? nodeOfContractor(cid) : null;
+  }
+  const contractorParamScope = recordScope(policy, (req) => nodeOfContractor((req.params as { id: string }).id));
   const hmacKey = citizenLookupKey(cfg.CITIZEN_LOOKUP_KEY, ring);
 
   async function contractNode(contractId: string): Promise<string> {
@@ -549,7 +572,7 @@ export function registerWorksRoutes(app: App, deps: AppDeps): void {
   app.post(
     '/api/v1/works/contractors/:id/debar',
     {
-      config: { access: { kind: 'feature', feature: 'works.sanctions', action: 'create', node: (req) => req.auth?.assignments[0]?.nodeId ?? policy.rootId() } },
+      config: { access: { kind: 'feature', feature: 'works.sanctions', action: 'create', node: contractorParamScope } },
       schema: { params: uuidParam, body: z.object({ orderRef: z.string().min(2).max(120), effectiveTo: z.string().date() }).strict() }
     },
     async (req, reply) => {
@@ -575,7 +598,7 @@ export function registerWorksRoutes(app: App, deps: AppDeps): void {
   app.post(
     '/api/v1/works/debarments/:id/approve',
     {
-      config: { access: { kind: 'feature', feature: 'works.sanctions', action: 'approve', node: (req) => req.auth?.assignments[0]?.nodeId ?? policy.rootId() } },
+      config: { access: { kind: 'feature', feature: 'works.sanctions', action: 'approve', node: recordScope(policy, (req) => nodeOfDebarment((req.params as { id: string }).id)) } },
       schema: { params: uuidParam }
     },
     async (req) => {
@@ -600,7 +623,7 @@ export function registerWorksRoutes(app: App, deps: AppDeps): void {
   app.post(
     '/api/v1/works/contractors/:id/replies',
     {
-      config: { access: { kind: 'feature', feature: 'works.contracts', action: 'update', node: (req) => req.auth?.assignments[0]?.nodeId ?? policy.rootId() } },
+      config: { access: { kind: 'feature', feature: 'works.contracts', action: 'update', node: contractorParamScope } },
       schema: { params: uuidParam, body: z.object({ subjectKind: z.string().min(2).max(60), subjectId: z.string().uuid(), body: z.string().min(3).max(4000) }).strict() }
     },
     async (req, reply) => {

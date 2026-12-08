@@ -11,14 +11,20 @@ import { query, withTx } from '../db/pools.js';
 import { writeAudit } from '../audit/outbox.js';
 import type { App, AppDeps } from '../http/app.js';
 import { authOf, rolesOf } from '../http/app.js';
+import { callerScope } from '../http/scope.js';
 
 export function registerLearnRoutes(app: App, deps: AppDeps): void {
   const { pools, policy } = deps;
 
+  // Scope note: courses are global and every completion row is keyed on the
+  // caller's own user id, so no route here reaches another area's data and
+  // `callerScope` is correct. It replaces `assignments[0]` only to stop the
+  // checked node varying per request.
+
   app.get(
     '/api/v1/learn/courses',
     {
-      config: { access: { kind: 'feature', feature: 'learn.courses', action: 'view', node: (req) => req.auth?.assignments[0]?.nodeId ?? policy.rootId() } },
+      config: { access: { kind: 'feature', feature: 'learn.courses', action: 'view', node: (req) => callerScope(policy, req) } },
       schema: { querystring: z.object({ role: z.string().max(60).optional() }).strict() }
     },
     async (req) => {
@@ -53,7 +59,7 @@ export function registerLearnRoutes(app: App, deps: AppDeps): void {
   app.post(
     '/api/v1/learn/courses/:code/submit',
     {
-      config: { access: { kind: 'feature', feature: 'learn.courses', action: 'create', node: (req) => req.auth?.assignments[0]?.nodeId ?? policy.rootId() } },
+      config: { access: { kind: 'feature', feature: 'learn.courses', action: 'create', node: (req) => callerScope(policy, req) } },
       schema: {
         params: z.object({ code: z.string().regex(/^[A-Z0-9_]{3,60}$/) }).strict(),
         body: z.object({ answers: z.array(z.number().int().min(0).max(20)).max(50) }).strict()
@@ -100,7 +106,7 @@ export function registerLearnRoutes(app: App, deps: AppDeps): void {
 
   app.get(
     '/api/v1/learn/my-completions',
-    { config: { access: { kind: 'feature', feature: 'learn.courses', action: 'view', node: (req) => req.auth?.assignments[0]?.nodeId ?? policy.rootId() } } },
+    { config: { access: { kind: 'feature', feature: 'learn.courses', action: 'view', node: (req) => callerScope(policy, req) } } },
     async (req) => {
       const auth = authOf(req);
       const r = await query<{ code: string; role: string; title_en: string; title_hi: string; score: number; passed: boolean; completed_at: string }>(

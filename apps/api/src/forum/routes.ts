@@ -31,14 +31,34 @@ import { scrubPersonalData } from '../intake/scrub.js';
 import { actorHasRole, resolveActor } from '../http/actor.js';
 import type { App, AppDeps } from '../http/app.js';
 import { authOf, rolesOf } from '../http/app.js';
+import { recordScope } from '../http/scope.js';
 import { activeMccRestriction } from '../mcc/routes.js';
 import { sha256 } from '../security/crypto.js';
+import { anonRef, ipBucket, ipPseudonymKey } from '../security/pseudonym.js';
 
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
 
 export function registerForumRoutes(app: App, deps: AppDeps): void {
   const { pools, policy } = deps;
+  // A rate-limit bucket keyed on an unkeyed hash of the client IP, stored with a
+  // window_start in the same schema as the records themselves, is a reversible
+  // log of who was here and when: the whole IPv4 space hashes in minutes. The
+  // keyed pseudonym in security/pseudonym.ts is what crypto.ts and
+  // iam/rate-limit.ts already mandate for any low-entropy identifier.
+  const ipKey = ipPseudonymKey(deps.ring);
+
+
+  /** The area a Jan Sunwai request was raised in; hearings are scheduled there, not where the officer happens to sit. */
+  async function nodeOfHearingRequest(id: string): Promise<string | null> {
+    const r = await query<{ node_id: string }>(pools.forum, 'SELECT node_id FROM forum.hearing_requests WHERE id = $1', [id]);
+    return r.rows[0]?.node_id ?? null;
+  }
+  /** The area a scheduled hearing belongs to. */
+  async function nodeOfHearing(id: string): Promise<string | null> {
+    const r = await query<{ node_id: string }>(pools.forum, 'SELECT node_id FROM forum.hearings WHERE id = $1', [id]);
+    return r.rows[0]?.node_id ?? null;
+  }
 
   async function questionNode(questionId: string): Promise<string> {
     const r = await query<{ node_id: string }>(pools.forum, 'SELECT node_id FROM forum.formal_questions WHERE id = $1', [questionId]);
@@ -145,7 +165,7 @@ export function registerForumRoutes(app: App, deps: AppDeps): void {
     async (req, reply) => {
       const actor = await resolveActor(req, deps);
       if (actor.kind === 'NONE') throw new AppError('NP-AUTH-0001', {});
-      await moduleRateLimit(pools.forum, 'forum', `forum-th:${req.ip}`, 30, 3600);
+      await moduleRateLimit(pools.forum, 'forum', ipBucket(ipKey, 'forum-th', req.ip), 30, 3600);
       policy.node(req.body.nodeId);
       const authorRef = actor.kind === 'CITIZEN' ? `cit:${actor.citizen.citizenId}` : `staff:${actor.auth.userId}`;
       const scrubbedTitle = scrubPersonalData(req.body.title).scrubbed;
@@ -183,7 +203,7 @@ export function registerForumRoutes(app: App, deps: AppDeps): void {
     async (req, reply) => {
       const actor = await resolveActor(req, deps);
       if (actor.kind === 'NONE') throw new AppError('NP-AUTH-0001', {});
-      await moduleRateLimit(pools.forum, 'forum', `forum-post:${req.ip}`, 60, 3600);
+      await moduleRateLimit(pools.forum, 'forum', ipBucket(ipKey, 'forum-post', req.ip), 60, 3600);
 
       const thRes = await query<{ id: string; node_id: string; status: string }>(pools.forum, 'SELECT id, node_id, status FROM forum.threads WHERE id = $1', [req.params.id]);
       if (!thRes.rows[0]) throw new AppError('NP-FORUM-0001', { id: req.params.id });
@@ -679,7 +699,7 @@ export function registerForumRoutes(app: App, deps: AppDeps): void {
         ? `cit:${actor.citizen.citizenId}`
         : actor.kind === 'STAFF'
           ? `staff:${actor.auth.userId}`
-          : `anon:${sha256(req.ip).toString('hex').slice(0, 24)}`;
+          : anonRef(ipKey, 'forum-hearing', req.ip);
       const windowLabel = b.preferredWindow ?? (b.requestedDate ? `${b.requestedDate} ${b.requestedTimeSlot ?? ''}`.trim() : null);
       const id = await withTx(pools.forum, async (c) => {
         const ins = await c.query<{ id: string }>(
@@ -716,7 +736,7 @@ export function registerForumRoutes(app: App, deps: AppDeps): void {
         ? `cit:${actor.citizen.citizenId}`
         : actor.kind === 'STAFF'
           ? `staff:${actor.auth.userId}`
-          : `anon:${sha256(req.ip).toString('hex').slice(0, 24)}`;
+          : anonRef(ipKey, 'forum-hearing', req.ip);
       const ex = await query(pools.forum, 'SELECT 1 FROM forum.hearing_requests WHERE id = $1', [req.params.id]);
       if (!ex.rowCount) throw new AppError('NP-FORUM-0001', { id: req.params.id });
       await query(pools.forum, 'INSERT INTO forum.hearing_request_supports (request_id, person_ref) VALUES ($1,$2) ON CONFLICT DO NOTHING', [req.params.id, ref]);
@@ -728,7 +748,7 @@ export function registerForumRoutes(app: App, deps: AppDeps): void {
   app.post(
     '/api/v1/forum/hearings/requests/:id/approve',
     {
-      config: { access: { kind: 'feature', feature: 'forum.hearings', action: 'create', node: (req) => req.auth?.assignments[0]?.nodeId ?? policy.rootId() } },
+      config: { access: { kind: 'feature', feature: 'forum.hearings', action: 'create', node: recordScope(policy, (req) => nodeOfHearingRequest((req.params as { id: string }).id)) } },
       schema: {
         params: uuidParam,
         body: z.object({
@@ -797,7 +817,7 @@ export function registerForumRoutes(app: App, deps: AppDeps): void {
   app.post(
     '/api/v1/forum/hearings/requests/:id/manage',
     {
-      config: { access: { kind: 'feature', feature: 'forum.hearings', action: 'update', node: (req) => req.auth?.assignments[0]?.nodeId ?? policy.rootId() } },
+      config: { access: { kind: 'feature', feature: 'forum.hearings', action: 'update', node: recordScope(policy, (req) => nodeOfHearingRequest((req.params as { id: string }).id)) } },
       schema: {
         params: uuidParam,
         body: z.object({
@@ -850,7 +870,7 @@ export function registerForumRoutes(app: App, deps: AppDeps): void {
   app.patch(
     '/api/v1/forum/hearings/:id/status',
     {
-      config: { access: { kind: 'feature', feature: 'forum.hearings', action: 'update', node: (req) => req.auth?.assignments[0]?.nodeId ?? policy.rootId() } },
+      config: { access: { kind: 'feature', feature: 'forum.hearings', action: 'update', node: recordScope(policy, (req) => nodeOfHearing((req.params as { id: string }).id)) } },
       schema: {
         params: uuidParam,
         body: z.object({
