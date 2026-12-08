@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@np/shared": "workspace:*",
-    "@simplewebauthn/browser": "13.1.0",
+    "@simplewebauthn/browser": "14.0.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
