@@ -545,8 +545,9 @@ export function GovCouncilPage({ nodeId, caps }: { nodeId: string; caps: Capabil
   const [mStart, setMStart] = useState('');
   const [selectedMeetingId, setSelectedMeetingId] = useState('');
   const [voteDecisionId, setVoteDecisionId] = useState('');
-  const [voteSeatGroup, setVoteSeatGroup] = useState('CITIZEN_LOT');
-  const [voteDelta, setVoteDelta] = useState('1');
+  // A correction records one named member's revised vote, not a tally delta.
+  const [voteMemberId, setVoteMemberId] = useState('');
+  const [voteNewVote, setVoteNewVote] = useState<'APPROVE' | 'REJECT' | 'ABSTAIN'>('APPROVE');
   const [voteReason, setVoteReason] = useState('');
   const [actDecisionId, setActDecisionId] = useState('');
   const [actText, setActText] = useState('');
@@ -554,9 +555,11 @@ export function GovCouncilPage({ nodeId, caps }: { nodeId: string; caps: Capabil
 
   // Central Governance Registry
   const [regCode, setRegCode] = useState('');
-  const [regCat, setRegCat] = useState('CHARTER');
+  // Must be one of gov.registry's item kinds; the server rejects anything else.
+  const [regKind, setRegKind] = useState('POLICY');
   const [regTitleEn, setRegTitleEn] = useState('');
   const [regTitleHi, setRegTitleHi] = useState('');
+  const [regSummary, setRegSummary] = useState('');
 
   const list = useAsync(
     () => get<{ councils: { id: string; level: string; nodeId: string; status: string; interim: boolean }[] }>(`/api/v1/gov/councils?nodeId=${encodeURIComponent(nodeId)}`, locale),
@@ -605,7 +608,13 @@ export function GovCouncilPage({ nodeId, caps }: { nodeId: string; caps: Capabil
   const scheduleMeeting = useAction(async (e: FormEvent) => {
     e.preventDefault();
     if (!activeId) return;
-    await post('/api/v1/gov/meetings', { councilId: activeId, title: mTitle.trim(), place: mPlace.trim(), scheduledAt: new Date(mStart).toISOString() });
+    // gov.meetings records an agenda and the time it is held; there is no
+    // separate place column, so the place is folded into the agenda text.
+    const place = mPlace.trim();
+    await post(`/api/v1/gov/councils/${encodeURIComponent(activeId)}/meetings`, {
+      heldAt: new Date(mStart).toISOString(),
+      agenda: place ? `${mTitle.trim()} · ${place}` : mTitle.trim()
+    });
     setMTitle('');
     ops.reload();
   });
@@ -625,9 +634,9 @@ export function GovCouncilPage({ nodeId, caps }: { nodeId: string; caps: Capabil
 
   const submitVoteCorrection = useAction(async (e: FormEvent) => {
     e.preventDefault();
-    if (!voteDecisionId) return;
+    if (!voteDecisionId || !voteMemberId) return;
     await post(`/api/v1/gov/decisions/${encodeURIComponent(voteDecisionId)}/votes/correct`, {
-      seatGroup: voteSeatGroup, correctedDelta: Number(voteDelta), reason: voteReason.trim()
+      memberId: voteMemberId, newVote: voteNewVote, reason: voteReason.trim()
     });
     setVoteReason('');
     ops.reload();
@@ -637,7 +646,8 @@ export function GovCouncilPage({ nodeId, caps }: { nodeId: string; caps: Capabil
     e.preventDefault();
     if (!actDecisionId) return;
     await post(`/api/v1/gov/decisions/${encodeURIComponent(actDecisionId)}/actions`, {
-      actionText: actText.trim(), ownerLabel: actOwner.trim()
+      title: actText.trim(),
+      ...(actOwner.trim() ? { assignedOfficerName: actOwner.trim() } : {})
     });
     setActText('');
     setActOwner('');
@@ -651,10 +661,18 @@ export function GovCouncilPage({ nodeId, caps }: { nodeId: string; caps: Capabil
 
   const addRegItem = useAction(async (e: FormEvent) => {
     e.preventDefault();
-    await post('/api/v1/gov/registry', { nodeId, itemCode: regCode.trim().toUpperCase(), category: regCat, titleEn: regTitleEn.trim(), titleHi: regTitleHi.trim() });
+    await post('/api/v1/gov/registry', {
+      nodeId,
+      itemKind: regKind,
+      code: regCode.trim().toUpperCase(),
+      titleEn: regTitleEn.trim(),
+      titleHi: regTitleHi.trim(),
+      summary: regSummary.trim()
+    });
     setRegCode('');
     setRegTitleEn('');
     setRegTitleHi('');
+    setRegSummary('');
     registry.reload();
   });
 
@@ -751,12 +769,17 @@ export function GovCouncilPage({ nodeId, caps }: { nodeId: string; caps: Capabil
                     <option value="">Select Decision</option>
                     {detail.data.decisions.map((d) => <option key={d.id} value={d.id}>{d.subjectRef}</option>)}
                   </select>
-                  <select value={voteSeatGroup} onChange={(e) => setVoteSeatGroup(e.target.value)}>
-                    <option value="CITIZEN_LOT">CITIZEN_LOT</option>
-                    <option value="OFFICIAL">OFFICIAL</option>
-                    <option value="PARTY">PARTY</option>
+                  <select value={voteMemberId} onChange={(e) => setVoteMemberId(e.target.value)} required>
+                    <option value="">{L('Select Member', 'सदस्य चुनें')}</option>
+                    {detail.data.members.map((m) => (
+                      <option key={m.id} value={m.id}>{m.personKind} · {m.id.slice(0, 8)}</option>
+                    ))}
                   </select>
-                  <input type="number" value={voteDelta} onChange={(e) => setVoteDelta(e.target.value)} placeholder="+1 / -1" />
+                  <select value={voteNewVote} onChange={(e) => setVoteNewVote(e.target.value as 'APPROVE' | 'REJECT' | 'ABSTAIN')}>
+                    <option value="APPROVE">APPROVE</option>
+                    <option value="REJECT">REJECT</option>
+                    <option value="ABSTAIN">ABSTAIN</option>
+                  </select>
                   <input value={voteReason} onChange={(e) => setVoteReason(e.target.value)} placeholder="Audit correction reason" required minLength={5} />
                   <button type="submit" className="small">Log Vote Correction</button>
                 </form>
@@ -808,16 +831,16 @@ export function GovCouncilPage({ nodeId, caps }: { nodeId: string; caps: Capabil
         {canCreate && (
           <form className="row wrap" onSubmit={(e) => void addRegItem.run(e)}>
             <Field label={L('Registry Code', 'पंजी कोड')}><input value={regCode} onChange={(e) => setRegCode(e.target.value)} placeholder="CHARTER-SLA-2026" required /></Field>
-            <Field label={L('Category', 'श्रेणी')}>
-              <select value={regCat} onChange={(e) => setRegCat(e.target.value)}>
-                <option value="CHARTER">CHARTER</option>
-                <option value="BYLAW">BYLAW</option>
-                <option value="POLICY_STANDARD">POLICY_STANDARD</option>
-                <option value="QUORUM_RULE">QUORUM_RULE</option>
+            <Field label={L('Item Kind', 'मद प्रकार')}>
+              <select value={regKind} onChange={(e) => setRegKind(e.target.value)}>
+                {['POLICY', 'RULE', 'REGULATION', 'ORDER', 'CIRCULAR', 'NOTIFICATION', 'SCHEME', 'DECISION'].map((k) => (
+                  <option key={k} value={k}>{k}</option>
+                ))}
               </select>
             </Field>
-            <Field label={L('Title (EN)', 'शीर्षक (EN)')}><input value={regTitleEn} onChange={(e) => setRegTitleEn(e.target.value)} required /></Field>
-            <Field label={L('Title (HI)', 'शीर्षक (HI)')}><input value={regTitleHi} onChange={(e) => setRegTitleHi(e.target.value)} required /></Field>
+            <Field label={L('Title (EN)', 'शीर्षक (EN)')}><input value={regTitleEn} onChange={(e) => setRegTitleEn(e.target.value)} required minLength={3} /></Field>
+            <Field label={L('Title (HI)', 'शीर्षक (HI)')}><input value={regTitleHi} onChange={(e) => setRegTitleHi(e.target.value)} required minLength={3} /></Field>
+            <Field label={L('Summary', 'सारांश')}><input value={regSummary} onChange={(e) => setRegSummary(e.target.value)} required minLength={5} /></Field>
             <button type="submit" disabled={addRegItem.busy}>{L('Register Policy Item', 'पंजी प्रविष्टि जोड़ें')}</button>
           </form>
         )}

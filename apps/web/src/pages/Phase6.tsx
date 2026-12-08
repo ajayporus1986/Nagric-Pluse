@@ -935,7 +935,10 @@ export function SimulatorPage({ nodeId, caps }: { nodeId: string; caps: Capabili
   });
 
   const decideDisposal = useAction(async (id: string, decision: 'APPROVE' | 'REJECT') => {
-    await post(`/api/v1/privacy/retention/${encodeURIComponent(id)}/disposal-decide`, { decision, note: 'Dual-control DPO review' });
+    await post(`/api/v1/privacy/retention/${encodeURIComponent(id)}/disposal-decide`, {
+      approve: decision === 'APPROVE',
+      reason: 'Dual-control DPO review'
+    });
     retention.reload();
   });
 

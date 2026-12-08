@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { get, patch, post, put } from '../api';
+import { get, patch, post } from '../api';
 import { ConfirmButton, Dialog, Empty, ErrorBox, Field, Pill, useAction, useAsync } from '../components';
 import type { Capabilities } from '../types';
 
@@ -62,7 +62,7 @@ export function HierarchyConsolePage({ nodeId }: ConsoleProps) {
   const [statusNote, setStatusNote] = useState('');
 
   const treeQ = useAsync(
-    () => get<any>(`/api/v1/platform/hierarchy?nodeId=${encodeURIComponent(nodeId)}`).catch(() => ({ nodes: [] })),
+    () => get<any>(`/api/v1/platform/hierarchy/nodes?rootId=${encodeURIComponent(nodeId)}`),
     [nodeId]
   );
   const blocksQ = useAsync(
@@ -74,7 +74,7 @@ export function HierarchyConsolePage({ nodeId }: ConsoleProps) {
     [nodeId]
   );
   const modsQ = useAsync(
-    () => get<any>(`/api/v1/platform/nodes/${encodeURIComponent(nodeId)}/modules`).catch(() => ({ modules: [] })),
+    () => get<any>(`/api/v1/modules?nodeId=${encodeURIComponent(nodeId)}`),
     [nodeId]
   );
 
@@ -83,8 +83,9 @@ export function HierarchyConsolePage({ nodeId }: ConsoleProps) {
   const hierarchyNodes = safeList<any>(treeQ.data?.nodes ?? treeQ.data?.tree);
   const activeModules = useMemo(() => {
     const map = new Map<string, any>();
+    // GET /api/v1/modules returns each module keyed by `id`.
     for (const m of safeList<any>(modsQ.data?.modules ?? modsQ.data?.bindings)) {
-      map.set(m.moduleId || m.module_id, m);
+      map.set(m.id || m.moduleId || m.module_id, m);
     }
     return map;
   }, [modsQ.data]);
@@ -98,8 +99,11 @@ export function HierarchyConsolePage({ nodeId }: ConsoleProps) {
 
   const handleToggleModule = (modId: string, currentlyEnabled: boolean) =>
     act.run(async () => {
-      await put(`/api/v1/platform/nodes/${encodeURIComponent(nodeId)}/modules/${encodeURIComponent(modId)}`, {
-        enabled: !currentlyEnabled
+      await post('/api/v1/platform/lego/toggle', {
+        nodeId,
+        kind: 'MODULE_SETTING',
+        key: modId,
+        state: currentlyEnabled ? 'DISABLED' : 'ENABLED'
       });
       reloadAll();
     });
@@ -1211,19 +1215,20 @@ export function EnginesAndArchPage({ nodeId }: ConsoleProps) {
 
   const runSnapshot = () =>
     act.run(async () => {
-      await post('/api/v1/ai/architecture/snapshot', { nodeId });
+      await post('/api/v1/ai/architecture/scan', {});
       archQ.reload();
     });
 
+  // A plan advances through named stages; the server takes the stage, not a note.
   const approvePlan = (planId: string) =>
     act.run(async () => {
-      await post(`/api/v1/ai/architecture/plans/${encodeURIComponent(planId)}/approve`, { note: 'Approved in Engines Console' });
+      await post(`/api/v1/ai/architecture/plans/${encodeURIComponent(planId)}/approve`, { stage: 'TECHNICAL' });
       plansQ.reload();
     });
 
   const executePlan = (planId: string) =>
     act.run(async () => {
-      await post(`/api/v1/ai/architecture/plans/${encodeURIComponent(planId)}/execute`, {});
+      await post(`/api/v1/ai/architecture/plans/${encodeURIComponent(planId)}/approve`, { stage: 'DEPLOY' });
       plansQ.reload();
     });
 
