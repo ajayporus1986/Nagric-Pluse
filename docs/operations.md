@@ -87,8 +87,19 @@ In addition to the audit-outbox relay (per module, draining `*.audit_outbox` int
 
 | Job | Interval | Does |
 | --- | --- | --- |
-| `escalateOverdueCases` | `CASE_SWEEP_INTERVAL_MS` (default 5 min) | Bumps `intake.grievances.escalation_level` by 1 for every open grievance past its `sla_due_at`, up to a cap (default 3), logging each step to `"case".sla_escalations`. Re-escalates every tick while a case remains open and overdue, until the cap. |
-| `sweepClosureConfirmations` | same tick as above | Opens a confirmation window (`"case".closure_confirmations`) for every grievance that just turned `RESOLVED`, and auto-closes (`RESOLVED` → `CLOSED`) any window that lapsed with no citizen response after `CASE_CLOSURE_CONFIRMATION_WINDOW_DAYS` (default 7). |
+| `escalateOverdueCases` | `CASE_SWEEP_INTERVAL_MS` (default 5 min) | Bumps `intake.grievances.escalation_level` by 1 for every open grievance past its `sla_due_at`, **once per breach step** — at most one rung per `CASE_ESCALATION_STEP_HOURS` (default 48), paced off `"case".sla_escalations` (`UNIQUE (grievance_id, to_level)`) — and stops at `MAX_ESCALATION_LEVEL` (4). It never moves `sla_due_at`: that is the statutory deadline accountability measures breaches against and appeals start their window at. |
+| `sweepClosureConfirmations` | same tick as above | Opens a confirmation window (`"case".closure_confirmations`) for every grievance that just turned `RESOLVED` **and was filed by an identified citizen**, and auto-closes (`RESOLVED` → `CLOSED`) any window that lapsed with no citizen response after `CASE_CLOSURE_CONFIRMATION_WINDOW_DAYS` (default 7). An anonymous or business filing never gets a window and never auto-closes — staff close it by hand. |
+
+Four more jobs exist only to give records a path to a terminal state; see
+`docs/workflow-state-machines.md` for what each module's states are and which of
+them are reachable.
+
+| Job | Interval | Does |
+| --- | --- | --- |
+| `sweepStaleConnectorRuns` | `LIFECYCLE_SWEEP_INTERVAL_MS` (default 15 min) | Marks any `integ.runs` row still `RUNNING` past `INTEG_RUN_STALE_MINUTES` (default 120) as `FAILED` with `NP-FLOW-0006`: a worker that died mid-run otherwise left it `RUNNING` for ever. |
+| `sweepStaleMediaUploads` | same interval | Marks a `media.objects` row still `PENDING` past its `upload_deadline_at` (default 24 h) as `REJECTED`. An upload that never arrived previously had no path to any terminal state. |
+| `sweepCaseTransfers` | same interval | Advances `"case".transfers` from `INITIATED` to `COMPLETED` or `FAILED` from the state of its own `mover.outbound` envelope (read through a column-level `SELECT` grant; it writes only the `case` schema). |
+| `sweepUndeliverableNotifications` | same interval | Marks a `notify.outbox` row still `QUEUED` after `NOTIFY_STUCK_MAX_DAYS` (default 30) as `FAILED`, so a message the citizen never got is visible in the operator console instead of sitting in the queue. |
 
 The accountability module adds four more:
 
