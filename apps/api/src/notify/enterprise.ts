@@ -14,13 +14,22 @@ import { writeAudit } from '../audit/outbox.js';
 import { resolveActor } from '../http/actor.js';
 import type { App, AppDeps } from '../http/app.js';
 import { authOf, rolesOf } from '../http/app.js';
+import { safeFetch } from '../security/outbound.js';
 
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
 const CHANNELS = ['SMS', 'WHATSAPP', 'EMAIL', 'ARATTAI', 'IN_APP', 'PUSH', 'WEBHOOK'] as const;
 
 export function registerNotifyEnterpriseRoutes(app: App, deps: AppDeps): void {
-  const { pools, policy } = deps;
+  const { pools, policy, cfg } = deps;
+  // notify.providers.endpoint_url is operator-supplied data, so the "test this
+  // provider" button was a server-side request forgery primitive for anyone
+  // holding notify admin: point a provider at an internal address, press test,
+  // read the status and timing back. Destinations now go through the shared
+  // egress guard. INTEG_ALLOWED_HOSTS is the one outbound allowlist this pod
+  // configures for third-party gateways.
+  const notifyHosts = cfg.INTEG_ALLOWED_HOSTS.split(',').map((h) => h.trim()).filter(Boolean);
+  const permissive = cfg.NODE_ENV !== 'production';
 
   /** Lists approved/draft notification templates across all channels. */
   app.get(
@@ -368,7 +377,7 @@ export function registerNotifyEnterpriseRoutes(app: App, deps: AppDeps): void {
       }
 
       try {
-        const res = await fetch(p.endpoint_url, { method: 'HEAD', signal: AbortSignal.timeout(4000) });
+        const res = await safeFetch(p.endpoint_url, { method: 'HEAD' }, { allowedHosts: notifyHosts, timeoutMs: 4000, permissive, purpose: 'notify-provider-test' });
         const ok = res.status < 500;
         const st = ok ? 'HEALTHY' : 'TESTED_FAILED';
         const det = `HTTP ${res.status} received from ${new URL(p.endpoint_url).host}`;
