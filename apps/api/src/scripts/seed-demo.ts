@@ -550,7 +550,7 @@ export async function seedDemoCoverage(db: pg.Client, haveNodes: ReadonlySet<str
   });
   await ifEmpty('platform.form_submissions', async () => {
     const f = await db.query<{ id: string; code: string; version: number; fields: unknown }>(
-      'SELECT id, code, version, fields FROM platform.form_definitions ORDER BY created_at LIMIT 1'
+      'SELECT id, code, version, fields_json AS fields FROM platform.form_definitions ORDER BY created_at LIMIT 1'
     );
     const d = f.rows[0];
     if (!d) return;
@@ -635,14 +635,19 @@ export async function seedDemoCoverage(db: pg.Client, haveNodes: ReadonlySet<str
     ];
     for (const [status, purpose, mime, note, size] of rows) {
       const id = randomUUID();
+      // The branching is done here rather than with SQL CASE expressions: a
+      // parameter used both as `declared_size` and inside `CASE … THEN NULL`
+      // leaves Postgres unable to deduce one type for it.
+      const pending = status === 'PENDING';
       await db.query(
         `INSERT INTO media.objects (id, owner_kind, owner_id, purpose, mime, declared_size, size, status, reject_reason, metadata_stripped, grievance_id, linked_at, node_id, uploaded_at)
-         VALUES ($1, 'STAFF', $2, $3, $4, $5, CASE WHEN $6 = 'PENDING' THEN NULL ELSE $5 END, $6,
-                 CASE WHEN $6 IN ('REJECTED','INFECTED') THEN $7 ELSE NULL END, true,
-                 CASE WHEN $6 = 'PENDING' THEN NULL ELSE $8 END,
-                 CASE WHEN $6 = 'PENDING' THEN NULL ELSE now() - interval '1 day' END,
-                 'D144', CASE WHEN $6 = 'PENDING' THEN NULL ELSE now() - interval '1 day' END)`,
-        [id, officerId, purpose, mime, size, status, note, gr.rows[0]?.id ?? null]
+         VALUES ($1, 'STAFF', $2, $3, $4, $5, $6, $7, $8, true, $9, $10, 'D144', $10)`,
+        [
+          id, officerId, purpose, mime, size, pending ? null : size, status,
+          status === 'REJECTED' || status === 'INFECTED' ? note : null,
+          pending ? null : (gr.rows[0]?.id ?? null),
+          pending ? null : new Date(Date.now() - 86_400_000)
+        ]
       );
       if (status !== 'PENDING') {
         await db.query(
@@ -738,27 +743,29 @@ export async function seedDemoCoverage(db: pg.Client, haveNodes: ReadonlySet<str
   // --- party: a worker verified and assigned, who then field-verified a case -
   await ifEmpty('party.workers', async () => {
     const unit = await db.query<{ id: string }>('SELECT id FROM party.units ORDER BY created_at LIMIT 1');
+    // party.workers CHECK requires a unit whenever affiliation is 'PARTY'.
+    const unitId = unit.rows[0]?.id ?? null;
     const w = await db.query<{ id: string }>(
       `INSERT INTO party.workers (unit_id, user_id, affiliation, agent_kind, training_status, verified_by, full_name, designation, position_category, selection_mode, appointing_authority, appointed_at, tenure_start, status, district_node_id, node_id, associated_office)
-       VALUES ($1, $2, 'Demo Civic Front', 'CADRE', 'COMPLETED', $3, 'Demo Party Worker', 'Ward Coordinator', 'CADRE', 'NOMINATED', 'Demo District Unit President', CURRENT_DATE - 200, CURRENT_DATE - 200, 'ACTIVE', 'D144', $4, 'Demo Ward Office 12')
+       VALUES ($1, $2, $5, 'CADRE', 'CERTIFIED', $3, 'Demo Party Worker', 'Ward Coordinator', 'CADRE', 'NOMINATED', 'Demo District Unit President', CURRENT_DATE - 200, CURRENT_DATE - 200, 'ACTIVE', 'D144', $4, 'Demo Ward Office 12')
        RETURNING id`,
-      [unit.rows[0]?.id ?? null, u('demo_partyworker', 'operator1'), gov1, dadriSub]
+      [unitId, u('demo_partyworker', 'operator1'), gov1, dadriSub, unitId ? 'PARTY' : 'NONE']
     );
     const wid = w.rows[0]!.id;
     await db.query(
-      `INSERT INTO party.assignments (worker_id, area_kind, area_id, node_id, valid_from) VALUES ($1, 'WARD', 'WARD-12', 'D144', now() - interval '150 days')`,
+      `INSERT INTO party.assignments (worker_id, area_kind, area_id, node_id, valid_from) VALUES ($1, 'NODE', 'D144', 'D144', now() - interval '150 days')`,
       [wid]
     );
     // One expired assignment, so the "currently assigned vs historically assigned" filter has both sides.
     await db.query(
-      `INSERT INTO party.assignments (worker_id, area_kind, area_id, node_id, valid_from, valid_to) VALUES ($1, 'WARD', 'WARD-07', 'D144', now() - interval '300 days', now() - interval '160 days')`,
+      `INSERT INTO party.assignments (worker_id, area_kind, area_id, node_id, valid_from, valid_to) VALUES ($1, 'ELECTION_AREA', 'AC_DEMO_DADRI', 'D144', now() - interval '300 days', now() - interval '160 days')`,
       [wid]
     );
     const gr = await db.query<{ id: string }>(`SELECT id FROM intake.grievances WHERE reference_code = 'NP-DEMO-0003-01'`);
     if (gr.rows[0]) {
       await db.query(
         `INSERT INTO party.verifications (grievance_id, worker_id, consent_ref, outcome, note_scrubbed) VALUES
-           ($1, $2, 'demo-consent-ref-1', 'CONFIRMED', 'Demo: visited the site and confirmed the valve replacement held.')`,
+           ($1, $2, 'demo-consent-ref-1', 'CONFIRMED_GENUINE', 'Demo: visited the site and confirmed the valve replacement held.')`,
         [gr.rows[0].id, wid]
       );
     }
@@ -791,15 +798,22 @@ export async function seedDemoCoverage(db: pg.Client, haveNodes: ReadonlySet<str
     );
   });
   await ifEmpty('iam.delegations', async () => {
+    // A delegation must be between two different people (iam.delegations CHECK
+    // from_user <> to_user). On a pod where the optional demo_* staff accounts
+    // were never created, several of the role aliases above collapse onto the
+    // same fallback user, so pick a genuinely distinct second account instead.
+    const two = await db.query<{ id: string }>('SELECT id FROM iam.users WHERE id <> $1 ORDER BY created_at LIMIT 1', [dmId]);
+    const delegate = officerId !== dmId ? officerId : two.rows[0]?.id;
+    if (!delegate) return;
     await db.query(
       `INSERT INTO iam.delegations (from_user, to_user, role, node_id, starts_at, ends_at, reason, scope_modules, read_only, approval_scope) VALUES
          ($1, $2, 'DISTRICT_MAGISTRATE', 'D144', now() - interval '1 day', now() + interval '6 days', 'Demo: charge held during leave.', ARRAY['case','intake'], false, 'OPERATIONAL')`,
-      [dmId, officerId]
+      [dmId, delegate]
     );
     await db.query(
       `INSERT INTO iam.delegations (from_user, to_user, role, node_id, starts_at, ends_at, reason, revoked_at, revoked_by, read_only) VALUES
          ($1, $2, 'DISTRICT_MAGISTRATE', 'D144', now() - interval '30 days', now() - interval '20 days', 'Demo: earlier delegation, revoked early on return.', now() - interval '25 days', $1, true)`,
-      [dmId, officerId]
+      [dmId, delegate]
     );
   });
 
@@ -1007,7 +1021,7 @@ export async function seedDemoCoverage(db: pg.Client, haveNodes: ReadonlySet<str
     );
   });
   await ifEmpty('ai.change_plans', async () => {
-    const dfd = (await db.query<{ id: string }>('SELECT id FROM ai.data_flow_diagrams ORDER BY created_at LIMIT 1')).rows[0]?.id ?? null;
+    const dfd = (await db.query<{ id: string }>('SELECT id FROM ai.data_flow_diagrams ORDER BY updated_at LIMIT 1')).rows[0]?.id ?? null;
     await db.query(
       `INSERT INTO ai.change_plans (title, requirement_text, dfd_id, impacted_modules, impacted_pods, risk_level, status, tech_reviewer_id, business_approver, security_approver, created_by) VALUES
          ('Demo: add a ward-level water pressure dashboard', 'Demo requirement captured for analysis; not an approved change.', $1, ARRAY['works','intake'], ARRAY['UP-144'], 'LOW', 'ANALYZED', NULL, NULL, NULL, $2),
@@ -1160,6 +1174,12 @@ export async function seedDemoCoverage(db: pg.Client, haveNodes: ReadonlySet<str
 
   // --- citizen: a civil death registration propagated to its targets --------
   await ifEmpty('citizen.death_registrations', async () => {
+    // citizen.death_registrations CHECK requires approved_by <> submitted_by, and on a
+    // pod without the optional demo_* staff accounts several role aliases collapse onto
+    // the same fallback user — so resolve a genuinely different approver.
+    const other = await db.query<{ id: string }>('SELECT id FROM iam.users WHERE id <> $1 ORDER BY created_at LIMIT 1', [officerId]);
+    const approver = gov1 !== officerId ? gov1 : other.rows[0]?.id;
+    if (!approver) return;
     const r = await db.query<{ id: string }>(
       `INSERT INTO citizen.death_registrations
          (registration_number, node_id, deceased_full_name, person_category, date_of_death, place_of_death, cause_category,
@@ -1168,16 +1188,16 @@ export async function seedDemoCoverage(db: pg.Client, haveNodes: ReadonlySet<str
        VALUES ('DEMO/DR/2026/0001', 'D144', 'Demo Deceased Person', 'CITIZEN', CURRENT_DATE - 40, 'Demo CHC, Dadri', 'NATURAL',
                'DEMO-CRS-0000001', 'Demo Informant', 'SON', 'APPROVED', 3, 1, 2, $1, $2, $3, now() - interval '20 days')
        RETURNING id`,
-      [officerId, dmId, gov1]
+      [officerId, dmId, approver]
     );
     const id = r.rows[0]!.id;
     // One target applied inside the pod, two honestly recorded as awaiting an
     // external integration this project holds no credential for.
     await db.query(
       `INSERT INTO citizen.death_propagations (death_registration_id, target_kind, target_code, target_name_en, target_name_hi, action_summary, sync_status, payload_hash, external_receipt_ref, confirmed_at, attempts, last_attempt_at) VALUES
-         ($1, 'INTERNAL', 'NP_CITIZEN', 'Nagrik Pulse citizen record', 'नागरिक पल्स नागरिक अभिलेख', 'Demo: citizen account marked deceased and sessions revoked.', 'CONFIRMED', $2, 'DEMO-RECEIPT-1', now() - interval '20 days', 1, now() - interval '20 days'),
-         ($1, 'EXTERNAL', 'ECI_ERONET', 'Election Commission electoral roll', 'निर्वाचन आयोग निर्वाचक नामावली', 'Demo: Form 7 deletion request prepared for the ERO.', 'PENDING', $3, NULL, NULL, 0, NULL),
-         ($1, 'EXTERNAL', 'UIDAI', 'Aadhaar lifecycle update', 'आधार जीवनचक्र अद्यतन', 'Demo: no UIDAI AUA/KUA credential exists on this pod, so nothing was sent.', 'PENDING', $4, NULL, NULL, 0, NULL)`,
+         ($1, 'INTERNAL_REGISTRY', 'NP_CITIZEN', 'Nagrik Pulse citizen record', 'नागरिक पल्स नागरिक अभिलेख', 'Demo: citizen account marked deceased and sessions revoked.', 'CONFIRMED', $2, 'DEMO-RECEIPT-1', now() - interval '20 days', 1, now() - interval '20 days'),
+         ($1, 'STATUTORY_NATIONAL_SYSTEM', 'ECI_ERONET', 'Election Commission electoral roll', 'निर्वाचन आयोग निर्वाचक नामावली', 'Demo: Form 7 deletion request prepared for the ERO.', 'AWAITING_EXTERNAL_INTEGRATION', $3, NULL, NULL, 0, NULL),
+         ($1, 'STATUTORY_NATIONAL_SYSTEM', 'UIDAI', 'Aadhaar lifecycle update', 'आधार जीवनचक्र अद्यतन', 'Demo: no UIDAI AUA/KUA credential exists on this pod, so nothing was sent.', 'AWAITING_EXTERNAL_INTEGRATION', $4, NULL, NULL, 0, NULL)`,
       [id, sha256('demo-prop-1').toString('hex'), sha256('demo-prop-2').toString('hex'), sha256('demo-prop-3').toString('hex')]
     );
   });
