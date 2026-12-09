@@ -413,6 +413,11 @@ export const ERRORS = {
   'NP-FLOW-0004': { http: 409, level: 'info', en: 'This case must be resolved or rejected before it can be closed.', hi: 'इस मामले को बंद करने से पहले इसका निस्तारण या अस्वीकरण आवश्यक है।' },
   'NP-FLOW-0005': { http: 403, level: 'warn', en: 'Only a supervisory officer may close a case.', hi: 'केवल पर्यवेक्षी अधिकारी ही किसी मामले को बंद कर सकता है।' },
   'NP-FLOW-0006': { http: 500, level: 'error', en: 'A background lifecycle sweep could not complete.', hi: 'पृष्ठभूमि जीवनचक्र सफ़ाई पूरी नहीं हो सकी।' },
+  // ---- Demo & sample data (DEMO) -------------------------------------------
+  // The demo facilities are development-only; core/config.ts refuses to boot a
+  // production process with DEMO_OTP enabled, so these are never reachable there.
+  'NP-DEMO-0001': { http: 404, level: 'info', en: 'Demo sign-in identities are not available on this server.', hi: 'इस सर्वर पर डेमो साइन-इन पहचान उपलब्ध नहीं है।' },
+  'NP-DEMO-0002': { http: 409, level: 'warn', en: 'This record is demonstration data and must not be published or cited as an official figure.', hi: 'यह रिकॉर्ड प्रदर्शन (डेमो) डेटा है और इसे आधिकारिक आँकड़े के रूप में प्रकाशित या उद्धृत नहीं किया जा सकता।' },
 
   // ---- Catch-all (INT) -----------------------------------------------------
   'NP-INT-0001': { http: 500, level: 'error', en: 'Something went wrong. The incident has been logged.', hi: 'कुछ गड़बड़ हुई। घटना दर्ज कर ली गई है।' }
@@ -462,6 +467,7 @@ const CATEGORY_METADATA: Record<string, { category: string; module: string; acti
   CIT: { category: 'CIT', module: 'Citizen Identity & Vital Events', action: 'Verify citizen session, mobile OTP, or civil death registration prerequisites.' },
   CLIENT: { category: 'API', module: 'Web Client', action: 'Check network connectivity and share Diagnostic ID if UI error persists.' },
   FLOW: { category: 'WF', module: 'Workflow End States', action: 'See docs/workflow-state-machines.md for the states, the terminal states and what drives each transition.' },
+  DEMO: { category: 'CFG', module: 'Demo & Sample Data', action: 'Enable NP_DEMO_OTP on a development pod only, and never treat a row flagged isDemo as an official figure.' },
   INT: { category: 'SYS', module: 'System Core', action: 'Share requestId with platform support to inspect structured logs.' }
 };
 

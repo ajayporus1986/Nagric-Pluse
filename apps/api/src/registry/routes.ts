@@ -76,6 +76,14 @@ const postCreateBody = z.object({ officeId: z.string().uuid(), titleEn: localize
 const postUpdateBody = z.object({ titleEn: localizedName(200).optional(), titleHi: localizedName(200).optional() }).strict();
 const holderAssignBody = z.object({ userId: z.string().uuid(), assignedFrom: z.string().date().optional() }).strict();
 
+/**
+ * What `registry.services.source_act_en/_hi` say when nobody has confirmed the
+ * notifying Act. 0055_demo_provenance.sql dropped the column DEFAULT that used
+ * to assert a UP state Act for every service, so this is the honest stand-in.
+ * Exported so the seeders and tests use the same wording.
+ */
+export const UNVERIFIED_ACT = { en: 'Statutory source not verified', hi: 'वैधानिक स्रोत असत्यापित' } as const;
+
 const serviceCreateBody = z
   .object({
     nodeId: nodeIdField,
@@ -90,6 +98,15 @@ const serviceCreateBody = z
     secondAppellateAuthorityHi: z.string().trim().max(300).optional(),
     slaDays: z.number().int().min(1).max(365),
     isNotified: z.boolean().optional(),
+    // The Act that actually notifies this service at this node. Optional, because
+    // the honest answer is usually "not yet confirmed": 0055_demo_provenance.sql
+    // removed the column DEFAULT that previously stamped every service with a UP
+    // state Act, so an unanswered field now records "not verified" rather than a
+    // statutory claim. intake/phase5c.ts cites the Act in a citizen's outgoing
+    // letter only when sourceActVerified is set, so both must be supplied together.
+    sourceActEn: z.string().trim().min(2).max(300).optional(),
+    sourceActHi: z.string().trim().min(2).max(300).optional(),
+    sourceActVerified: z.boolean().optional(),
     // Optional link into the org directory (Phase 1.5): lets a service point
     // at a real department/authority entity instead of only free-text
     // departmentEn/Hi. Nullable and optional so existing districts that
@@ -462,10 +479,12 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
         designated_officer_post_id: string | null; first_appeal_officer_post_id: string | null;
         second_appellate_authority_en: string | null; second_appellate_authority_hi: string | null;
         sla_days: number; source_act_en: string; source_act_hi: string; is_notified: boolean; active: boolean; entity_id: string | null;
+        source_act_verified: boolean; is_demo: boolean;
       }>(
         pools.registry,
         `SELECT id, node_id, code, name_en, name_hi, department_en, department_hi, designated_officer_post_id, first_appeal_officer_post_id,
-                second_appellate_authority_en, second_appellate_authority_hi, sla_days, source_act_en, source_act_hi, is_notified, active, entity_id
+                second_appellate_authority_en, second_appellate_authority_hi, sla_days, source_act_en, source_act_hi, is_notified, active, entity_id,
+                source_act_verified, is_demo
            FROM registry.services WHERE node_id = ANY($1::text[]) AND active ORDER BY name_en LIMIT 2000`,
         [subtree]
       );
@@ -474,7 +493,10 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
           id: r.id, nodeId: r.node_id, code: r.code, nameEn: r.name_en, nameHi: r.name_hi, departmentEn: r.department_en, departmentHi: r.department_hi,
           designatedOfficerPostId: r.designated_officer_post_id, firstAppealOfficerPostId: r.first_appeal_officer_post_id,
           secondAppellateAuthorityEn: r.second_appellate_authority_en, secondAppellateAuthorityHi: r.second_appellate_authority_hi,
-          slaDays: r.sla_days, sourceActEn: r.source_act_en, sourceActHi: r.source_act_hi, isNotified: r.is_notified, active: r.active, entityId: r.entity_id
+          slaDays: r.sla_days, sourceActEn: r.source_act_en, sourceActHi: r.source_act_hi, isNotified: r.is_notified, active: r.active, entityId: r.entity_id,
+          // sourceActVerified false means no statutory deadline may be asserted for this
+          // service; isDemo means the row itself is demonstration data (see 0055).
+          sourceActVerified: r.source_act_verified, isDemo: r.is_demo
         }))
       };
     }
@@ -500,12 +522,16 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
         }
         const r = await c.query<{ id: string }>(
           `INSERT INTO registry.services (node_id, code, name_en, name_hi, department_en, department_hi, designated_officer_post_id,
-                                           first_appeal_officer_post_id, second_appellate_authority_en, second_appellate_authority_hi, sla_days, is_notified, entity_id, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING id`,
+                                           first_appeal_officer_post_id, second_appellate_authority_en, second_appellate_authority_hi, sla_days, is_notified, entity_id, created_by,
+                                           source_act_en, source_act_hi, source_act_verified)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING id`,
           [
             b.nodeId, b.code, b.nameEn, b.nameHi, b.departmentEn, b.departmentHi, b.designatedOfficerPostId ?? null,
             b.firstAppealOfficerPostId ?? null, b.secondAppellateAuthorityEn ?? null, b.secondAppellateAuthorityHi ?? null, b.slaDays, b.isNotified ?? true,
-            b.entityId ?? null, auth.userId
+            b.entityId ?? null, auth.userId,
+            b.sourceActEn ?? UNVERIFIED_ACT.en, b.sourceActHi ?? UNVERIFIED_ACT.hi,
+            // Only a caller that supplied the Act may mark it verified.
+            (b.sourceActVerified ?? false) && b.sourceActEn !== undefined && b.sourceActHi !== undefined
           ]
         );
         const newId = r.rows[0]!.id;

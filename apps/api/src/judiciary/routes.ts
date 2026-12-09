@@ -68,11 +68,11 @@ export function registerJudiciaryRoutes(app: App, deps: AppDeps): void {
         id: string; node_id: string; court_tier: string; code: string; name_en: string; name_hi: string;
         complex_address: string | null; helpline: string | null; ecourts_url: string | null;
         pending_civil: number; pending_criminal: number; disposed_last_12m: number;
-        oldest_pending_years: number; next_lok_adalat: string | null;
+        oldest_pending_years: number; next_lok_adalat: string | null; is_demo: boolean;
       }>(
         pools.judiciary,
         `SELECT id, node_id, court_tier, code, name_en, name_hi, complex_address, helpline, ecourts_url,
-                pending_civil, pending_criminal, disposed_last_12m, oldest_pending_years, next_lok_adalat::text
+                pending_civil, pending_criminal, disposed_last_12m, oldest_pending_years, next_lok_adalat::text, is_demo
            FROM judiciary.courts
           WHERE active AND node_id = ANY($1::text[])
           ORDER BY CASE court_tier
@@ -97,24 +97,57 @@ export function registerJudiciaryRoutes(app: App, deps: AppDeps): void {
         [ids]
       );
 
+      // Pendency and disposal figures on a demo row are invented, and this is a
+      // CITIZEN-facing dashboard: summing them into a clearance rate would present
+      // fiction as an official court statistic. They are therefore counted into a
+      // separate, explicitly-labelled `demoKpis` block, and the headline `kpis`
+      // are computed from verified rows only. In a pure demo pod the headline
+      // numbers are zero and `demoKpis` carries the testable figures, so every
+      // flow stays exercisable without anything being passed off as real.
       let sumCivil = 0;
       let sumCriminal = 0;
       let sumDisposed = 0;
+      let demoCivil = 0;
+      let demoCriminal = 0;
+      let demoDisposed = 0;
+      let demoCourts = 0;
       for (const c of courtsRes.rows) {
+        if (c.is_demo) {
+          demoCourts += 1;
+          demoCivil += c.pending_civil;
+          demoCriminal += c.pending_criminal;
+          demoDisposed += c.disposed_last_12m;
+          continue;
+        }
         sumCivil += c.pending_civil;
         sumCriminal += c.pending_criminal;
         sumDisposed += c.disposed_last_12m;
       }
+      const clearance = (civil: number, criminal: number, disposed: number) =>
+        civil + criminal > 0 ? Math.round((disposed * 100) / (civil + criminal + disposed)) : 0;
       const sa = statutoryAppealsRes.rows[0]!;
       const lr = reqsRes.rows[0]!;
       return {
         node: areaOf(req.query.nodeId),
+        provenance: {
+          demoCourts,
+          demoRowsExcludedFromKpis: demoCourts > 0,
+          noteEn: 'Court pendency figures are shown only for courts whose statistics are verified. Courts marked isDemo carry invented demonstration figures, counted separately under demoKpis and never in the headline figures.',
+          noteHi: 'न्यायालय लंबित आँकड़े केवल सत्यापित आँकड़ों वाले न्यायालयों के लिए दिखाए जाते हैं। isDemo चिह्नित न्यायालयों में कल्पित प्रदर्शन आँकड़े हैं, जो demoKpis में अलग गिने जाते हैं और मुख्य आँकड़ों में कभी नहीं।'
+        },
+        demoKpis: {
+          courtsCount: demoCourts,
+          pendingCivil: demoCivil,
+          pendingCriminal: demoCriminal,
+          disposedLast12m: demoDisposed,
+          clearanceRatePct: clearance(demoCivil, demoCriminal, demoDisposed)
+        },
         kpis: {
-          courtsCount: courtsRes.rows.length,
+          courtsCount: courtsRes.rows.length - demoCourts,
           pendingCivil: sumCivil,
           pendingCriminal: sumCriminal,
           disposedLast12m: sumDisposed,
-          clearanceRatePct: sumCivil + sumCriminal > 0 ? Math.round((sumDisposed * 100) / (sumCivil + sumCriminal + sumDisposed)) : 0,
+          clearanceRatePct: clearance(sumCivil, sumCriminal, sumDisposed),
           statutoryAppealsTotal: Number(sa.total),
           statutoryAppealsDecided: Number(sa.decided),
           statutoryAppealsPending: Number(sa.pending),
@@ -135,7 +168,11 @@ export function registerJudiciaryRoutes(app: App, deps: AppDeps): void {
           pendingCriminal: c.pending_criminal,
           disposedLast12m: c.disposed_last_12m,
           oldestPendingYears: c.oldest_pending_years,
-          nextLokAdalat: c.next_lok_adalat
+          nextLokAdalat: c.next_lok_adalat,
+          // Unmistakable per-row provenance: the court may be real, these numbers are not.
+          isDemo: c.is_demo,
+          statsLabelEn: c.is_demo ? 'DEMO DATA — invented figures, not an official court statistic' : null,
+          statsLabelHi: c.is_demo ? 'डेमो डेटा — कल्पित आँकड़े, आधिकारिक न्यायालय आँकड़ा नहीं' : null
         }))
       };
     }

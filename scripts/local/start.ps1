@@ -49,7 +49,7 @@ if (-not (Test-Path $envFile)) {
     $origin = if ($PublicOrigin) { $PublicOrigin } else { 'http://localhost:8081' }
     $lines += "NP_PUBLIC_ORIGIN=$origin", 'NP_COOKIE_SECURE=false', 'NP_NODE_ENV=development', 'NP_MEDIA_SCANNER=none'
   }
-  $lines += 'NP_HTTP_BIND=127.0.0.1', 'NP_HTTP_PORT=8081', 'NP_AUDIT_SIGNING_KEY_FILE=./secrets/audit-signing.pem', 'NP_SMS_PROVIDER=console'
+  $lines += 'NP_HTTP_BIND=127.0.0.1', 'NP_HTTP_PORT=8081', 'NP_AUDIT_SIGNING_KEY_FILE=./secrets/audit-signing.pem', 'NP_SMS_PROVIDER=console', 'NP_DEMO_OTP=true'
   # No BOM: docker compose reads the file as plain UTF-8.
   [System.IO.File]::WriteAllLines((Join-Path (Get-Location) $envFile), $lines, (New-Object System.Text.UTF8Encoding $false))
 } else {
@@ -59,6 +59,9 @@ if (-not (Test-Path $envFile)) {
     if (-not ($existingEnv | Where-Object { $_ -match "^NP_DB_PASSWORD_$m=" })) {
       $added += "NP_DB_PASSWORD_$m=$(New-Password)"
     }
+  }
+  if (-not ($existingEnv | Where-Object { $_ -match '^NP_DEMO_OTP=' })) {
+    $added += 'NP_DEMO_OTP=true'
   }
   if ($added.Count -gt 0) {
     Write-Host "Appending missing module DB passwords to $envFile`: $($added.Count) added"
@@ -125,4 +128,14 @@ if ((Get-Command node -ErrorAction SilentlyContinue) -and (Test-Path 'docker\sec
 Write-Host ''
 Write-Host 'Public portal:  http://localhost:8081/  (PWA alias: http://localhost:8081/citizen/)' -ForegroundColor Green
 Write-Host 'Staff console:  http://localhost:8081/console/' -ForegroundColor Green
+if ((Get-Content $envFile -ErrorAction SilentlyContinue) -match '^NP_DEMO_OTP=true') {
+  Write-Host ''
+  Write-Host 'Demo citizen sign-in (development only; these numbers cannot reach a real subscriber):' -ForegroundColor Yellow
+  Write-Host '  +915550000001  code 100001  brand new citizen, registers on first sign-in'
+  Write-Host '  +915550000002  code 100002  two grievances in flight (one NEW, one IN_PROGRESS)'
+  Write-Host '  +915550000003  code 100003  grievance CLOSED with the citizen confirmation recorded'
+  Write-Host '  +915550000004  code 100004  REJECTED grievance with a level-1 appeal listed for hearing'
+  Write-Host '  +915550000005  code 100005  every DPDP consent withdrawn, open erasure request'
+  Write-Host '  Sign in at http://localhost:8081/citizen/  then open #mine'
+}
 if (-not $NoBrowser) { Start-Process 'http://localhost:8081/' }

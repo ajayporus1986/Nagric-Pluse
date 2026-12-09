@@ -6,10 +6,18 @@
 import pg from 'pg';
 import { buildAllIndiaScopeNodes } from './india-geo-part2.js';
 import { ALL_COURTS, ALL_ENTITIES, ALL_SERVICES } from './india-ministries-services.js';
+import { seedDemoCitizens, seedDemoCoverage } from './seed-demo.js';
 import { seedSampleAll } from './seed-sample-all.js';
 
 const ENTITIES = ALL_ENTITIES;
 const SERVICES = ALL_SERVICES;
+
+/**
+ * The source-act label every seeded service carries. Unmistakably demo, so a
+ * citizen-facing screen or letter cannot read it as a statutory citation. See
+ * db/migrations/0055_demo_provenance.sql.
+ */
+const DEMO_ACT = { en: 'DEMO DATA — statutory source not verified', hi: 'डेमो डेटा — वैधानिक स्रोत असत्यापित' } as const;
 
 async function main(): Promise<void> {
   const url = process.env.MIGRATION_DATABASE_URL ?? process.env.DATABASE_URL;
@@ -73,16 +81,35 @@ async function main(): Promise<void> {
       if (ins.rows[0]) entityIds.set(e.canonicalCode, ins.rows[0].id);
     }
 
+    // The services themselves are real notified services, but their seeded SLA days
+    // and notifying Act are not verified for any particular node — the schema used to
+    // supply a UP state Act by column DEFAULT, which central services such as PAN and
+    // GST inherited silently and which intake/phase5c.ts then cited to CPGRAMS as a
+    // statutory deadline. 0055_demo_provenance.sql dropped that default; each seeded
+    // row now carries an obviously-demo source label, source_act_verified = false (so
+    // the citizen's letter asserts no legal deadline) and is_demo = true.
     for (const s of SERVICES) {
       if (!haveNodes.has(s.nodeId)) continue;
       await db.query(
         `INSERT INTO registry.services
-           (node_id, code, name_en, name_hi, department_en, department_hi, sla_days, entity_id, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+           (node_id, code, name_en, name_hi, department_en, department_hi, sla_days, entity_id, created_by,
+            source_act_en, source_act_hi, source_act_verified, is_demo)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,false,true)
          ON CONFLICT (node_id, code) DO NOTHING`,
-        [s.nodeId, s.code, s.nameEn, s.nameHi, s.departmentEn, s.departmentHi, s.slaDays, entityIds.get(s.canonicalCode) ?? null, createdBy]
+        [s.nodeId, s.code, s.nameEn, s.nameHi, s.departmentEn, s.departmentHi, s.slaDays, entityIds.get(s.canonicalCode) ?? null, createdBy,
+          DEMO_ACT.en, DEMO_ACT.hi]
       );
     }
+    // Re-running the seeder over a database created before 0055 relabels the rows it
+    // owns, so an existing demo pod is brought in line without losing its data.
+    await db.query(
+      `UPDATE registry.services
+          SET is_demo = true, source_act_verified = false, source_act_en = $1, source_act_hi = $2
+        WHERE code = ANY($3::text[])
+          AND NOT source_act_verified
+          AND source_act_en <> $1`,
+      [DEMO_ACT.en, DEMO_ACT.hi, SERVICES.map((s) => s.code)]
+    );
 
     // Seed sample public offices if none exist yet for D144
     const officeCheck = await db.query('SELECT 1 FROM registry.offices WHERE node_id = $1 LIMIT 1', ['D144']);
@@ -100,19 +127,19 @@ async function main(): Promise<void> {
     const workCheck = await db.query('SELECT 1 FROM works.contracts WHERE node_id = $1 LIMIT 1', ['D144']);
     if (!workCheck.rowCount) {
       const ctr = await db.query<{ id: string }>(
-        `INSERT INTO works.contractors (legal_name, grade, created_by) VALUES ('GBN Civic Infra Works Pvt Ltd', 'CLASS_A', $1) RETURNING id`,
+        `INSERT INTO works.contractors (legal_name, grade, created_by, is_demo) VALUES ('GBN Civic Infra Works Pvt Ltd', 'CLASS_A', $1, true) RETURNING id`,
         [createdBy]
       );
       const cid = ctr.rows[0]!.id;
       const w1 = await db.query<{ id: string }>(
-        `INSERT INTO works.contracts (contract_number, title_en, title_hi, entity_id, node_id, contractor_id, value_inr, awarded_on, dlp_months, fund_source, site_lat, site_lng, source_ref, status)
-         VALUES ('PWD-D144-2026-01', 'Surajpur–Dadri Link Road Resurfacing & Storm Drain', 'सूरजपुर-दादरी संपर्क मार्ग एवं बरसाती नाला निर्माण', $1, 'D144', $2, 4850000, '2026-09-15', 24, 'State Urban Infra Fund', 28.5172, 77.4981, 'Work Order #PWD/2026/114', 'IN_PROGRESS')
+        `INSERT INTO works.contracts (contract_number, title_en, title_hi, entity_id, node_id, contractor_id, value_inr, awarded_on, dlp_months, fund_source, site_lat, site_lng, source_ref, status, is_demo)
+         VALUES ('PWD-D144-2026-01', 'Surajpur–Dadri Link Road Resurfacing & Storm Drain', 'सूरजपुर-दादरी संपर्क मार्ग एवं बरसाती नाला निर्माण', $1, 'D144', $2, 4850000, '2026-09-15', 24, 'State Urban Infra Fund', 28.5172, 77.4981, 'Work Order #PWD/2026/114', 'IN_PROGRESS', true)
          ON CONFLICT (contract_number) DO NOTHING RETURNING id`,
         [entityIds.get('D144_PWD') ?? null, cid]
       );
       const w2 = await db.query<{ id: string }>(
-        `INSERT INTO works.contracts (contract_number, title_en, title_hi, entity_id, node_id, contractor_id, value_inr, awarded_on, completed_on, dlp_months, fund_source, site_lat, site_lng, source_ref, status)
-         VALUES ('JAL-D144-2026-02', 'Drinking Water Pipeline Rehabilitation — Ward & Block Sectors', 'पेयजल पाइपलाइन सुदृढ़ीकरण कार्य — दादरी व सेक्टर क्षेत्र', $1, 'D144', $2, 2940000, '2026-06-01', '2026-10-20', 18, 'AMRUT 2.0', 28.5535, 77.5542, 'Work Order #JN/2026/089', 'COMPLETED')
+        `INSERT INTO works.contracts (contract_number, title_en, title_hi, entity_id, node_id, contractor_id, value_inr, awarded_on, completed_on, dlp_months, fund_source, site_lat, site_lng, source_ref, status, is_demo)
+         VALUES ('JAL-D144-2026-02', 'Drinking Water Pipeline Rehabilitation — Ward & Block Sectors', 'पेयजल पाइपलाइन सुदृढ़ीकरण कार्य — दादरी व सेक्टर क्षेत्र', $1, 'D144', $2, 2940000, '2026-06-01', '2026-10-20', 18, 'AMRUT 2.0', 28.5535, 77.5542, 'Work Order #JN/2026/089', 'COMPLETED', true)
          ON CONFLICT (contract_number) DO NOTHING RETURNING id`,
         [entityIds.get('D144_WATER') ?? null, cid]
       );
@@ -243,14 +270,21 @@ async function main(): Promise<void> {
     }
 
     // 3. Ensure Supreme Court, High Courts, District & Sessions Courts, Consumer Commissions, Lok Adalat & DLSA
+    //
+    // These are REAL courts, but every pendency, disposal and oldest-case figure in
+    // ALL_COURTS is invented: no eCourts/NJDG feed is wired up. They are therefore
+    // stamped is_demo = true, which keeps them in the public court directory (so the
+    // Lok Adalat and legal-aid flows stay testable) while the judiciary dashboard
+    // counts their figures under a separate, labelled demoKpis block and never into
+    // the citizen-facing clearance rate. See db/migrations/0055_demo_provenance.sql.
     for (const ct of ALL_COURTS) {
       if (!haveNodes.has(ct.nodeId)) continue;
       await db.query(
         `INSERT INTO judiciary.courts
            (node_id, court_tier, code, name_en, name_hi, complex_address, helpline, ecourts_url,
-            pending_civil, pending_criminal, disposed_last_12m, oldest_pending_years, next_lok_adalat)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::date)
-         ON CONFLICT (code) DO NOTHING`,
+            pending_civil, pending_criminal, disposed_last_12m, oldest_pending_years, next_lok_adalat, is_demo)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::date,true)
+         ON CONFLICT (code) DO UPDATE SET is_demo = true`,
         [
           ct.nodeId, ct.courtTier, ct.code, ct.nameEn, ct.nameHi, ct.complexAddress, ct.helpline, ct.ecourtsUrl,
           ct.pendingCivil, ct.pendingCriminal, ct.disposedLast12m, ct.oldestPendingYears, ct.nextLokAdalat
@@ -260,6 +294,11 @@ async function main(): Promise<void> {
 
     // 4. Seed complete permutation sample dataset across every schema & API flow
     await seedSampleAll(db, haveNodes);
+
+    // 5. Fixed-OTP demo citizens in distinct states, then one traceable journey
+    //    per module table the seeders above leave empty. See seed-demo.ts.
+    await seedDemoCitizens(db, haveNodes);
+    await seedDemoCoverage(db, haveNodes);
 
     // Trigger API PolicyService live reload so newly seeded States/Districts/Towns are visible immediately.
     await db.query(`SELECT pg_notify('policy_changed', 'seed-public')`);

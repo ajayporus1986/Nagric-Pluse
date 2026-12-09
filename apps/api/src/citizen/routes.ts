@@ -8,6 +8,7 @@
  *   GET  /citizen/session       who am I, CSRF token
  *   POST /citizen/logout        revoke this session
  *   PUT  /citizen/locale        change preferred language
+ *   GET  /citizen/demo-identities  dev-only: the fixed demo numbers and codes
  *
  * Every route is registered with `access: { kind: 'public' }`: citizens are
  * not staff and have no role in the Lego permission model, so the generic
@@ -31,6 +32,7 @@ import { query, withTx } from '../db/pools.js';
 import { writeAudit } from '../audit/outbox.js';
 import type { App, AppDeps } from '../http/app.js';
 import { citizenLookupKey, encryptField, generateNumericOtp, lookupHash, safeEqual } from '../security/crypto.js';
+import { DEMO_CITIZENS, demoOtpFor, normalizeDemoMobile } from './demo-otp.js';
 import { bucketKey, dbRateLimit, resetRateLimit } from './rate-limit.js';
 import { citizenCookieName, createCitizenSession, csrfFor, csrfValid, loadCitizenSession, revokeCitizenSession, type CitizenAuthContext } from './sessions.js';
 
@@ -64,6 +66,17 @@ export function registerCitizenRoutes(app: App, deps: AppDeps): void {
   const otpLookup = (mobileHash: Buffer, otp: string) => lookupHash(lookupKey, 'otp', `${mobileHash.toString('hex')}|${otp}`);
   const cookieName = citizenCookieName(cfg.COOKIE_SECURE);
   const times = { idleMinutes: cfg.CITIZEN_SESSION_IDLE_MINUTES, absoluteHours: cfg.CITIZEN_SESSION_ABSOLUTE_HOURS };
+
+  /**
+   * Accepts a real Indian mobile number exactly as before, and — only when the
+   * dev-only demo facility is on — also the listed +915550000NNN demo numbers.
+   * `normalizeIndianMobile` is untouched and is still tried first, so for every
+   * real number this is the identical function it always was. Production can
+   * never reach the second branch: core/config.ts refuses to boot with
+   * DEMO_OTP set, and a 5-leading number fails normalizeIndianMobile anyway.
+   */
+  const normalizeMobile = (raw: string): string | null =>
+    normalizeIndianMobile(raw) ?? (cfg.DEMO_OTP ? normalizeDemoMobile(raw) : null);
 
   const setCookie = (reply: FastifyReply, token: string) =>
     reply.setCookie(cookieName, token, {
@@ -101,14 +114,18 @@ export function registerCitizenRoutes(app: App, deps: AppDeps): void {
     async (req) => {
       const { nodeId } = req.body;
       requireAvailable(nodeId);
-      const mobile = normalizeIndianMobile(req.body.mobileNumber);
+      const mobile = normalizeMobile(req.body.mobileNumber);
       if (!mobile) throw new AppError('NP-CIT-0002');
       const mobileHash = mobileLookup(mobile);
 
       await dbRateLimit(pools.citizen, bucketKey('cit-otp-req-ip', req.ip), 30, 600);
       await dbRateLimit(pools.citizen, bucketKey('cit-otp-req-mobile', mobile), 5, 600);
 
-      const otp = generateNumericOtp(6);
+      // The ONLY demo-specific behaviour in the whole flow: which six digits go into the
+      // challenge. The challenge row, its TTL, the attempt cap, the single-use consumption
+      // and both rate-limit buckets above are the ordinary path, so nothing here can be
+      // used to probe or weaken sign-in for a real number.
+      const otp = (cfg.DEMO_OTP ? demoOtpFor(mobile) : null) ?? generateNumericOtp(6);
       await withTx(pools.citizen, async (c) => {
         await c.query(
           `INSERT INTO citizen.otp_challenges (mobile_hash, purpose, otp_hash, node_id, expires_at, ip)
@@ -137,7 +154,7 @@ export function registerCitizenRoutes(app: App, deps: AppDeps): void {
     async (req, reply) => {
       const { nodeId, otp } = req.body;
       requireAvailable(nodeId);
-      const mobile = normalizeIndianMobile(req.body.mobileNumber);
+      const mobile = normalizeMobile(req.body.mobileNumber);
       if (!mobile) throw new AppError('NP-CIT-0002');
       const mobileHash = mobileLookup(mobile);
 
@@ -232,6 +249,29 @@ export function registerCitizenRoutes(app: App, deps: AppDeps): void {
     });
     void reply.clearCookie(cookieName, { path: '/', httpOnly: true, sameSite: 'strict', secure: cfg.COOKIE_SECURE });
     return { ok: true };
+  });
+
+  // ---- GET /citizen/demo-identities ----------------------------------------
+  // Lets the citizen PWA show the demo numbers and codes on its sign-in screen
+  // instead of a tester grepping the API log. Returns NP-DEMO-0001 whenever the
+  // facility is off, which is always the case in production (core/config.ts
+  // refuses to boot with DEMO_OTP set), so this route can never disclose a code
+  // that would work. It reveals nothing a reader of docs/operations.md and the
+  // source does not already have.
+  app.get('/api/v1/citizen/demo-identities', { config: { access: { kind: 'public' } } }, async () => {
+    if (!cfg.DEMO_OTP) throw new AppError('NP-DEMO-0001');
+    return {
+      demo: true,
+      identities: DEMO_CITIZENS.map((d) => ({
+        mobileNumber: d.mobile,
+        otp: d.otp,
+        state: d.state,
+        displayName: d.displayName,
+        locale: d.locale,
+        expectEn: d.expectEn,
+        expectHi: d.expectHi
+      }))
+    };
   });
 
   // ---- PUT /citizen/locale --------------------------------------------------

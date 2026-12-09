@@ -77,11 +77,13 @@ export function registerRegistryPhase5Routes(app: App, deps: AppDeps): void {
   app.get('/api/v1/public/services/:id/guide', { config: { access: { kind: 'public' } }, schema: { params: uuidParam } }, async (req) => {
     const r = await query<{
       id: string; node_id: string; name_en: string; name_hi: string; department_en: string; department_hi: string; sla_days: number; source_act_en: string; source_act_hi: string;
+      source_act_verified: boolean; is_demo: boolean;
       do_en: string | null; do_hi: string | null; fa_en: string | null; fa_hi: string | null; second_en: string | null; second_hi: string | null;
       documents_en: string[] | null; documents_hi: string[] | null; fee_en: string | null; fee_hi: string | null; how_en: string | null; how_hi: string | null; citation: string | null;
     }>(
       pools.intake,
       `SELECT s.id, s.node_id, s.name_en, s.name_hi, s.department_en, s.department_hi, s.sla_days, s.source_act_en, s.source_act_hi,
+              s.source_act_verified, s.is_demo,
               d.title_en AS do_en, d.title_hi AS do_hi, f.title_en AS fa_en, f.title_hi AS fa_hi,
               s.second_appellate_authority_en AS second_en, s.second_appellate_authority_hi AS second_hi,
               t.documents_en, t.documents_hi, t.fee_en, t.fee_hi, t.how_to_apply_en AS how_en, t.how_to_apply_hi AS how_hi, t.citation
@@ -110,6 +112,9 @@ export function registerRegistryPhase5Routes(app: App, deps: AppDeps): void {
     return {
       id: s.id, nameEn: s.name_en, nameHi: s.name_hi, departmentEn: s.department_en, departmentHi: s.department_hi,
       slaDays: s.sla_days, actEn: s.source_act_en, actHi: s.source_act_hi,
+      // A citizen reading this guide must be able to tell a confirmed statutory
+      // deadline from a seeded placeholder (see 0055_demo_provenance.sql).
+      actVerified: s.source_act_verified, isDemo: s.is_demo,
       decidedBy: s.do_en ? { en: s.do_en, hi: s.do_hi } : null,
       firstAppealTo: s.fa_en ? { en: s.fa_en, hi: s.fa_hi } : null,
       secondAppealTo: s.second_en ? { en: s.second_en, hi: s.second_hi } : null,

@@ -8,7 +8,8 @@ import type pg from 'pg';
 import { buildKeyRing, citizenLookupKey, decryptField, encryptField, hashPassword, lookupHash, sha256, type KeyRing } from '../security/crypto.js';
 import { computeVaultItemHash } from '../vault/routes.js';
 
-function envRingAndLookup(): { ring: KeyRing; hmacKey: Buffer } {
+/** Shared by seed-demo.ts so both seeders derive the same lookup hashes. */
+export function envRingAndLookup(): { ring: KeyRing; hmacKey: Buffer } {
   const keysRaw = process.env.FIELD_ENCRYPTION_KEYS ?? `v1:${Buffer.alloc(32, 7).toString('base64')}`;
   const keys = keysRaw.split(',').map((s) => s.trim()).filter(Boolean);
   const active = process.env.FIELD_ENCRYPTION_ACTIVE_KEY ?? keys[0]?.split(':')[0] ?? 'v1';
@@ -272,6 +273,8 @@ export async function seedSampleAll(db: pg.Client, haveNodes: ReadonlySet<string
     type: 'CITIZEN' | 'BUSINESS' | 'ANONYMOUS'; status: string; subject: string; desc: string;
     escalation: number; overdue?: boolean; receipt?: string; pin?: string; po?: string; addr?: string;
     friction?: boolean;
+    /** Required when status is MERGED: intake.grievances CHECKs that the two agree. */
+    mergedInto?: string | null;
   }): Promise<string> => {
     const existingGr = await db.query<{ id: string }>(`SELECT id FROM intake.grievances WHERE reference_code = $1 LIMIT 1`, [g.ref]);
     if (existingGr.rows[0]) return existingGr.rows[0].id;
@@ -281,14 +284,15 @@ export async function seedSampleAll(db: pg.Client, haveNodes: ReadonlySet<string
     await db.query(
       `INSERT INTO intake.grievances
          (id, reference_code, node_id, service_id, entity_id, citizen_id, complainant_type, business_profile, friction_report,
-          subject, description, locale, subtype, sla_days, sla_due_at, receipt_hash, summary_scrubbed, escalation_level, shareable, pin_code, post_office, address_line, location_lat, location_lng, resolved_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'en','STANDARD',$12,${dueExpr},$13,$11,$14,true,$15,$16,$17,28.5355,77.3910, CASE WHEN $18 IN ('RESOLVED','CLOSED') THEN now() - interval '1 day' ELSE NULL END)`,
+          subject, description, locale, subtype, sla_days, sla_due_at, receipt_hash, summary_scrubbed, escalation_level, shareable, pin_code, post_office, address_line, location_lat, location_lng, status, merged_into, resolved_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'en','STANDARD',$12,${dueExpr},$13,$11,$14,true,$15,$16,$17,28.5355,77.3910, $18, $19, CASE WHEN $18 IN ('RESOLVED','CLOSED') THEN now() - interval '1 day' ELSE NULL END)`,
       [
         id, g.ref, g.nodeId, g.svcId, g.entId, g.citId, g.type,
         g.type === 'BUSINESS' ? JSON.stringify({ sectorFormality: 'MSME', operatingContext: 'SHOP_ESTABLISHMENT', gstin: '09AAACN0001A1Z5' }) : null,
         g.friction ? JSON.stringify({ occurred: true, reasonCodes: ['OTHER'], otherText: 'Middleman demanded facilitation fee at counter' }) : null,
         g.subject, g.desc, slaDays, g.receipt ? sha256(g.receipt) : null, g.escalation,
-        g.pin ?? '201306', g.po ?? 'Surajpur SO', g.addr ?? 'Sector 18 / Near Collectorate', g.status
+        g.pin ?? '201306', g.po ?? 'Surajpur SO', g.addr ?? 'Sector 18 / Near Collectorate', g.status,
+        g.mergedInto ?? null
       ]
     );
     await db.query(`INSERT INTO intake.grievance_events (grievance_id, from_status, to_status, note) VALUES ($1, NULL, 'NEW', 'Grievance registered')`, [id]);
@@ -338,7 +342,10 @@ export async function seedSampleAll(db: pg.Client, haveNodes: ReadonlySet<string
   const gMerged = await insertGrievance({
     ref: 'NP-D144-900008', nodeId: 'D144', svcId: svcWater, entId: entWater, citId: cit2,
     type: 'CITIZEN', status: 'MERGED', subject: 'Duplicate report: Sector water pressure drop combined into primary work ticket',
-    desc: 'Same feeder zone shortage merged with master ticket.', escalation: 0
+    desc: 'Same feeder zone shortage merged with master ticket.', escalation: 0,
+    // intake.grievances CHECKs that (status = 'MERGED') = (merged_into IS NOT NULL),
+    // so the duplicate has to name the master ticket it was folded into.
+    mergedInto: gNew
   });
   const gTransferred = await insertGrievance({
     ref: 'NP-D144-900009', nodeId: 'D144', svcId: svcRoad, entId: entPwd, citId: cit1,
@@ -684,8 +691,8 @@ export async function seedSampleAll(db: pg.Client, haveNodes: ReadonlySet<string
     [dadriSub, 'GRAM_NYAYALAYA', 'GN_DADRI', 'Gram Nyayalaya Dadri (Mobile & Rural Nyaya Bench)', 'ग्राम न्यायालय दादरी', 'Block & Tehsil Campus, Dadri', '15100', 'https://districts.ecourts.gov.in', 680, 910, 1120, 2]
   ] as const) {
     await db.query(
-      `INSERT INTO judiciary.courts (node_id, court_tier, code, name_en, name_hi, complex_address, helpline, ecourts_url, pending_civil, pending_criminal, disposed_last_12m, oldest_pending_years, next_lok_adalat)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'2026-12-12') ON CONFLICT (code) DO NOTHING`,
+      `INSERT INTO judiciary.courts (node_id, court_tier, code, name_en, name_hi, complex_address, helpline, ecourts_url, pending_civil, pending_criminal, disposed_last_12m, oldest_pending_years, next_lok_adalat, is_demo)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'2026-12-12',true) ON CONFLICT (code) DO UPDATE SET is_demo = true`,
       [...extraCourt]
     );
   }
@@ -710,30 +717,30 @@ export async function seedSampleAll(db: pg.Client, haveNodes: ReadonlySet<string
   // -------------------------------------------------------------------------
   // 9. Public Works, Contractors, Debarments, Penalties, Ground-Truthing Scores & Schemes
   // -------------------------------------------------------------------------
-  const cActive2 = (await db.query<{ id: string }>(`INSERT INTO works.contractors (legal_name, grade, status, created_by) VALUES ('Yamuna Urban Roads & Drainage LLP', 'CLASS_B', 'ACTIVE', $1) RETURNING id`, [deptheadId])).rows[0]!.id;
-  const cSuspended = (await db.query<{ id: string }>(`INSERT INTO works.contractors (legal_name, grade, status, created_by) VALUES ('Doab Electrical & Solar Erectors', 'CLASS_A', 'SUSPENDED', $1) RETURNING id`, [deptheadId])).rows[0]!.id;
-  const cDebarred = (await db.query<{ id: string }>(`INSERT INTO works.contractors (legal_name, grade, status, created_by) VALUES ('Substandard Allied Suppliers Co.', 'CLASS_C', 'DEBARRED', $1) RETURNING id`, [deptheadId])).rows[0]!.id;
+  const cActive2 = (await db.query<{ id: string }>(`INSERT INTO works.contractors (legal_name, grade, status, created_by, is_demo) VALUES ('Yamuna Urban Roads & Drainage LLP', 'CLASS_B', 'ACTIVE', $1, true) RETURNING id`, [deptheadId])).rows[0]!.id;
+  const cSuspended = (await db.query<{ id: string }>(`INSERT INTO works.contractors (legal_name, grade, status, created_by, is_demo) VALUES ('Doab Electrical & Solar Erectors', 'CLASS_A', 'SUSPENDED', $1, true) RETURNING id`, [deptheadId])).rows[0]!.id;
+  const cDebarred = (await db.query<{ id: string }>(`INSERT INTO works.contractors (legal_name, grade, status, created_by, is_demo) VALUES ('Substandard Allied Suppliers Co.', 'CLASS_C', 'DEBARRED', $1, true) RETURNING id`, [deptheadId])).rows[0]!.id;
 
   const wSolar = (
     await db.query<{ id: string }>(
-      `INSERT INTO works.contracts (contract_number, title_en, title_hi, entity_id, node_id, contractor_id, value_inr, security_deposit, awarded_on, dlp_months, fund_source, site_lat, site_lng, source_ref, status)
-       VALUES ('SLR-D144-2026-03', 'Installation of 180 Solar High-Mast Streetlights across Dadri Gram Panchayats', 'दादरी ग्राम पंचायतों में 180 सोलर हाई-मास्ट लाइट स्थापना', $1, $2, $3, 3600000, 180000, '2026-08-10', 36, 'MPLAD & Gram Swaraj Fund', 28.5490, 77.5610, 'WO/PWR/2026/078', 'AWARDED')
+      `INSERT INTO works.contracts (contract_number, title_en, title_hi, entity_id, node_id, contractor_id, value_inr, security_deposit, awarded_on, dlp_months, fund_source, site_lat, site_lng, source_ref, status, is_demo)
+       VALUES ('SLR-D144-2026-03', 'Installation of 180 Solar High-Mast Streetlights across Dadri Gram Panchayats', 'दादरी ग्राम पंचायतों में 180 सोलर हाई-मास्ट लाइट स्थापना', $1, $2, $3, 3600000, 180000, '2026-08-10', 36, 'MPLAD & Gram Swaraj Fund', 28.5490, 77.5610, 'WO/PWR/2026/078', 'AWARDED', true)
        ON CONFLICT (contract_number) DO NOTHING RETURNING id`,
       [ent.get('D144_POWER') ?? null, dadriBlk, cSuspended]
     )
   ).rows[0]?.id;
   const wSchool = (
     await db.query<{ id: string }>(
-      `INSERT INTO works.contracts (contract_number, title_en, title_hi, entity_id, node_id, contractor_id, value_inr, security_deposit, awarded_on, dlp_months, fund_source, site_lat, site_lng, source_ref, status)
-       VALUES ('EDU-D144-2026-04', 'Smart Classroom Block & Toilets — Govt Senior Secondary School Dadri', 'राजकीय विद्यालय दादरी में स्मार्ट कक्षा एवं शौचालय निर्माण', $1, 'D144', $2, 6200000, 310000, '2026-07-01', 24, 'Samagra Shiksha Abhiyan', 28.5512, 77.5498, 'WO/EDU/2026/031', 'IN_PROGRESS')
+      `INSERT INTO works.contracts (contract_number, title_en, title_hi, entity_id, node_id, contractor_id, value_inr, security_deposit, awarded_on, dlp_months, fund_source, site_lat, site_lng, source_ref, status, is_demo)
+       VALUES ('EDU-D144-2026-04', 'Smart Classroom Block & Toilets — Govt Senior Secondary School Dadri', 'राजकीय विद्यालय दादरी में स्मार्ट कक्षा एवं शौचालय निर्माण', $1, 'D144', $2, 6200000, 310000, '2026-07-01', 24, 'Samagra Shiksha Abhiyan', 28.5512, 77.5498, 'WO/EDU/2026/031', 'IN_PROGRESS', true)
        ON CONFLICT (contract_number) DO NOTHING RETURNING id`,
       [ent.get('D144_EDUCATION') ?? null, cActive2]
     )
   ).rows[0]?.id;
   const wTerminated = (
     await db.query<{ id: string }>(
-      `INSERT INTO works.contracts (contract_number, title_en, title_hi, entity_id, node_id, contractor_id, value_inr, security_deposit, awarded_on, dlp_months, fund_source, site_lat, site_lng, source_ref, status)
-       VALUES ('MUN-D144-2026-05', 'Desilting & RCC Slabs on Surajpur Bypass Nullah (Terminated for Substandard Concrete)', 'सूरजपुर बाईपास नाला सफाई व स्लैब (खराब गुणवत्ता के कारण निरस्त)', $1, 'D144', $2, 2100000, 105000, '2026-03-15', 12, '15th Finance Commission ULB Grant', 28.5190, 77.4920, 'WO/MUN/2026/019', 'TERMINATED')
+      `INSERT INTO works.contracts (contract_number, title_en, title_hi, entity_id, node_id, contractor_id, value_inr, security_deposit, awarded_on, dlp_months, fund_source, site_lat, site_lng, source_ref, status, is_demo)
+       VALUES ('MUN-D144-2026-05', 'Desilting & RCC Slabs on Surajpur Bypass Nullah (Terminated for Substandard Concrete)', 'सूरजपुर बाईपास नाला सफाई व स्लैब (खराब गुणवत्ता के कारण निरस्त)', $1, 'D144', $2, 2100000, 105000, '2026-03-15', 12, '15th Finance Commission ULB Grant', 28.5190, 77.4920, 'WO/MUN/2026/019', 'TERMINATED', true)
        ON CONFLICT (contract_number) DO NOTHING RETURNING id`,
       [ent.get('D144_MUNICIPAL') ?? null, cDebarred]
     )

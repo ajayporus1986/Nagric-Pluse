@@ -161,6 +161,7 @@ services:
       SMS_PROVIDER: ${NP_SMS_PROVIDER:?}
       SMS_WEBHOOK_URL: ${NP_SMS_WEBHOOK_URL:-}
       SMS_WEBHOOK_SECRET: ${NP_SMS_WEBHOOK_SECRET:-}
+      DEMO_OTP: ${NP_DEMO_OTP:-false}
       MEDIA_DIR: /var/lib/nagrik-pulse/media
       MEDIA_SCANNER: ${NP_MEDIA_SCANNER:-clamd}
       CLAMD_HOST: ${NP_CLAMD_HOST:-clamav}
@@ -197,6 +198,7 @@ services:
       SMS_PROVIDER: ${NP_SMS_PROVIDER:?}
       SMS_WEBHOOK_URL: ${NP_SMS_WEBHOOK_URL:-}
       SMS_WEBHOOK_SECRET: ${NP_SMS_WEBHOOK_SECRET:-}
+      DEMO_OTP: ${NP_DEMO_OTP:-false}
       INTEG_ALLOWED_HOSTS: ${NP_INTEG_ALLOWED_HOSTS:-}
     secrets: [audit_signing_key]
     depends_on: { migrate: { condition: service_completed_successfully } }

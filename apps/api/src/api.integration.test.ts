@@ -37,7 +37,9 @@ import { aggCellLeafHash, batchSignMessage, merkleRoot } from './agg/merkle.js';
 import { keyIdOf, signCheckpoint } from './audit/checkpoint.js';
 import { mccBundleMessage } from './mcc/routes.js';
 import { verifyLotDraw } from './gov/routes.js';
+import { DEMO_CITIZENS } from './citizen/demo-otp.js';
 import type { OtpSender } from './citizen/otp-sender.js';
+import { seedDemoCitizens } from './scripts/seed-demo.js';
 import { dispatchNotifications, enqueueNotifications, inQuietHours } from './notify/jobs.js';
 import { solvePow } from './intake/limits.js';
 import { CapturingSms } from './notify/sms.js';
@@ -1436,8 +1438,25 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     const pack = (await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${g}/bridge-pack`, headers: { cookie: me.cookie } })).json();
     expect(pack).toMatchObject({ onPlatform: false, office: { id: off } });
     expect(pack.text).toContain('Drain choked');
-    expect(pack.text).toContain('5 days');
+    // This letter goes to CPGRAMS in the citizen's own name, so it may not assert a
+    // statutory deadline the platform cannot stand behind. Until a human confirms
+    // the Act notifying this service at this node (registry.services
+    // source_act_verified, see db/migrations/0055_demo_provenance.sql), it asks for
+    // action and a reply WITHOUT naming a time limit.
+    expect(pack.text).not.toContain('5 days');
+    expect(pack.text).not.toContain('statutory time limit');
+    expect(pack.text).toContain('timeline notified for this service');
     expect(pack.destinations.map((d: { channel: string }) => d.channel)).toEqual(['CPGRAMS', 'STATE_PORTAL', 'POST']);
+    // Once the Act is confirmed, the statutory sentence comes back.
+    await rl.query(
+      `UPDATE registry.services SET source_act_en = $1, source_act_hi = $2, source_act_verified = true
+        WHERE id = (SELECT service_id FROM intake.grievances WHERE id = $3)`,
+      ['Uttar Pradesh Janhit Guarantee Adhiniyam, 2011', 'उत्तर प्रदेश जनहित गारंटी अधिनियम, 2011', g]
+    );
+    const packVerified = (await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${g}/bridge-pack`, headers: { cookie: me.cookie } })).json();
+    expect(packVerified.text).toContain('5 days');
+    expect(packVerified.text).toContain('Janhit Guarantee Adhiniyam');
+    expect(packVerified.text).toContain('The statutory time limit for this service is 5 days');
     expect((await app.inject({ method: 'POST', url: `/api/v1/citizen/grievances/${g}/external-refs`, headers: me, payload: { channel: 'CPGRAMS', reference: 'GOVUP/E/2026/0012345', submittedOn: '2026-12-01' } })).statusCode).toBe(201);
     expect((await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${g}/bridge-pack`, headers: { cookie: me.cookie } })).json().references).toEqual([expect.objectContaining({ channel: 'CPGRAMS', remindAfter: expect.stringMatching(/2026-12-31/) })]);
 
@@ -3640,5 +3659,169 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     }
 
     await rl.end();
+  });
+
+  // ---- Development-only fixed-OTP demo identities -------------------------
+  // Placed last: it creates extra citizens and citizen audit events, so running it
+  // earlier would change the counts the citizen and audit tests above assert on.
+  it('gives the demo numbers a fixed OTP in development, refuses the facility in production, and leaves real numbers untouched', async () => {
+    // 1. Production refuses to boot with the facility on, naming DEMO_OTP as the
+    //    problem — the same treatment core/config.ts gives the console SMS stub.
+    const prodEnv = {
+      NODE_ENV: 'production', COOKIE_SECURE: 'true', PUBLIC_ORIGIN: 'https://pod.example.gov.in',
+      SMS_PROVIDER: 'webhook', SMS_WEBHOOK_URL: 'https://sms.example.gov.in/send', SMS_WEBHOOK_SECRET: 'at-least-sixteen-chars',
+      MEDIA_SCANNER: 'clamd', CITIZEN_LOOKUP_KEY: randomBytes(32).toString('base64'),
+      FIELD_ENCRYPTION_KEYS: `v1:${randomBytes(32).toString('base64')}`, FIELD_ENCRYPTION_ACTIVE_KEY: 'v1'
+    };
+    const problemsOf = (env: Record<string, string>): string[] => {
+      try {
+        loadConfig(env);
+        return [];
+      } catch (e) {
+        return ((e as { detail?: { problems?: string[] } }).detail?.problems ?? []);
+      }
+    };
+    expect(problemsOf({ ...prodEnv, DEMO_OTP: 'true' })).toEqual(expect.arrayContaining([expect.stringContaining('DEMO_OTP')]));
+    // Without it, DEMO_OTP is never the complaint (the per-module URLs still are).
+    expect(problemsOf(prodEnv).filter((x) => x.includes('DEMO_OTP'))).toEqual([]);
+    // Development accepts it.
+    expect(loadConfig({ NODE_ENV: 'development', DATABASE_URL: ownerUrl, PUBLIC_ORIGIN: 'http://localhost:5173', DEMO_OTP: 'true', FIELD_ENCRYPTION_KEYS: `v1:${randomBytes(32).toString('base64')}`, FIELD_ENCRYPTION_ACTIVE_KEY: 'v1' }).DEMO_OTP).toBe(true);
+
+    // 2. With the facility off (the suite's own app), the demo numbers are not even
+    //    valid mobile numbers and the listing route does not exist.
+    expect((await app.inject('/api/v1/citizen/demo-identities')).json().error.code).toBe('NP-DEMO-0001');
+    const whileOff = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: DEMO_CITIZENS[1]!.mobile, nodeId: 'D144' } });
+    expect(whileOff.json().error.code).toBe('NP-CIT-0002');
+
+    // 3. A second app with the facility on, sharing the same database. Its citizen
+    //    lookup key is explicit so the seeder below hashes the demo numbers the same way.
+    const lookupKey = randomBytes(32).toString('base64');
+    const demoCfg = loadConfig({
+      NODE_ENV: 'test', LOG_LEVEL: 'fatal', PUBLIC_ORIGIN: 'http://localhost:5173', COOKIE_SECURE: 'false',
+      DATABASE_URL: ownerUrl, DEMO_OTP: 'true', CITIZEN_LOOKUP_KEY: lookupKey,
+      FIELD_ENCRYPTION_KEYS: `v1:${ring.keys.get('v1')!.toString('base64')}`, FIELD_ENCRYPTION_ACTIVE_KEY: 'v1',
+      MEDIA_DIR: mkdtempSync(path.join(tmpdir(), 'np-demo-media-')), RATE_LIMIT_PER_IP_PER_MIN: '100000'
+    });
+    const demoApp = await buildApp(
+      { cfg: demoCfg, log: createLogger('demo-test', 'fatal'), pools, policy, ring, otpSender },
+      registerRoutes
+    );
+    try {
+      // The listing carries every documented number and code.
+      const listed = await demoApp.inject('/api/v1/citizen/demo-identities');
+      expect(listed.statusCode, listed.body).toBe(200);
+      expect(listed.json().identities.map((i: { mobileNumber: string; otp: string }) => [i.mobileNumber, i.otp]))
+        .toEqual(DEMO_CITIZENS.map((d) => [d.mobile, d.otp]));
+
+      // Seed the demo citizens with the same keys this app uses, so signing in
+      // adopts the seeded rows rather than registering fresh ones.
+      const envBefore = { k: process.env.FIELD_ENCRYPTION_KEYS, a: process.env.FIELD_ENCRYPTION_ACTIVE_KEY, l: process.env.CITIZEN_LOOKUP_KEY };
+      process.env.FIELD_ENCRYPTION_KEYS = `v1:${ring.keys.get('v1')!.toString('base64')}`;
+      process.env.FIELD_ENCRYPTION_ACTIVE_KEY = 'v1';
+      process.env.CITIZEN_LOOKUP_KEY = lookupKey;
+      const seedClient = new pg.Client({ connectionString: ownerUrl });
+      await seedClient.connect();
+      try {
+        // The seeder attaches the demo grievances to these service codes, and files
+        // the statutory appeal only when the certificate service exists — on a
+        // seeded pod they come from india-ministries-services.ts, which this suite
+        // does not run. source_act_en/_hi are supplied because 0055 dropped the
+        // column DEFAULT that used to name an Act nobody had verified.
+        for (const [code, nameEn, nameHi, dept] of [
+          ['water_supply_repair', 'Drinking water supply repair', 'पेयजल आपूर्ति मरम्मत', 'Jal Nigam'],
+          ['road_pothole_repair', 'Road pothole repair', 'सड़क गड्ढा मरम्मत', 'Public Works'],
+          ['income_caste_domicile', 'Income, caste and domicile certificate', 'आय, जाति एवं निवास प्रमाण पत्र', 'Revenue']
+        ]) {
+          await seedClient.query(
+            `INSERT INTO registry.services (node_id, code, name_en, name_hi, department_en, department_hi, sla_days, created_by, source_act_en, source_act_hi, source_act_verified, is_demo)
+             VALUES ('D144', $1, $2, $3, $4, $4, 7, $5, 'DEMO DATA — statutory source not verified', 'डेमो डेटा — वैधानिक स्रोत असत्यापित', false, true)
+             ON CONFLICT (node_id, code) DO NOTHING`,
+            [code, nameEn, nameHi, dept, ids.get('dm1')]
+          );
+        }
+        await seedDemoCitizens(seedClient, new Set(['IN', 'UP', 'D144', 'SUB_A', 'SUB_B']));
+      } finally {
+        await seedClient.end();
+        process.env.FIELD_ENCRYPTION_KEYS = envBefore.k;
+        process.env.FIELD_ENCRYPTION_ACTIVE_KEY = envBefore.a;
+        if (envBefore.l === undefined) delete process.env.CITIZEN_LOOKUP_KEY;
+        else process.env.CITIZEN_LOOKUP_KEY = envBefore.l;
+      }
+
+      /** Signs a demo number in on the demo app using its documented code. */
+      const demoSignIn = async (mobile: string, otp: string) => {
+        const rq = await demoApp.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'D144' } });
+        expect(rq.statusCode, rq.body).toBe(200);
+        // The sender is called exactly as for a real number; only the code is fixed.
+        expect(otpSender.sent.get(mobile)).toBe(otp);
+        const v = await demoApp.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'D144', otp } });
+        expect(v.statusCode, v.body).toBe(200);
+        return { cookie: citizenCookieOf(v), csrf: v.json().csrfToken as string };
+      };
+
+      // A wrong guess against a demo number is still rejected and still counted:
+      // the fixed code does not bypass the attempt bookkeeping.
+      const newDemo = DEMO_CITIZENS.find((d) => d.state === 'NEW')!;
+      expect((await demoApp.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: newDemo.mobile, nodeId: 'D144' } })).statusCode).toBe(200);
+      expect((await demoApp.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: newDemo.mobile, nodeId: 'D144', otp: '000000' } })).json().error.code).toBe('NP-CIT-0003');
+
+      // 3a. The NEW identity registers on first verification and has no grievances.
+      const sNew = await demoSignIn(newDemo.mobile, newDemo.otp);
+      const mineNew = await demoApp.inject({ method: 'GET', url: '/api/v1/citizen/grievances', headers: { cookie: sNew.cookie } });
+      expect(mineNew.statusCode, mineNew.body).toBe(200);
+      expect(mineNew.json().grievances).toHaveLength(0);
+
+      // 3b. Each remaining identity lands in its own documented state.
+      const stateOf = async (state: string) => {
+        const d = DEMO_CITIZENS.find((x) => x.state === state)!;
+        const s = await demoSignIn(d.mobile, d.otp);
+        const mine = await demoApp.inject({ method: 'GET', url: '/api/v1/citizen/grievances', headers: { cookie: s.cookie } });
+        expect(mine.statusCode, mine.body).toBe(200);
+        return (mine.json().grievances as { referenceCode: string; status: string }[])
+          .map((g) => `${g.status} ${g.referenceCode}`).sort();
+      };
+      expect(await stateOf('OPEN_GRIEVANCES')).toEqual(['IN_PROGRESS NP-DEMO-0002-02', 'NEW NP-DEMO-0002-01']);
+      expect(await stateOf('CLOSED_CONFIRMED')).toEqual(['CLOSED NP-DEMO-0003-01', 'RESOLVED NP-DEMO-0003-02']);
+      expect(await stateOf('APPEAL_IN_PROGRESS')).toEqual(['REJECTED NP-DEMO-0004-01']);
+      expect(await stateOf('CONSENT_WITHDRAWN')).toEqual([]);
+
+      // The consent-withdrawn identity really has every purpose withdrawn, and the
+      // appeal identity really has a first appeal listed for hearing.
+      const o = new pg.Client({ connectionString: ownerUrl });
+      await o.connect();
+      try {
+        const withdrawn = await o.query<{ n: string }>(
+          `SELECT count(*)::text AS n FROM consent.records r JOIN citizen.citizens c ON c.id = r.citizen_id
+            WHERE c.display_name = $1 AND NOT r.granted`,
+          [DEMO_CITIZENS.find((d) => d.state === 'CONSENT_WITHDRAWN')!.displayName]
+        );
+        expect(Number(withdrawn.rows[0]!.n)).toBe(3);
+        const appeals = await o.query<{ status: string; hearings: string }>(
+          `SELECT a.status, (SELECT count(*)::text FROM appeal.hearings h WHERE h.appeal_id = a.id) AS hearings
+             FROM appeal.appeals a JOIN intake.grievances g ON g.id = a.grievance_id
+            WHERE g.reference_code = 'NP-DEMO-0004-01'`
+        );
+        expect(appeals.rows[0]).toMatchObject({ status: 'HEARING', hearings: '1' });
+        // The anonymous resolved case exists and belongs to no citizen, which is what
+        // makes it the record proving the closure sweep never auto-closes it.
+        const anon = await o.query<{ citizen_id: string | null; status: string }>(
+          `SELECT citizen_id, status FROM intake.grievances WHERE reference_code = 'NP-DEMO-ANON-01'`
+        );
+        expect(anon.rows[0]).toEqual({ citizen_id: null, status: 'RESOLVED' });
+      } finally {
+        await o.end();
+      }
+
+      // 4. A real number on the very same app is unaffected: it still gets a random
+      //    six-digit code, and it is certainly not one of the published demo codes.
+      const realMobile = '+919123457777';
+      expect((await demoApp.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: '9123457777', nodeId: 'D144' } })).statusCode).toBe(200);
+      const realOtp = otpSender.sent.get(realMobile)!;
+      expect(realOtp).toMatch(/^\d{6}$/);
+      expect(DEMO_CITIZENS.map((d) => d.otp)).not.toContain(realOtp);
+      expect((await demoApp.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: '9123457777', nodeId: 'D144', otp: realOtp } })).statusCode).toBe(200);
+    } finally {
+      await demoApp.close();
+    }
   });
 });
