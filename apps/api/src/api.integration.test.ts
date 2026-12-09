@@ -3305,10 +3305,22 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     const t1 = await app.inject({ method: 'POST', url: '/api/v1/public/voice/converse', payload: { nodeId: 'D144', locale: 'en', workflow: 'GRIEVANCE', utterance: 'Broken water pipe in street' } });
     expect(t1.statusCode, t1.body).toBe(201);
     expect(t1.json().readyToSubmit).toBe(false);
-    const t2 = await app.inject({ method: 'POST', url: '/api/v1/public/voice/converse', payload: { sessionId: t1.json().sessionId, nodeId: 'D144', locale: 'en', workflow: 'GRIEVANCE', utterance: 'PIN 201306 Dadri' } });
+    // NP-SEC: the session secret is handed over exactly once, at creation.
+    const voiceSecret = t1.json().sessionSecret as string;
+    expect(voiceSecret).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    const t2 = await app.inject({
+      method: 'POST', url: '/api/v1/public/voice/converse',
+      payload: { sessionId: t1.json().sessionId, sessionSecret: voiceSecret, nodeId: 'D144', locale: 'en', workflow: 'GRIEVANCE', utterance: 'PIN 201306 Dadri' }
+    });
     expect(t2.statusCode, t2.body).toBe(200);
     expect(t2.json().readyToSubmit).toBe(true);
     expect(t2.json().captured.pinCode).toBe('201306');
+    // A continuation returns the captured draft and the prior turns, so the id
+    // alone must not be enough.
+    expect((await app.inject({
+      method: 'POST', url: '/api/v1/public/voice/converse',
+      payload: { sessionId: t1.json().sessionId, nodeId: 'D144', locale: 'en', workflow: 'GRIEVANCE', utterance: 'who is this' }
+    })).json().error.code).toBe('NP-SEC-0002');
   });
 
   it('0042-0043 enterprise: Hierarchy CRUD, Officers & Vacancies, Policy Simulator Compare, Council Quorum, JIT SoD, Jansunwai Slots, 5 Engines & BI Exports', async () => {

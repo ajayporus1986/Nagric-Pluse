@@ -261,7 +261,14 @@ export function registerCrimeRoutes(app: App, deps: AppDeps): void {
       const b = req.body;
       policy.node(b.nodeId);
       const cit = await optionalCitizen(req);
-      if (b.disclosureMode === 'FULL_DETAILS' && cit && !csrfValid(cit.token, typeof req.headers['x-csrf-token'] === 'string' ? req.headers['x-csrf-token'] : undefined)) {
+      // The CSRF check used to be conditional on `disclosureMode ===
+      // 'FULL_DETAILS'`, a field of the request body — so the attacker chose
+      // whether it ran. Identity is attached for SEMI_ANONYMOUS too
+      // (`storeCitizenId` below stores citizen_id for every mode but
+      // ANONYMOUS), so a cross-site POST could file a named-but-sealed report
+      // against a signed-in citizen. Whenever a citizen session is presented,
+      // the token that only a same-origin response can reveal is required.
+      if (cit && !csrfValid(cit.token, typeof req.headers['x-csrf-token'] === 'string' ? req.headers['x-csrf-token'] : undefined)) {
         throw new AppError('NP-CSRF-0001', {});
       }
       if (b.disclosureMode !== 'FULL_DETAILS' || !cit) {
