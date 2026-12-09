@@ -1248,10 +1248,15 @@ export async function seedDemoCoverage(db: pg.Client, haveNodes: ReadonlySet<str
       );
     }
   });
+  // A merged duplicate leaves its filer as a co-reporter on the surviving case.
+  // Deliberately between two SAMPLE citizens, not the demo identities: a
+  // co-reported grievance shows up in GET /citizen/grievances, so hanging one off
+  // a demo identity would quietly change the state that identity is documented to
+  // land in.
   await ifEmpty('intake.co_reporters', async () => {
-    const primary = await db.query<{ id: string }>(`SELECT id FROM intake.grievances WHERE reference_code = 'NP-DEMO-0002-01'`);
+    const primary = await db.query<{ id: string }>(`SELECT id FROM intake.grievances WHERE reference_code = 'NP-D144-900001'`);
     const dup = await db.query<{ id: string; citizen_id: string | null }>(
-      `SELECT id, citizen_id FROM intake.grievances WHERE reference_code = 'NP-DEMO-0003-01'`
+      `SELECT id, citizen_id FROM intake.grievances WHERE reference_code = 'NP-D144-900008'`
     );
     if (!primary.rows[0] || !dup.rows[0]?.citizen_id) return;
     await db.query(
