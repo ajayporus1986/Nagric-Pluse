@@ -37,7 +37,6 @@ export function envRingAndLookup(): { ring: KeyRing; hmacKey: Buffer } {
       throw new Error('FIELD_ENCRYPTION_KEYS must be set: refusing to seed with a key committed to the repository');
     }
     const generated = `v1:${randomBytes(32).toString('base64')}`;
-    // eslint-disable-next-line no-console
     console.warn(
       'FIELD_ENCRYPTION_KEYS is not set; generating a single-use random ring. Sample ciphertext and mobile lookup hashes will not be readable by a run with different keys.'
     );

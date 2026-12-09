@@ -33,7 +33,6 @@ import type { App, AppDeps } from '../http/app.js';
 import { authOf, rolesOf } from '../http/app.js';
 import { recordScope } from '../http/scope.js';
 import { activeMccRestriction } from '../mcc/routes.js';
-import { sha256 } from '../security/crypto.js';
 import { anonRef, ipBucket, ipPseudonymKey } from '../security/pseudonym.js';
 
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
