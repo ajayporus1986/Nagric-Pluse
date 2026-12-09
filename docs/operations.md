@@ -158,7 +158,7 @@ in production with it set**, exactly as it refuses `SMS_PROVIDER=console`
 | --- | --- | --- |
 | `+91 5550000001` | `100001` | Brand new: the account is created on first verification and has no grievances |
 | `+91 5550000002` | `100002` | Two grievances in flight — one `NEW`, one `IN_PROGRESS` with a four-step responder action trail |
-| `+91 5550000003` | `100003` | One grievance at `CLOSED` with the citizen closure confirmation recorded and a six-step trail |
+| `+91 5550000003` | `100003` | One grievance at `CLOSED` with the citizen closure confirmation recorded and a six-step trail, plus one resolved, disputed and re-resolved with the confirmation window reopened |
 | `+91 5550000004` | `100004` | A `REJECTED` grievance with a level-1 statutory appeal filed and listed for hearing |
 | `+91 5550000005` | `100005` | Every DPDP consent purpose withdrawn, plus an open erasure request |
 
@@ -180,6 +180,13 @@ consumption and both rate-limit buckets are the ordinary code path, and a real
 number's behaviour — including timing — is unchanged. Signing in as
 `+915550000001` once makes it no longer brand new; rebuild the database (or
 delete that citizen row) to get the first-registration journey back.
+
+One grievance is deliberately **anonymous** and sits at `RESOLVED` with its
+confirmation window already past (`NP-DEMO-ANON-01`, receipt
+`NP_Demo_Anon_Resolved_Receipt_2026_00000001`). The closure sweep must leave it
+alone: there is no one to ask for confirmation, so only an explicit staff
+closure may end an anonymous case. If that row ever turns up `CLOSED` with
+`auto_closed = true`, the sweep has regressed.
 
 The demo citizens are created by `seed-public.js`, which also fills the module
 tables the sample seeders leave empty (`apps/api/src/scripts/seed-demo.ts`).

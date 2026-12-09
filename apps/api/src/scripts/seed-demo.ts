@@ -111,10 +111,15 @@ export async function seedDemoCitizens(db: pg.Client, haveNodes: ReadonlySet<str
     return id;
   };
 
-  /** Creates (or finds) a grievance by reference code, in a given status. */
+  /**
+   * Creates (or finds) a grievance by reference code, in a given status. Pass
+   * `citizenId: null` with `receipt` for an anonymous filing: intake.grievances
+   * enforces that an anonymous grievance has no citizen and no stored IP, and
+   * that only an anonymous one may carry a receipt hash.
+   */
   const ensureGrievance = async (g: {
-    ref: string; nodeId: string; svcId: string | null; entId: string | null; citizenId: string;
-    status: string; subject: string; desc: string; escalation?: number; overdue?: boolean;
+    ref: string; nodeId: string; svcId: string | null; entId: string | null; citizenId: string | null;
+    status: string; subject: string; desc: string; escalation?: number; overdue?: boolean; receipt?: string;
   }): Promise<string> => {
     const found = await db.query<{ id: string }>('SELECT id FROM intake.grievances WHERE reference_code = $1', [g.ref]);
     if (found.rows[0]) return found.rows[0].id;
@@ -124,12 +129,14 @@ export async function seedDemoCitizens(db: pg.Client, haveNodes: ReadonlySet<str
       `INSERT INTO intake.grievances
          (id, reference_code, node_id, service_id, entity_id, citizen_id, complainant_type, subject, description,
           locale, subtype, sla_days, sla_due_at, summary_scrubbed, escalation_level, shareable,
-          pin_code, post_office, address_line, location_lat, location_lng, status, resolved_at)
-       VALUES ($1,$2,$3,$4,$5,$6,'CITIZEN',$7,$8,'en','STANDARD',7,${dueExpr},$8,$9,true,
-               '201306','Surajpur SO','Demo address line, Sector 20', 28.5355, 77.3910, $10, $11)`,
+          pin_code, post_office, address_line, location_lat, location_lng, status, resolved_at, receipt_hash)
+       VALUES ($1,$2,$3,$4,$5,$6,$12,$7,$8,'en','STANDARD',7,${dueExpr},$8,$9,true,
+               '201306','Surajpur SO','Demo address line, Sector 20', 28.5355, 77.3910, $10, $11, $13)`,
       [
         id, g.ref, g.nodeId, g.svcId, g.entId, g.citizenId, g.subject, g.desc, g.escalation ?? 0, g.status,
-        g.status === 'RESOLVED' || g.status === 'CLOSED' ? new Date(Date.now() - 2 * 86_400_000) : null
+        g.status === 'RESOLVED' || g.status === 'CLOSED' ? new Date(Date.now() - 2 * 86_400_000) : null,
+        g.citizenId === null ? 'ANONYMOUS' : 'CITIZEN',
+        g.receipt ? sha256(g.receipt) : null
       ]
     );
     await db.query(
@@ -242,6 +249,41 @@ export async function seedDemoCitizens(db: pg.Client, haveNodes: ReadonlySet<str
       { kind: 'RESOLVE', from: 'RESPONSE_SUBMITTED', to: 'REVIEWED', comment: 'Resolution reviewed by the office head.' },
       { kind: 'CLOSE', from: 'REVIEWED', to: 'CLOSED', comment: 'Citizen confirmed the fix; file closed.' }
     ]);
+
+    // Disputed after resolution, then resolved again. The confirmation window is
+    // reopened — confirmed back to NULL with a fresh expiry while the citizen's
+    // dispute_note stays on the record — which is the state a second RESOLVE
+    // produces. Worth having as a record because it is a state the workflow could
+    // not previously reach: a RESOLVE after a dispute left the window closed.
+    const disputed = await ensureGrievance({
+      ref: 'NP-DEMO-0003-02', nodeId: 'D144', svcId: svcRoad, entId: entPwd, citizenId: cid,
+      status: 'RESOLVED', subject: 'Demo: pothole repair disputed by the complainant, then re-resolved',
+      desc: 'Demo grievance resolved once, disputed by the citizen as incomplete, then resolved again — so the closure-confirmation window is open for a second time.'
+    });
+    await db.query(
+      `INSERT INTO "case".assignments (grievance_id, node_id, assignee_user_id, assigned_by) VALUES ($1,'D144',$2,$3) ON CONFLICT DO NOTHING`,
+      [disputed, officerId, dmId]
+    );
+    await db.query(
+      `INSERT INTO "case".closure_confirmations (grievance_id, window_expires_at, confirmed, confirmed_at, dispute_note, auto_closed)
+       SELECT $1, now() + interval '6 days', NULL, NULL,
+              'Demo dispute: only half the carriageway was patched and the drain cover is still missing.', false
+       WHERE NOT EXISTS (SELECT 1 FROM "case".closure_confirmations WHERE grievance_id = $1)`,
+      [disputed]
+    );
+    await db.query(
+      `INSERT INTO intake.grievance_events (grievance_id, from_status, to_status, note, actor_user_id)
+       SELECT $1, 'RESOLVED', 'IN_PROGRESS', 'Demo: citizen disputed the resolution, so the case was reopened.', NULL
+       WHERE NOT EXISTS (SELECT 1 FROM intake.grievance_events WHERE grievance_id = $1 AND to_status = 'IN_PROGRESS')`,
+      [disputed]
+    );
+    await ensureTaskTrail(disputed, 'D144', 'RESPONSE_SUBMITTED', [
+      { kind: 'ASSIGN', from: null, to: 'ASSIGNED', comment: 'Assigned to the PWD section officer.' },
+      { kind: 'START_PROCESSING', from: 'ASSIGNED', to: 'IN_PROGRESS', comment: 'Patching gang scheduled.' },
+      { kind: 'RESOLVE', from: 'IN_PROGRESS', to: 'RESPONSE_SUBMITTED', comment: 'First resolution: pothole patched.' },
+      { kind: 'START_PROCESSING', from: 'RESPONSE_SUBMITTED', to: 'IN_PROGRESS', comment: 'Reopened after the citizen disputed the resolution.' },
+      { kind: 'RESOLVE', from: 'IN_PROGRESS', to: 'RESPONSE_SUBMITTED', comment: 'Second resolution: remaining half patched and the drain cover replaced.' }
+    ]);
   }
 
   // --- +915550000004 — rejected, appealed, listed for hearing ---------------
@@ -314,6 +356,36 @@ export async function seedDemoCitizens(db: pg.Client, haveNodes: ReadonlySet<str
        ON CONFLICT (person_ref, publisher_class) DO UPDATE SET opted_in = false`,
       [`demo:${cid}`]
     );
+  }
+
+  // --- an anonymous grievance sitting at RESOLVED ---------------------------
+  // The worker promises never to auto-close an anonymous grievance (there is no
+  // one to ask for confirmation), so this row is the record that demonstrates it:
+  // it is RESOLVED with its confirmation window already past, and the closure
+  // sweep must still leave it alone rather than closing it after seven days.
+  // Looked up by receipt, never by citizen, because there is no citizen.
+  {
+    const anon = await ensureGrievance({
+      ref: 'NP-DEMO-ANON-01', nodeId: 'D144', svcId: svcRoad, entId: entPwd, citizenId: null,
+      status: 'RESOLVED', subject: 'Demo: anonymous report of an uncovered storm drain, resolved',
+      desc: 'Demo anonymous grievance resolved by the department. It must never be auto-closed: an anonymous filer cannot be asked to confirm, so only an explicit staff closure may end it.',
+      receipt: 'NP_Demo_Anon_Resolved_Receipt_2026_00000001'
+    });
+    await db.query(
+      `INSERT INTO "case".assignments (grievance_id, node_id, assignee_user_id, assigned_by) VALUES ($1,'D144',$2,$3) ON CONFLICT DO NOTHING`,
+      [anon, officerId, dmId]
+    );
+    await db.query(
+      `INSERT INTO "case".closure_confirmations (grievance_id, window_expires_at, confirmed, auto_closed)
+       SELECT $1, now() - interval '3 days', NULL, false
+       WHERE NOT EXISTS (SELECT 1 FROM "case".closure_confirmations WHERE grievance_id = $1)`,
+      [anon]
+    );
+    await ensureTaskTrail(anon, 'D144', 'RESPONSE_SUBMITTED', [
+      { kind: 'ASSIGN', from: null, to: 'ASSIGNED', comment: 'Assigned to the PWD drainage section.' },
+      { kind: 'START_PROCESSING', from: 'ASSIGNED', to: 'IN_PROGRESS', comment: 'Site inspected from the reported location.' },
+      { kind: 'RESOLVE', from: 'IN_PROGRESS', to: 'RESPONSE_SUBMITTED', comment: 'Drain cover cast and fitted; photographs attached to the file.' }
+    ]);
   }
 
   // One notification journey end to end: queued → sent, with its delivery
