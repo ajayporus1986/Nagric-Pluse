@@ -98,6 +98,16 @@ export function registerIamJitRoutes(app: App, deps: AppDeps): void {
     async (req) => {
       const auth = authOf(req);
       const b = req.body;
+      // `max_classification` is the ABAC gate the policy resolver consults
+      // (requiredClassification in @np/policy). Writing it here with no
+      // self-check let any holder of iam.users:update raise their own clearance
+      // to CONFIDENTIAL and read what the gate exists to withhold. The
+      // profile-change-request flow further down this same file exists
+      // precisely so an attribute change has an independent approver; a
+      // self-targeted change has to go through it.
+      if (req.params.id === auth.userId) {
+        throw new AppError('NP-SEC-0004', { reason: 'raise your own attributes through a profile change request' });
+      }
       await withTx(pools.iam, async (c) => {
         const prev = await c.query<{ history: unknown[]; max_classification: string; department_codes: string[] }>(
           'SELECT history, max_classification, department_codes FROM iam.user_attributes WHERE user_id = $1 FOR UPDATE',

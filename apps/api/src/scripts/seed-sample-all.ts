@@ -3,18 +3,53 @@
  * categories, tiers, and API flows so every workflow, queue, filter, dropdown,
  * escalation, appeal, dashboard, and tracking mechanism can be exercised live.
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { buildKeyRing, citizenLookupKey, decryptField, encryptField, hashPassword, lookupHash, sha256, type KeyRing } from '../security/crypto.js';
 import { computeVaultItemHash } from '../vault/routes.js';
 
-/** Shared by seed-demo.ts so both seeders derive the same lookup hashes. */
+/**
+ * Builds the key ring the sample data is encrypted under. Shared by
+ * seed-demo.ts so both seeders derive the same lookup hashes — which is also
+ * why the hardening below covers both.
+ *
+ * The fallbacks used to be `Buffer.alloc(32, 7)` as the AES-256-GCM field key
+ * and `Buffer.alloc(32, 9)` as the citizen lookup HMAC key — thirty-two bytes
+ * of 0x07 and of 0x09, in the repository. Anyone holding a dump of a database
+ * seeded without the environment set could decrypt every encrypted field and
+ * recompute every `mobile_hash`, which is the whole point of that HMAC. A
+ * seeded demo pod is exactly the sort of thing that gets a real mobile number
+ * typed into it, so "it is only sample data" is not an answer.
+ *
+ * There is no safe constant to fall back to, so there is no fallback: the
+ * caller sets the same keys the API runs with, or the seeder refuses. One
+ * exception, narrowly drawn — a random ring is generated when no keys are
+ * configured at all AND this is clearly not production, so a developer running
+ * the seeder for the first time still gets working sample data. The ciphertext
+ * is then unreadable by a later run with different keys, which is the honest
+ * consequence and is why it is printed.
+ */
 export function envRingAndLookup(): { ring: KeyRing; hmacKey: Buffer } {
-  const keysRaw = process.env.FIELD_ENCRYPTION_KEYS ?? `v1:${Buffer.alloc(32, 7).toString('base64')}`;
+  const keysRaw = process.env.FIELD_ENCRYPTION_KEYS;
+  const lookupRaw = process.env.CITIZEN_LOOKUP_KEY;
+  if (!keysRaw) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('FIELD_ENCRYPTION_KEYS must be set: refusing to seed with a key committed to the repository');
+    }
+    const generated = `v1:${randomBytes(32).toString('base64')}`;
+    console.warn(
+      'FIELD_ENCRYPTION_KEYS is not set; generating a single-use random ring. Sample ciphertext and mobile lookup hashes will not be readable by a run with different keys.'
+    );
+    const ring = buildKeyRing([generated], 'v1');
+    return { ring, hmacKey: citizenLookupKey(lookupRaw, ring) };
+  }
   const keys = keysRaw.split(',').map((s) => s.trim()).filter(Boolean);
   const active = process.env.FIELD_ENCRYPTION_ACTIVE_KEY ?? keys[0]?.split(':')[0] ?? 'v1';
   const ring = buildKeyRing(keys, active);
-  const hmacKey = citizenLookupKey(process.env.CITIZEN_LOOKUP_KEY ?? Buffer.alloc(32, 9).toString('base64'), ring);
+  // When CITIZEN_LOOKUP_KEY is unset, citizenLookupKey derives one by HKDF from
+  // the active field key — which is what the API does outside production too,
+  // so the seeder and the API agree. It is never a constant.
+  const hmacKey = citizenLookupKey(lookupRaw, ring);
   return { ring, hmacKey };
 }
 

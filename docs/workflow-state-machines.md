@@ -32,7 +32,7 @@ and nothing at all enforced the responder transitions.
 | case | `case.transfers` | `COMPLETED`, `FAILED` | Yes — *fixed in 0050* |
 | appeal | `appeal.appeals` | `DECIDED` | Yes, by officer action only |
 | consent | `consent.dsr_requests` | `DONE`, `REJECTED` | Yes, by DPO action only |
-| consent | `consent.retention_items` | `DISPOSED` | Yes, by an operator-triggered sweep |
+| consent | `consent.retention_items` | `DISPOSED` | Yes, after an independent approval, by an operator-triggered sweep |
 | consent | `consent.platform_complaints` | `ANSWERED`, `CLOSED` | Yes |
 | consent | `consent.legal_orders` | `COMPLIED`…`REJECTED` | Yes |
 | notify | `notify.outbox` | `SENT`, `FAILED`, `SUPPRESSED` | Yes — *hardened in 0050* |
@@ -50,8 +50,9 @@ and nothing at all enforced the responder transitions.
 
 Three enum values are declared but never written by any code path, and are left
 unused rather than invented: `media.objects.UPLOADED` (upload is one
-transaction, `PENDING` → `READY`), `integ.runs.SKIPPED`,
-`mover.outbound.SENT`, and `consent.retention_items.PENDING_APPROVAL`.
+transaction, `PENDING` → `READY`), `integ.runs.SKIPPED` and
+`mover.outbound.SENT`. `consent.retention_items.PENDING_APPROVAL` used to be a
+fourth; the sweep now writes it (see below).
 
 ---
 
@@ -202,17 +203,24 @@ made.
 
 ## consent — `consent.retention_items`
 
-`ACTIVE` → `REVIEW_DUE` → `DISPOSED`, with `LEGAL_HOLD` and
-`APPROVED_DISPOSAL` to the side. `sweepDueRetentionItems` (worker) moves
-`ACTIVE` → `REVIEW_DUE` and applies holds; `POST /privacy/retention/sweep`
-performs the shredding and writes `DISPOSED`.
+`ACTIVE` → `REVIEW_DUE` → `PENDING_APPROVAL` → `APPROVED_DISPOSAL` →
+`DISPOSED`, with `LEGAL_HOLD` to the side. `sweepDueRetentionItems` (worker)
+moves `ACTIVE` → `REVIEW_DUE` and applies holds. `POST
+/privacy/retention/sweep` moves every due, unheld item to `PENDING_APPROVAL`
+and returns the count as `awaitingApproval`; it shreds, and writes `DISPOSED`,
+only for items already at `APPROVED_DISPOSAL`. `POST
+/privacy/retention/:id/disposal-decide` is the one route that writes
+`APPROVED_DISPOSAL`, and it refuses an approval from the officer who owns the
+item (`NP-RET-0002`). A rejected disposal sets `LEGAL_HOLD`.
 
-Reachable. Two things worth knowing before testing it, neither changed here:
-`PENDING_APPROVAL` is never written by any code path, and the sweep shreds any
-due item that is not under a legal hold — it does not require
-`APPROVED_DISPOSAL` — so the dual-control `disposal-decide` route is advisory
-rather than a gate on disposal. A rejected disposal does block, because it sets
-`disposal_status = 'LEGAL_HOLD'`.
+Reachable, and the dual control is now a gate rather than advisory. Two changes
+made this work, recorded because the earlier behaviour is the surprising one:
+the sweep used to shred any due item not under a legal hold, so one officer
+could enrol a batch and destroy it in the same request; and `disposal-decide`
+was authorised at the root node, so no district Data Protection Officer could
+ever satisfy the gate — it is now authorised against the retention item's own
+`node_id`. Disposal therefore needs two officers who both hold
+`consent.requests:update` in the item's area.
 
 ## notify — `notify.outbox`
 

@@ -12,6 +12,7 @@ import { writeAudit } from '../audit/outbox.js';
 import { moduleRateLimit } from '../db/module-rate-limit.js';
 import { scrubPersonalData } from '../intake/scrub.js';
 import type { App, AppDeps } from '../http/app.js';
+import { ipBucket, ipPseudonymKey } from '../security/pseudonym.js';
 import { authOf, rolesOf } from '../http/app.js';
 
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
@@ -19,6 +20,13 @@ const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
 
 export function registerEmergencyRoutes(app: App, deps: AppDeps): void {
   const { pools, policy } = deps;
+  // A rate-limit bucket keyed on an unkeyed hash of the client IP, stored with a
+  // window_start in the same schema as the records themselves, is a reversible
+  // log of who was here and when: the whole IPv4 space hashes in minutes. The
+  // keyed pseudonym in security/pseudonym.ts is what crypto.ts and
+  // iam/rate-limit.ts already mandate for any low-entropy identifier.
+  const ipKey = ipPseudonymKey(deps.ring);
+
 
   app.post(
     '/api/v1/emergency/dispatch',
@@ -38,7 +46,7 @@ export function registerEmergencyRoutes(app: App, deps: AppDeps): void {
       }
     },
     async (req, reply) => {
-      await moduleRateLimit(pools.emergency, 'emergency', `emerg:${req.ip}`, 60, 60);
+      await moduleRateLimit(pools.emergency, 'emergency', ipBucket(ipKey, 'emerg', req.ip), 60, 60);
       const b = req.body;
       policy.node(b.nodeId);
       const t0 = Date.now();

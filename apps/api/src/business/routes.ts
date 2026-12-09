@@ -33,7 +33,8 @@ import { authOf, rolesOf } from '../http/app.js';
 import { citizenCookieName, csrfValid, loadCitizenSession, type CitizenAuthContext } from '../citizen/sessions.js';
 import { scrubPersonalData } from '../intake/scrub.js';
 import { verifyPow } from '../intake/limits.js';
-import { randomToken, sha256 } from '../security/crypto.js';
+import { randomToken, safeEqual, sha256 } from '../security/crypto.js';
+import { ipBucket, ipPseudonymKey } from '../security/pseudonym.js';
 import { businessProfileSchema, frictionReportSchema } from '@np/shared';
 
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
@@ -150,6 +151,13 @@ const caseCreateBody = z
 
 export function registerBusinessRoutes(app: App, deps: AppDeps): void {
   const { pools, policy, cfg } = deps;
+  // A rate-limit bucket keyed on an unkeyed hash of the client IP, stored with a
+  // window_start in the same schema as the records themselves, is a reversible
+  // log of who was here and when: the whole IPv4 space hashes in minutes. The
+  // keyed pseudonym in security/pseudonym.ts is what crypto.ts and
+  // iam/rate-limit.ts already mandate for any low-entropy identifier.
+  const ipKey = ipPseudonymKey(deps.ring);
+
   const cookieName = citizenCookieName(cfg.COOKIE_SECURE);
   const times = { idleMinutes: cfg.CITIZEN_SESSION_IDLE_MINUTES, absoluteHours: cfg.CITIZEN_SESSION_ABSOLUTE_HOURS };
 
@@ -344,7 +352,7 @@ export function registerBusinessRoutes(app: App, deps: AppDeps): void {
       } else {
         await verifyPow(deps, req.headers['x-pow']);
       }
-      await moduleRateLimit(pools.business, 'business', `biz-file:${sha256(req.ip).toString('hex')}`, 25, 3600);
+      await moduleRateLimit(pools.business, 'business', ipBucket(ipKey, 'biz-file', req.ip), 25, 3600);
 
       const citizenId = b.anonymous ? null : cit!.citizenId;
       const receiptSecret = randomToken();
@@ -464,21 +472,35 @@ export function registerBusinessRoutes(app: App, deps: AppDeps): void {
     };
   }
 
+  /**
+   * Tracking by reference code, with the receipt the filer was given.
+   *
+   * Reference codes come from one zero-padded sequence, so the code alone let
+   * anyone walk the corpus and read every MSME's enterprise name, subject,
+   * financial impact, inspection date and clarification exchange — a
+   * competitor's complaint file, one HTTP request at a time.
+   */
   app.get(
     '/api/v1/business/cases/lookup',
-    { config: { access: { kind: 'public' } }, schema: { querystring: z.object({ referenceCode: refCodeField }).strict() } },
+    {
+      config: { access: { kind: 'public' } },
+      schema: { querystring: z.object({ referenceCode: refCodeField, secret: secretField }).strict() }
+    },
     async (req) => {
-      await moduleRateLimit(pools.business, 'business', `biz-lu:${sha256(req.ip).toString('hex')}`, 60, 600);
-      const r = await query<CaseRow>(
+      await moduleRateLimit(pools.business, 'business', ipBucket(ipKey, 'biz-lu', req.ip), 60, 600);
+      const r = await query<CaseRow & { receipt_hash: Buffer | null }>(
         pools.business,
         `SELECT id, reference_code, node_id, enterprise_name, enterprise_type, category, priority, subject, summary_scrubbed,
                 status, sla_days, sla_due_at, pin_code, post_office, financial_impact_inr, inspection_date,
-                clarification_prompt, clarification_reply, resolution_note, closure_confirmed, created_at, resolved_at, closed_at
+                clarification_prompt, clarification_reply, resolution_note, closure_confirmed, created_at, resolved_at, closed_at, receipt_hash
            FROM business.cases WHERE reference_code = $1`,
         [req.query.referenceCode]
       );
-      if (!r.rows[0]) throw new AppError('NP-BIZ-0001', {});
-      return formatCasePublic(r.rows[0]);
+      const row = r.rows[0];
+      if (!row || !row.receipt_hash || !safeEqual(row.receipt_hash, sha256(req.query.secret))) {
+        throw new AppError('NP-SEC-0002', {});
+      }
+      return formatCasePublic(row);
     }
   );
 
@@ -486,7 +508,7 @@ export function registerBusinessRoutes(app: App, deps: AppDeps): void {
     '/api/v1/business/receipts/lookup',
     { config: { access: { kind: 'public' } }, schema: { body: z.object({ secret: secretField }).strict() } },
     async (req) => {
-      await moduleRateLimit(pools.business, 'business', `biz-rec:${sha256(req.ip).toString('hex')}`, 30, 600);
+      await moduleRateLimit(pools.business, 'business', ipBucket(ipKey, 'biz-rec', req.ip), 30, 600);
       const r = await query<CaseRow>(
         pools.business,
         `SELECT id, reference_code, node_id, enterprise_name, enterprise_type, category, priority, subject, summary_scrubbed,

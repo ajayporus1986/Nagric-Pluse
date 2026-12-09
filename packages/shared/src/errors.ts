@@ -418,6 +418,13 @@ export const ERRORS = {
   // production process with DEMO_OTP enabled, so these are never reachable there.
   'NP-DEMO-0001': { http: 404, level: 'info', en: 'Demo sign-in identities are not available on this server.', hi: 'इस सर्वर पर डेमो साइन-इन पहचान उपलब्ध नहीं है।' },
   'NP-DEMO-0002': { http: 409, level: 'warn', en: 'This record is demonstration data and must not be published or cited as an official figure.', hi: 'यह रिकॉर्ड प्रदर्शन (डेमो) डेटा है और इसे आधिकारिक आँकड़े के रूप में प्रकाशित या उद्धृत नहीं किया जा सकता।' },
+  // ---- Security hardening (SEC) -------------------------------------------
+  'NP-SEC-0001': { http: 403, level: 'warn', en: 'This record belongs to an area outside your jurisdiction.', hi: 'यह अभिलेख आपके क्षेत्राधिकार से बाहर के क्षेत्र का है।' },
+  'NP-SEC-0002': { http: 403, level: 'info', en: 'Open this report with the tracking receipt you were given, not the reference number alone.', hi: 'इस रिपोर्ट को केवल संदर्भ संख्या से नहीं, आपको दी गई ट्रैकिंग रसीद से खोलें।' },
+  'NP-SEC-0003': { http: 502, level: 'warn', en: 'That address is not an approved outbound destination.', hi: 'यह पता स्वीकृत बाह्य गंतव्य नहीं है।' },
+  'NP-SEC-0004': { http: 403, level: 'warn', en: 'You cannot change your own clearance or access attributes; an independent approver must.', hi: 'आप अपनी स्वयं की अनुमति-श्रेणी या पहुँच विशेषताएँ नहीं बदल सकते; स्वतंत्र अनुमोदक आवश्यक है।' },
+  'NP-SEC-0005': { http: 415, level: 'info', en: 'Hidden location and device data cannot be removed from this file type, so it cannot be attached anonymously. Send a JPEG, PNG or WebP image instead.', hi: 'इस फ़ाइल प्रकार से छिपा हुआ स्थान व उपकरण डेटा नहीं हटाया जा सकता, इसलिए इसे गुमनाम रूप से नहीं जोड़ा जा सकता। कृपया JPEG, PNG या WebP चित्र भेजें।' },
+  'NP-SEC-0006': { http: 400, level: 'warn', en: 'A remote endpoint cannot be registered as a local in-pod model; raise a quorum change request instead.', hi: 'दूरस्थ एंडपॉइंट को स्थानीय इन-पॉड मॉडल के रूप में पंजीकृत नहीं किया जा सकता; इसके लिए कोरम परिवर्तन अनुरोध करें।' },
 
   // ---- Catch-all (INT) -----------------------------------------------------
   'NP-INT-0001': { http: 500, level: 'error', en: 'Something went wrong. The incident has been logged.', hi: 'कुछ गड़बड़ हुई। घटना दर्ज कर ली गई है।' }
@@ -468,6 +475,7 @@ const CATEGORY_METADATA: Record<string, { category: string; module: string; acti
   CLIENT: { category: 'API', module: 'Web Client', action: 'Check network connectivity and share Diagnostic ID if UI error persists.' },
   FLOW: { category: 'WF', module: 'Workflow End States', action: 'See docs/workflow-state-machines.md for the states, the terminal states and what drives each transition.' },
   DEMO: { category: 'CFG', module: 'Demo & Sample Data', action: 'Enable NP_DEMO_OTP on a development pod only, and never treat a row flagged isDemo as an official figure.' },
+  SEC: { category: 'AUTHZ', module: 'Security Hardening', action: 'Act within the scope of the record itself, present the tracking receipt, or route the change through an independent approver.' },
   INT: { category: 'SYS', module: 'System Core', action: 'Share requestId with platform support to inspect structured logs.' }
 };
 

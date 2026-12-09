@@ -23,7 +23,11 @@ import { ALL_MANIFESTS } from './modules/manifests.js';
 import { registerManifests } from './platform/registry.js';
 import { PolicyService } from './policy/service.js';
 import { registerRoutes } from './routes.js';
-import { buildKeyRing, encryptField, hashPassword, type KeyRing } from './security/crypto.js';
+import { buildKeyRing, encryptField, hashPassword, sha256, type KeyRing } from './security/crypto.js';
+import { assertOutboundAllowed, isBlockedAddress } from './security/outbound.js';
+import { isApprovedLocalHost } from './ai/providers.js';
+import { stripWebp } from './media/content.js';
+import { belowK, coarseCoord } from './agg/privacy.js';
 import { generateTotpSecret, totpAt } from './security/totp.js';
 import {
   checkCaseloadAlerts, cleanupCitizen, cleanupIam, cleanupModuleRateLimits, deliverOutboundMovements,
@@ -186,6 +190,9 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     await seedUser(owner, 'nat1', [['NATIONAL_LEADERSHIP', 'IN']]);
     await seedUser(owner, 'ohead1', [['OFFICE_HEAD', 'SUB_A']]);
     await seedUser(owner, 'dpo1', [['DATA_PROTECTION_OFFICER', 'D144']]);
+    // A second Data Protection Officer: crypto-shredding needs an independent
+    // approver, so one DPO alone cannot exercise the flow.
+    await seedUser(owner, 'dpo2', [['DATA_PROTECTION_OFFICER', 'D144']]);
     await seedUser(owner, 'eo1', [['ELECTION_OFFICER', 'D144']]);
     await seedUser(owner, 'ea1', [['ELECTION_APPROVER', 'D144']]);
     await seedUser(owner, 'rep1', [['ELECTED_REPRESENTATIVE', 'SUB_A']]);
@@ -950,7 +957,10 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
 
     // Anonymous: photos only, attached with the receipt plus the one-time upload token.
     const anon = (await app.inject({ method: 'POST', url: '/api/v1/intake/grievances', payload: { nodeId: 'SUB_A', subject: 'Illegal dumping', description: 'Truck dumps waste at night.', complainant: { type: 'ANONYMOUS' } } })).json();
-    expect((await declare({}, { mime: 'application/pdf', size: 100 })).json().error.code).toBe('NP-MEDIA-0009');
+    // NP-SEC-0005 rather than the generic NP-MEDIA-0009: a PDF is refused to an
+    // anonymous uploader because this module cannot strip its metadata, and the
+    // message says which types it can clean.
+    expect((await declare({}, { mime: 'application/pdf', size: 100 })).json().error.code).toBe('NP-SEC-0005');
     const au = (await declare({}, { mime: 'image/jpeg', size: jpeg.length })).json();
     expect(au.uploadToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect((await put(au.id, { 'x-upload-token': au.uploadToken }, 'image/jpeg', jpeg)).statusCode).toBe(200);
@@ -2294,6 +2304,22 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     });
     expect(sched.statusCode, sched.body).toBe(201);
     expect((await call(dpo, 'GET', '/api/v1/privacy/retention?nodeId=D144')).json().counts.due).toBeGreaterThanOrEqual(1);
+
+    // NP-SEC: crypto-shredding is irreversible, so the dual control in
+    // /disposal-decide has to bind. The sweep on its own now shreds nothing and
+    // queues the due items for an approver instead.
+    const unapproved = await call(dpo, 'POST', '/api/v1/privacy/retention/sweep', { nodeId: 'D144', maxItems: 20 });
+    expect(unapproved.statusCode, unapproved.body).toBe(200);
+    expect(unapproved.json().shredded).toBe(0);
+    expect(unapproved.json().awaitingApproval).toBeGreaterThanOrEqual(1);
+    // The officer who owns the item cannot approve their own disposal.
+    expect((await call(dpo, 'POST', `/api/v1/privacy/retention/${sched.json().id}/disposal-decide`, {
+      approve: true, reason: 'approving my own request'
+    })).json().error.code).toBe('NP-RET-0002');
+    // An independent Data Protection Officer can.
+    const dpo2 = await signIn('dpo2');
+    expect((await call(dpo2, 'POST', `/api/v1/privacy/retention/${sched.json().id}/disposal-decide`, {
+      approve: true, reason: 'retention period elapsed, no legal hold' })).statusCode).toBe(200);
     const sweep = await call(dpo, 'POST', '/api/v1/privacy/retention/sweep', { nodeId: 'D144', maxItems: 20 });
     expect(sweep.json().shredded).toBeGreaterThanOrEqual(1);
 
@@ -3305,10 +3331,22 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     const t1 = await app.inject({ method: 'POST', url: '/api/v1/public/voice/converse', payload: { nodeId: 'D144', locale: 'en', workflow: 'GRIEVANCE', utterance: 'Broken water pipe in street' } });
     expect(t1.statusCode, t1.body).toBe(201);
     expect(t1.json().readyToSubmit).toBe(false);
-    const t2 = await app.inject({ method: 'POST', url: '/api/v1/public/voice/converse', payload: { sessionId: t1.json().sessionId, nodeId: 'D144', locale: 'en', workflow: 'GRIEVANCE', utterance: 'PIN 201306 Dadri' } });
+    // NP-SEC: the session secret is handed over exactly once, at creation.
+    const voiceSecret = t1.json().sessionSecret as string;
+    expect(voiceSecret).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    const t2 = await app.inject({
+      method: 'POST', url: '/api/v1/public/voice/converse',
+      payload: { sessionId: t1.json().sessionId, sessionSecret: voiceSecret, nodeId: 'D144', locale: 'en', workflow: 'GRIEVANCE', utterance: 'PIN 201306 Dadri' }
+    });
     expect(t2.statusCode, t2.body).toBe(200);
     expect(t2.json().readyToSubmit).toBe(true);
     expect(t2.json().captured.pinCode).toBe('201306');
+    // A continuation returns the captured draft and the prior turns, so the id
+    // alone must not be enough.
+    expect((await app.inject({
+      method: 'POST', url: '/api/v1/public/voice/converse',
+      payload: { sessionId: t1.json().sessionId, nodeId: 'D144', locale: 'en', workflow: 'GRIEVANCE', utterance: 'who is this' }
+    })).json().error.code).toBe('NP-SEC-0002');
   });
 
   it('0042-0043 enterprise: Hierarchy CRUD, Officers & Vacancies, Policy Simulator Compare, Council Quorum, JIT SoD, Jansunwai Slots, 5 Engines & BI Exports', async () => {
@@ -3822,6 +3860,358 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
       expect((await demoApp.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: '9123457777', nodeId: 'D144', otp: realOtp } })).statusCode).toBe(200);
     } finally {
       await demoApp.close();
+    }
+  });
+
+  // =========================================================================
+  // NP-SEC regression suite. Each block is written as the attack the audit
+  // described, so a regression reads as "the exploit works again", not as a
+  // changed expectation.
+  // =========================================================================
+  it('NP-SEC: refuses cross-scope writes, enumerated lookups, small cells, SSRF targets and self-escalation', async () => {
+    const nat = await signIn('nat1');
+    const dm = await signIn('dm1');
+    const owner = new pg.Client({ connectionString: ownerUrl });
+    await owner.connect();
+
+    try {
+      // ---- S1: callerNode privilege escalation --------------------------
+      // An officer registered and posted at the STATE node (UP). dm1 holds
+      // DISTRICT_MAGISTRATE at D144, which is BELOW UP, so dm1 is not an
+      // ancestor-or-self of the record's area and must be refused. Before the
+      // fix the check ran against dm1's own node and passed every time.
+      const reg = await call(nat, 'POST', '/api/v1/vault/officials', {
+        userId: ids.get('state1')!, cadre: 'IAS-UP', custodian: 'UP Personnel Dept'
+      });
+      expect(reg.statusCode, reg.body).toBe(201);
+      const stateOid = reg.json().oid as string;
+      await owner.query(
+        `INSERT INTO vault.postings (oid, office_ref, node_id, from_date, charge_type, order_ref)
+         VALUES ($1, 'UP-SECRETARIAT', 'UP', CURRENT_DATE - 30, 'SUBSTANTIVE', 'GO/UP/2026/11')`,
+        [stateOid]
+      );
+
+      // The exploit: append a chain-valid adverse entry to another area's record.
+      const crossWrite = await call(dm, 'POST', `/api/v1/vault/officials/${stateOid}/items`, {
+        kind: 'ATTRIBUTED_REVIEW', evidenceRef: { note: 'fabricated' }, summary: 'Adverse entry written from another district.'
+      });
+      expect(crossWrite.statusCode).toBe(403);
+      expect(['NP-POL-0001', 'NP-POL-0002']).toContain(crossWrite.json().error.code);
+      // ... and reading the dossier, rewriting the asset declaration, sealing a
+      // transfer and approving a tip are all the same idiom.
+      expect((await call(dm, 'GET', `/api/v1/vault/officials/${stateOid}/record`)).statusCode).toBe(403);
+      expect((await call(dm, 'POST', `/api/v1/vault/officials/${stateOid}/disclosures`, {
+        fiscalYear: '2025-26', immovableAssetsInr: 1, movableAssetsInr: 1, annualIncomeInr: 1,
+        propertySummary: 'forged', declarationRef: 'X/1'
+      })).statusCode).toBe(403);
+      expect((await call(dm, 'POST', '/api/v1/vault/transfers', { oid: stateOid, toVault: 'pod-elsewhere' })).statusCode).toBe(403);
+      // The legitimate caller, whose assignment really does cover UP, still works.
+      const okWrite = await call(nat, 'POST', `/api/v1/vault/officials/${stateOid}/items`, {
+        kind: 'COMMENDATION', evidenceRef: { order: 'GO/9' }, summary: 'Flood relief coordination commended.'
+      });
+      expect(okWrite.statusCode, okWrite.body).toBe(201);
+
+      // ---- S2: the unauthenticated officer surface ----------------------
+      await owner.query(
+        `UPDATE vault.officials SET employee_code = 'UP-HR-REAL-00042', joining_date = '2009-04-01' WHERE oid = $1`,
+        [stateOid]
+      );
+      const dossier = await app.inject({ method: 'GET', url: `/api/v1/public/officials/${stateOid}/dossier` });
+      expect(dossier.statusCode, dossier.body).toBe(200);
+      const dj = dossier.json();
+      // The real service-record identifiers must not be published.
+      expect(dj.official.employeeCode).not.toBe('UP-HR-REAL-00042');
+      expect(dj.official.employeeCode).toBe(`EMP-${stateOid.slice(0, 8).toUpperCase()}`);
+      expect(dj.official.joiningDate).toBeNull();
+      // An unverified third-party allegation is not published under the
+      // officer's name, and the alias the tipster chose is never returned.
+      const tip = await app.inject({
+        method: 'POST', url: `/api/v1/public/officials/${stateOid}/tips`,
+        payload: {
+          targetKind: 'OFFICIAL', nodeId: 'UP', category: 'DISPROPORTIONATE_WEALTH',
+          summary: 'Unverified allegation that should not be published.', reporterAlias: 'Ramesh from Ward 4',
+          location: { lat: 28.612345, lng: 77.229876 }
+        }
+      });
+      expect(tip.statusCode, tip.body).toBe(201);
+      const after = (await app.inject({ method: 'GET', url: `/api/v1/public/officials/${stateOid}/dossier` })).json();
+      expect(after.publicTips.some((t: { summary: string }) => t.summary.includes('Unverified allegation'))).toBe(false);
+      expect(after.publicTips.every((t: { reporterAlias: null; reviewNote: null }) => t.reporterAlias === null && t.reviewNote === null)).toBe(true);
+      // Staff keep the full set through the feature-gated route.
+      expect((await call(nat, 'GET', '/api/v1/vault/tips?nodeId=UP')).json().tips
+        .some((t: { summary: string }) => t.summary.includes('Unverified allegation'))).toBe(true);
+      // S10: a structurally anonymous tip stores a village-sized cell, not a doorstep.
+      const tipGps = await owner.query<{ gps_lat: number; gps_lng: number }>(
+        'SELECT gps_lat, gps_lng FROM vault.public_tips WHERE id = $1', [tip.json().id]
+      );
+      expect(tipGps.rows[0]!.gps_lat).toBe(coarseCoord(28.612345));
+      expect(tipGps.rows[0]!.gps_lng).toBe(coarseCoord(77.229876));
+
+      // The overview no longer returns unposted officers for an arbitrary area.
+      const subA = (await app.inject({ method: 'GET', url: '/api/v1/public/officials?nodeId=SUB_A' })).json();
+      expect(subA.officials.some((o: { oid: string }) => o.oid === stateOid)).toBe(false);
+
+      // ---- S3: PUBLIC grants on citizen data ----------------------------
+      // Verified as the audit verified it: with a real module login role.
+      const asNotify = new pg.Client({ connectionString: roleUrl('notify') });
+      await asNotify.connect();
+      try {
+        await expect(asNotify.query('SELECT * FROM platform.form_submissions LIMIT 1')).rejects.toThrow(/permission denied/i);
+        await expect(asNotify.query("INSERT INTO platform.form_submissions (form_id, form_code, form_version, node_id, fields_snapshot, values_json) VALUES (gen_random_uuid(), 'x', 1, 'D144', '{}', '{}')"))
+          .rejects.toThrow(/permission denied/i);
+        await expect(asNotify.query('SELECT * FROM platform.custom_roles LIMIT 1')).rejects.toThrow(/permission denied/i);
+        await expect(asNotify.query('SELECT * FROM platform.lego_blocks LIMIT 1')).rejects.toThrow(/permission denied/i);
+        await expect(asNotify.query('SELECT * FROM registry.pin_codes LIMIT 1')).rejects.toThrow(/permission denied/i);
+      } finally {
+        await asNotify.end();
+      }
+
+      // ---- S4: the citizen-data lockdown that later migrations reversed --
+      for (const mod of ['crime', 'business', 'judiciary']) {
+        const c = new pg.Client({ connectionString: roleUrl(mod) });
+        await c.connect();
+        try {
+          // mobile_hash is the keyed citizen-lookup HMAC: holding it turns any
+          // list of numbers into a membership test over the whole register.
+          await expect(c.query('SELECT mobile_hash FROM citizen.citizens LIMIT 1')).rejects.toThrow(/permission denied/i);
+          await expect(c.query('SELECT display_name FROM citizen.citizens LIMIT 1')).rejects.toThrow(/permission denied/i);
+        } finally {
+          await c.end();
+        }
+      }
+      const asConsent = new pg.Client({ connectionString: roleUrl('consent') });
+      await asConsent.connect();
+      try {
+        // Consent genuinely needs the profile for DPDP export, but not the HMAC.
+        await expect(asConsent.query('SELECT mobile_hash FROM citizen.citizens LIMIT 1')).rejects.toThrow(/permission denied/i);
+        await asConsent.query('SELECT id, display_name, status FROM citizen.citizens LIMIT 1');
+      } finally {
+        await asConsent.end();
+      }
+
+      // ---- S5: enumerable reference codes -------------------------------
+      const filed = await app.inject({
+        method: 'POST', url: '/api/v1/crime/reports',
+        payload: {
+          nodeId: 'SUB_B', targetDepartment: 'ACB_VIGILANCE', disclosureMode: 'ANONYMOUS',
+          bnsChapter: 'CH_XII_XV_CORRUPTION_SAFETY', bnsSection: 'BNS 198-205 / PC Act', urgency: 'STANDARD',
+          subject: 'Bribe demanded for a mutation file',
+          description: 'A clerk asked for money to move the file along.',
+          pinCode: '201306', postOffice: 'Dadri', addressLine: '14 Gali No 3, behind the school',
+          location: { lat: 28.587654, lng: 77.512345 }
+        }
+      });
+      expect(filed.statusCode, filed.body).toBe(201);
+      const fb = filed.json() as { id: string; referenceCode: string; receiptSecret: string };
+
+      // The exploit: walk the sequence. The code alone is no longer enough.
+      expect((await app.inject({ method: 'GET', url: `/api/v1/crime/reports/lookup?referenceCode=${fb.referenceCode}` })).statusCode).toBe(400);
+      const wrongSecret = 'A'.repeat(43);
+      expect((await app.inject({ method: 'GET', url: `/api/v1/crime/reports/lookup?referenceCode=${fb.referenceCode}&secret=${wrongSecret}` })).json().error.code)
+        .toBe('NP-SEC-0002');
+      // A valid receipt for a DIFFERENT report does not open this one either.
+      const other = await app.inject({
+        method: 'POST', url: '/api/v1/crime/reports',
+        payload: {
+          nodeId: 'SUB_B', targetDepartment: 'STATE_POLICE', disclosureMode: 'ANONYMOUS',
+          bnsChapter: 'CH_VI_HUMAN_BODY', bnsSection: 'BNS 115-124', subject: 'Unrelated report',
+          description: 'A separate matter entirely, filed by someone else.'
+        }
+      });
+      expect((await app.inject({ method: 'GET', url: `/api/v1/crime/reports/lookup?referenceCode=${fb.referenceCode}&secret=${other.json().receiptSecret}` })).json().error.code)
+        .toBe('NP-SEC-0002');
+      // The reporter's own tracking still works.
+      const mine = await app.inject({ method: 'GET', url: `/api/v1/crime/reports/lookup?referenceCode=${fb.referenceCode}&secret=${fb.receiptSecret}` });
+      expect(mine.statusCode, mine.body).toBe(200);
+      expect(mine.json().referenceCode).toBe(fb.referenceCode);
+
+      // ---- S10: what an ANONYMOUS report is allowed to retain -----------
+      const stored = await owner.query<{ created_by_ip: string | null; address_line: string | null; location_lat: number | null; pin_code: string | null }>(
+        'SELECT created_by_ip, address_line, location_lat, pin_code FROM crime.reports WHERE id = $1', [fb.id]
+      );
+      expect(stored.rows[0]!.created_by_ip).toBeNull();
+      expect(stored.rows[0]!.address_line).toBeNull();
+      expect(stored.rows[0]!.location_lat).toBe(coarseCoord(28.587654));
+      expect(stored.rows[0]!.pin_code).toBe('201306'); // the postal area stays: it holds thousands of people
+      // Rate-limit buckets no longer hold a reversible hash of the caller's address.
+      const unkeyed = sha256('127.0.0.1').toString('hex');
+      const buckets = await owner.query<{ bucket: string }>('SELECT bucket FROM crime.rate_limits');
+      expect(buckets.rows.some((b) => b.bucket.includes(unkeyed))).toBe(false);
+
+      // ---- S6: complaint bodies on a public route -----------------------
+      const overview = await app.inject({ method: 'GET', url: '/api/v1/public/transparency/overview?nodeId=SUB_B' });
+      expect(overview.statusCode, overview.body).toBe(200);
+      expect(overview.json()).not.toHaveProperty('recentComplaints');
+      expect(overview.json()).not.toHaveProperty('needs');
+
+      // ---- S7: a below-threshold cell is suppressed ---------------------
+      // Two crime reports in SUB_B is a cell of two.
+      const dash = await app.inject({ method: 'GET', url: '/api/v1/crime/dashboard/public?nodeId=SUB_B' });
+      expect(dash.statusCode, dash.body).toBe(200);
+      expect(belowK(2)).toBe(true);
+      expect(dash.json().suppressed).toBe(true);
+      expect(dash.json().kpis.totalReports).toBeNull();
+      expect(dash.json().kpis.urgentAlerts).toBeNull();
+      expect(dash.json().kpis.protectedIdentityPct).toBeNull();
+      expect(dash.json().byDepartment).toEqual([]);
+      // Top issues are floored on every public caller.
+      for (const url of ['/api/v1/public/transparency/overview?nodeId=SUB_B', '/api/v1/public/officials?nodeId=SUB_B']) {
+        const body = (await app.inject({ method: 'GET', url })).json();
+        expect((body.topIssues as { totalCount: number }[]).every((t) => t.totalCount >= 20)).toBe(true);
+      }
+
+      // ---- S8: SSRF destinations --------------------------------------
+      // The cloud metadata service, even when an operator allow-lists it — and
+      // refused for the right reason, the resolved address, not merely because
+      // the host was missing from the list.
+      await expect(assertOutboundAllowed('https://169.254.169.254/latest/meta-data', { allowedHosts: ['169.254.169.254'] }))
+        .rejects.toMatchObject({ code: 'NP-SEC-0003', detail: { reason: expect.stringMatching(/private|loopback|reserved/i) } });
+      // Loopback and private ranges, whichever notation is used.
+      expect(isBlockedAddress('127.0.0.1')).toBe(true);
+      expect(isBlockedAddress('10.1.2.3')).toBe(true);
+      expect(isBlockedAddress('169.254.169.254')).toBe(true);
+      expect(isBlockedAddress('::1')).toBe(true);
+      expect(isBlockedAddress('0:0:0:0:0:0:0:1')).toBe(true);
+      expect(isBlockedAddress('::ffff:127.0.0.1')).toBe(true);
+      expect(isBlockedAddress('8.8.8.8')).toBe(false);
+      // http, credentials in the URL, and a host nobody approved.
+      await expect(assertOutboundAllowed('http://example.test/x', { allowedHosts: ['example.test'] }))
+        .rejects.toMatchObject({ code: 'NP-SEC-0003', detail: { reason: expect.stringMatching(/https/i) } });
+      await expect(assertOutboundAllowed('https://evil.test/x', { allowedHosts: ['example.test'] }))
+        .rejects.toMatchObject({ code: 'NP-SEC-0003', detail: { reason: expect.stringMatching(/allow/i) } });
+      // The live bug the audit named: a hostname that merely LOOKS private.
+      expect(isApprovedLocalHost(new URL('http://10.attacker.example/v1'), [])).toBe(false);
+      expect(isApprovedLocalHost(new URL('http://192.168.1.1.nip.io/v1'), [])).toBe(false);
+      expect(isApprovedLocalHost(new URL('http://10.0.0.5:11434/v1'), [])).toBe(true);
+      expect(isApprovedLocalHost(new URL('http://localhost:11434/v1'), [])).toBe(true);
+
+      // ---- S9: the AI gateway ------------------------------------------
+      // The demo Super Admin seeded by the 0041 test: holds ai.admin and
+      // iam.users at the root, which is what the next two blocks need.
+      const saRow = await owner.query<{ id: string }>(`SELECT id FROM iam.users WHERE username = 'super_no2fa'`);
+      const saId = saRow.rows[0]!.id;
+      const saLogin = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: 'super_no2fa', password: PW } });
+      expect(saLogin.statusCode, saLogin.body).toBe(200);
+      const sa = { cookie: cookieOf(saLogin), csrf: saLogin.json().csrfToken as string };
+      // `isLocal` asserted about a remote endpoint is refused: it used to buy a
+      // free pass around the egress allowlist for every call to that provider.
+      const fakeLocal = await call(sa, 'POST', '/api/v1/ai/providers/local', {
+        nodeId: 'IN', code: 'np_sec_fake_local', name: 'Not actually local', modelClass: 'LLM',
+        runtimeKind: 'HOSTED', endpoint: 'https://models.attacker.example/v1', model: 'x', isLocal: true
+      });
+      expect(fakeLocal.json().error.code).toBe('NP-SEC-0006');
+      // A remote provider that is honest about being remote still needs the allowlist.
+      expect((await call(sa, 'POST', '/api/v1/ai/providers/local', {
+        nodeId: 'IN', code: 'np_sec_remote', name: 'Remote', modelClass: 'LLM',
+        runtimeKind: 'HOSTED', endpoint: 'https://models.attacker.example/v1', model: 'x', isLocal: false
+      })).json().error.code).toBe('NP-AI-0003');
+      // A stranger's draft voice report is not readable by id alone.
+      const vs = await app.inject({
+        method: 'POST', url: '/api/v1/public/voice/converse',
+        payload: { nodeId: 'D144', locale: 'en', workflow: 'CRIME_REPORT', utterance: 'Someone is selling drugs near my house' }
+      });
+      expect(vs.statusCode, vs.body).toBe(201);
+      expect((await app.inject({ method: 'GET', url: `/api/v1/public/voice/session/${vs.json().sessionId}?secret=${wrongSecret}` })).json().error.code)
+        .toBe('NP-SEC-0002');
+      const own = await app.inject({ method: 'GET', url: `/api/v1/public/voice/session/${vs.json().sessionId}?secret=${vs.json().sessionSecret}` });
+      expect(own.statusCode, own.body).toBe(200);
+      // Public transcription is logged like every other AI call now that it
+      // goes through run() instead of calling the provider directly. A binding
+      // has to exist for anything to be attempted at all: run() refuses before
+      // it logs when no provider is bound, which is the right order but means
+      // the regression has to be set up deliberately. local_rules cannot serve
+      // an ASR feature, so the call fails — and the point is that the failure
+      // is recorded rather than happening off the books.
+      await owner.query(
+        `INSERT INTO ai.bindings (node_id, feature, provider_code, max_output_tokens)
+         VALUES ('D144', 'voice.transcribe', 'local_rules', 400)
+         ON CONFLICT (node_id, feature) DO UPDATE SET provider_code = 'local_rules'`
+      );
+      const beforeN = Number((await owner.query<{ n: string }>(
+        "SELECT count(*)::text AS n FROM ai.invocations WHERE feature = 'voice.transcribe' AND actor_kind = 'ANONYMOUS'"
+      )).rows[0]!.n);
+      const asr = await app.inject({
+        method: 'POST', url: '/api/v1/public/voice/transcribe?nodeId=D144',
+        headers: { 'content-type': 'audio/webm' }, payload: Buffer.alloc(200, 1)
+      });
+      expect(asr.statusCode, asr.body).toBe(200);
+      const afterN = Number((await owner.query<{ n: string }>(
+        "SELECT count(*)::text AS n FROM ai.invocations WHERE feature = 'voice.transcribe' AND actor_kind = 'ANONYMOUS'"
+      )).rows[0]!.n);
+      expect(afterN).toBeGreaterThan(beforeN);
+      // An anonymous invocation carries no actor id, by CHECK constraint.
+      await expect(owner.query(
+        `INSERT INTO ai.invocations (feature, node_id, provider_code, actor_kind, actor_id, input_chars, output_chars, latency_ms, outcome)
+         VALUES ('voice.transcribe', 'D144', 'local_rules', 'ANONYMOUS', gen_random_uuid(), 1, 1, 1, 'OK')`
+      )).rejects.toThrow();
+
+      // ---- S11: metadata on anonymous evidence --------------------------
+      for (const mime of ['application/pdf', 'video/mp4', 'video/webm']) {
+        const declared = await app.inject({
+          method: 'POST', url: '/api/v1/media/uploads',
+          payload: { mime, size: 1000, purpose: 'OFFICIAL_TIP', anonymous: true }
+        });
+        expect(declared.json().error.code, `${mime} must be refused anonymously`).toBe('NP-SEC-0005');
+      }
+      // WebP is allowed because it is now genuinely cleaned.
+      expect((await app.inject({
+        method: 'POST', url: '/api/v1/media/uploads',
+        payload: { mime: 'image/webp', size: 1000, purpose: 'OFFICIAL_TIP', anonymous: true }
+      })).statusCode).toBe(201);
+      // And the stripper really removes the chunk rather than reporting success.
+      const vp8 = Buffer.concat([Buffer.from('VP8L'), Buffer.alloc(4), Buffer.alloc(4, 9)]);
+      vp8.writeUInt32LE(4, 4);
+      const exif = Buffer.concat([Buffer.from('EXIF'), Buffer.alloc(4), Buffer.from('GPSLATGPSLONG!!!')]);
+      exif.writeUInt32LE(16, 4);
+      const body = Buffer.concat([vp8, exif]);
+      const webp = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBP'), body]);
+      webp.writeUInt32LE(4 + body.length, 4);
+      const cleaned = stripWebp(webp)!;
+      expect(cleaned).not.toBeNull();
+      expect(cleaned.includes('GPSLAT', 0, 'latin1')).toBe(false);
+      expect(cleaned.subarray(0, 4).toString('latin1')).toBe('RIFF');
+      expect(cleaned.readUInt32LE(4)).toBe(cleaned.length - 8);
+
+      // ---- S12: clearance self-escalation -------------------------------
+      // The ABAC gate in @np/policy consults max_classification, so writing
+      // one's own was a way to read what the gate withholds.
+      const selfRaise = await call(sa, 'PUT', `/api/v1/iam/attributes/${saId}`, {
+        maxClassification: 'CONFIDENTIAL', dataClassificationClearances: ['PUBLIC', 'INTERNAL', 'RESTRICTED', 'CONFIDENTIAL'],
+        reason: 'raising my own clearance'
+      });
+      expect(selfRaise.statusCode).toBe(403);
+      expect(selfRaise.json().error.code).toBe('NP-SEC-0004');
+      // Raising somebody else's is still allowed: that has an audit trail and a
+      // second person in it.
+      expect((await call(sa, 'PUT', `/api/v1/iam/attributes/${ids.get('clerk2')!}`, {
+        maxClassification: 'RESTRICTED', reason: 'posting change'
+      })).statusCode).toBe(200);
+
+      // ---- S12: CSRF must not be decided by the request body ------------
+      // A citizen session present, no CSRF header: refused for every disclosure
+      // mode, not just FULL_DETAILS (identity is attached for the others too).
+      const citMobile = '9123459901';
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: citMobile, nodeId: 'SUB_B' } });
+      const citLogin = await app.inject({
+        method: 'POST', url: '/api/v1/citizen/otp/verify',
+        payload: { mobileNumber: citMobile, nodeId: 'SUB_B', otp: otpSender.sent.get(`+91${citMobile}`)! }
+      });
+      expect(citLogin.statusCode, citLogin.body).toBe(200);
+      const citCookie = citizenCookieOf(citLogin);
+      for (const disclosureMode of ['SEMI_ANONYMOUS', 'FULL_DETAILS']) {
+        const noCsrf = await app.inject({
+          method: 'POST', url: '/api/v1/crime/reports', headers: { cookie: citCookie },
+          payload: {
+            nodeId: 'SUB_B', targetDepartment: 'STATE_POLICE', disclosureMode,
+            bnsChapter: 'CH_VI_HUMAN_BODY', bnsSection: 'BNS 115-124',
+            subject: 'Cross-site forged report', description: 'Filed without the per-session CSRF token.',
+            reporterAlias: 'alias', reporterName: 'Name', reporterContact: '9123459901'
+          }
+        });
+        expect(noCsrf.json().error.code, disclosureMode).toBe('NP-CSRF-0001');
+      }
+    } finally {
+      await owner.end();
     }
   });
 });

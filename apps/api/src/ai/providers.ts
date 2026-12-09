@@ -9,7 +9,9 @@
  *   LOCAL_RULES        Zero-egress built-in rule engine inside the API process:
  *                      ensures every AI task & workload runs reliably offline.
  */
+import { isIP } from 'node:net';
 import { AppError } from '../core/errors.js';
+import { isBlockedAddress } from '../security/outbound.js';
 import type { AiFeature } from './features.js';
 
 /** Runtime kinds accepted for BYO local SLM/LLM and hosted model endpoints. */
@@ -69,12 +71,29 @@ const LOCAL_HTTP_HOSTS = new Set([
   'whisper'
 ]);
 
-/** Checks whether an `http://` endpoint belongs to an approved local SLM/LLM runtime host. */
+/**
+ * Whether an endpoint names a local, in-pod model runtime.
+ *
+ * The last line used to be
+ *     /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.)/.test(host)
+ * tested against the HOSTNAME, which answers the wrong question. A regex
+ * written for literal IPv4 addresses matched `10.attacker.example`, a perfectly
+ * ordinary public name whose owner chose the first label — so that host counted
+ * as "local", which meant plain http to it was allowed and (before the fix in
+ * callProvider below) the allowlist was skipped entirely. The same test missed
+ * `127.0.0.1.nip.io`, which is loopback and matches nothing.
+ *
+ * A literal address is now judged as an address and a name is accepted only if
+ * it is one of this pod's own container names or an operator put it in
+ * AI_ALLOWED_HOSTS. A name is never inferred to be local from its spelling.
+ */
 export function isApprovedLocalHost(url: URL, allowedHosts: readonly string[]): boolean {
-  const host = url.hostname.toLowerCase();
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (LOCAL_HTTP_HOSTS.has(host)) return true;
   if (allowedHosts.includes(url.host) || allowedHosts.includes(host)) return true;
-  return /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.)/.test(host);
+  // "Not routable on the public internet" is exactly "inside this pod" here.
+  if (isIP(host)) return isBlockedAddress(host);
+  return false;
 }
 
 /** Runs `feature` on `provider`. Throws `NP-AI-0002`/`0003`/`0004` on failure. */
@@ -90,8 +109,14 @@ export async function callProvider(
   if (provider.protocol === 'LOCAL_RULES') return localRules(feature, input);
 
   const url = new URL(provider.endpoint ?? '');
-  const localOk = Boolean(provider.is_local) && url.protocol === 'http:' && isApprovedLocalHost(url, opt.allowedHosts);
-  const remoteOk = url.protocol === 'https:' && (opt.allowedHosts.includes(url.host) || Boolean(provider.is_local));
+  const approvedLocal = isApprovedLocalHost(url, opt.allowedHosts);
+  const localOk = Boolean(provider.is_local) && url.protocol === 'http:' && approvedLocal;
+  // `|| Boolean(provider.is_local)` used to stand here, which made the egress
+  // allowlist optional for any provider row flagged local: one `is_local = true`
+  // and an https endpoint anywhere in the world was permitted, and citizen text
+  // went to it. A remote host must be allow-listed; a genuinely local https
+  // runtime still works, because it is local by address, not by flag.
+  const remoteOk = url.protocol === 'https:' && (opt.allowedHosts.includes(url.host) || (Boolean(provider.is_local) && approvedLocal));
   if (!localOk && !remoteOk) {
     throw new AppError('NP-AI-0003', { reason: 'host or protocol not allowed', host: url.host });
   }

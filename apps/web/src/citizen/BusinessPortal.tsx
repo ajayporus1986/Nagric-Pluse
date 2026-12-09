@@ -181,7 +181,7 @@ export function BusinessPortal({
   const runTrack = useAction(async (e: FormEvent) => {
     e.preventDefault();
     if (trackMode === 'ref') {
-      const c = await get<BizCaseView>(`/api/v1/business/cases/lookup?referenceCode=${encodeURIComponent(trackRef.trim())}`);
+      const c = await get<BizCaseView>(`/api/v1/business/cases/lookup?referenceCode=${encodeURIComponent(trackRef.trim())}&secret=${encodeURIComponent(trackSecret.trim())}`);
       setTracked(c);
     } else {
       const c = await post<BizCaseView>('/api/v1/business/receipts/lookup', { secret: trackSecret.trim() });
@@ -197,7 +197,7 @@ export function BusinessPortal({
       ...(trackSecret.trim() ? { receiptSecret: trackSecret.trim() } : {})
     });
     setClarReply('');
-    const updated = await get<BizCaseView>(`/api/v1/business/cases/lookup?referenceCode=${encodeURIComponent(tracked.referenceCode)}`);
+    const updated = await get<BizCaseView>(`/api/v1/business/cases/lookup?referenceCode=${encodeURIComponent(tracked.referenceCode)}&secret=${encodeURIComponent(trackSecret.trim())}`);
     setTracked(updated);
   });
 
@@ -208,7 +208,7 @@ export function BusinessPortal({
       ...(closureNote.trim() ? { note: closureNote.trim() } : {}),
       ...(trackSecret.trim() ? { receiptSecret: trackSecret.trim() } : {})
     });
-    const updated = await get<BizCaseView>(`/api/v1/business/cases/lookup?referenceCode=${encodeURIComponent(tracked.referenceCode)}`);
+    const updated = await get<BizCaseView>(`/api/v1/business/cases/lookup?referenceCode=${encodeURIComponent(tracked.referenceCode)}&secret=${encodeURIComponent(trackSecret.trim())}`);
     setTracked(updated);
   });
 
@@ -441,10 +441,17 @@ export function BusinessPortal({
           </div>
           <form onSubmit={(e) => void runTrack.run(e)}>
             {trackMode === 'ref' ? (
-              <label className="c-field">
-                <span>{t('trackByRef')}</span>
-                <input className="c-input" placeholder="BIZ-D144-000001" value={trackRef} onChange={(e) => setTrackRef(e.target.value)} />
-              </label>
+              <>
+                <label className="c-field">
+                  <span>{t('trackByRef')}</span>
+                  <input className="c-input" placeholder="BIZ-D144-000001" value={trackRef} onChange={(e) => setTrackRef(e.target.value)} />
+                </label>
+                <label className="c-field">
+                  <span>{t('trackByReceipt')}</span>
+                  <input className="c-input" value={trackSecret} onChange={(e) => setTrackSecret(e.target.value)} />
+                </label>
+                <p className="muted small">{t('trackRefNeedsReceipt')}</p>
+              </>
             ) : (
               <label className="c-field">
                 <span>{t('trackByReceipt')}</span>

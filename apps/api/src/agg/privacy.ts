@@ -36,6 +36,53 @@ export function privatizeCount(rawCount: number, epsilon = DEFAULT_EPSILON, sens
   return Math.max(0, Math.round(noisy));
 }
 
+/**
+ * Decimal places kept on a coordinate attached to an anonymous report. Two
+ * places is about 1.1 km, so the cell is a village or a ward; six places, which
+ * is what a phone's GPS hands over, is a doorstep — and in a village of a few
+ * hundred households a doorstep is a person.
+ *
+ * Enforced in the database too, by `0062_npsec_anonymous_location_retention`.
+ */
+export const ANON_COORD_DP = 2;
+
+/** Rounds a coordinate to the anonymous-report grid. Null stays null. */
+export function coarseCoord(v: number | null | undefined): number | null {
+  if (v === null || v === undefined || !Number.isFinite(v)) return null;
+  const f = 10 ** ANON_COORD_DP;
+  return Math.round(v * f) / f;
+}
+
+/**
+ * True when a cell's population is too small to publish. Zero publishes: "no
+ * complaints here" identifies nobody, while "one complaint here" identifies the
+ * person who filed it.
+ *
+ * Use this everywhere a count leaves the pod to an unauthenticated reader, not
+ * only in the aggregator: a ward-level "2 bribery reports" is the same
+ * disclosure whichever route serves it.
+ */
+export function belowK(population: number, k = K_THRESHOLD): boolean {
+  return population > 0 && population < k;
+}
+
+/**
+ * Publishes `value` only when the cell it came from is large enough. The whole
+ * cell has to be suppressed together — a published "overdue = 1" beside a
+ * suppressed total still names the person.
+ */
+export function floorCount(population: number, value: number | null, k = K_THRESHOLD): number | null {
+  return belowK(population, k) ? null : value;
+}
+
+/**
+ * Keeps only the rows of a breakdown whose own count clears the floor. Apply it
+ * AFTER any filtering: a split that was safe in total can leave a cell of one.
+ */
+export function floorRows<T>(rows: readonly T[], countOf: (row: T) => number, k = K_THRESHOLD): T[] {
+  return rows.filter((r) => !belowK(countOf(r), k));
+}
+
 export interface RawCellCounts {
   filed: number;
   resolved: number;

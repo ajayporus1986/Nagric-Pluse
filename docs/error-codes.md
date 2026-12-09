@@ -658,6 +658,17 @@ Every failure carries one of these codes in the API response (`error.code`), in 
 | `NP-DEMO-0001` | 404 | info | Demo sign-in identities are not available on this server. | इस सर्वर पर डेमो साइन-इन पहचान उपलब्ध नहीं है। |
 | `NP-DEMO-0002` | 409 | warn | This record is demonstration data and must not be published or cited as an official figure. | यह रिकॉर्ड प्रदर्शन (डेमो) डेटा है और इसे आधिकारिक आँकड़े के रूप में प्रकाशित या उद्धृत नहीं किया जा सकता। |
 
+## Security hardening
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-SEC-0001` | 403 | warn | This record belongs to an area outside your jurisdiction. | यह अभिलेख आपके क्षेत्राधिकार से बाहर के क्षेत्र का है। |
+| `NP-SEC-0002` | 403 | info | Open this report with the tracking receipt you were given, not the reference number alone. | इस रिपोर्ट को केवल संदर्भ संख्या से नहीं, आपको दी गई ट्रैकिंग रसीद से खोलें। |
+| `NP-SEC-0003` | 502 | warn | That address is not an approved outbound destination. | यह पता स्वीकृत बाह्य गंतव्य नहीं है। |
+| `NP-SEC-0004` | 403 | warn | You cannot change your own clearance or access attributes; an independent approver must. | आप अपनी स्वयं की अनुमति-श्रेणी या पहुँच विशेषताएँ नहीं बदल सकते; स्वतंत्र अनुमोदक आवश्यक है। |
+| `NP-SEC-0005` | 415 | info | Hidden location and device data cannot be removed from this file type, so it cannot be attached anonymously. Send a JPEG, PNG or WebP image instead. | इस फ़ाइल प्रकार से छिपा हुआ स्थान व उपकरण डेटा नहीं हटाया जा सकता, इसलिए इसे गुमनाम रूप से नहीं जोड़ा जा सकता। कृपया JPEG, PNG या WebP चित्र भेजें। |
+| `NP-SEC-0006` | 400 | warn | A remote endpoint cannot be registered as a local in-pod model; raise a quorum change request instead. | दूरस्थ एंडपॉइंट को स्थानीय इन-पॉड मॉडल के रूप में पंजीकृत नहीं किया जा सकता; इसके लिए कोरम परिवर्तन अनुरोध करें। |
+
 ## Unexpected
 
 | Code | HTTP | Log level | English | Hindi |

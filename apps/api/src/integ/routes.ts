@@ -7,11 +7,13 @@
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { AppError } from '../core/errors.js';
+import { AppError, isAppError } from '../core/errors.js';
 import { query, withTx } from '../db/pools.js';
 import { writeAudit } from '../audit/outbox.js';
 import { moduleRateLimit } from '../db/module-rate-limit.js';
 import { sha256 } from '../security/crypto.js';
+import { ipBucket, ipPseudonymKey } from '../security/pseudonym.js';
+import { safeFetch } from '../security/outbound.js';
 import { authOf, rolesOf, type App, type AppDeps } from '../http/app.js';
 import { connector, connectors } from './connectors/index.js';
 import { loadSettings, runConnector } from './runner.js';
@@ -28,7 +30,19 @@ const nodeQuery = z.object({ nodeId: z.string().regex(/^[A-Za-z0-9_]{1,64}$/) })
 
 export function registerIntegRoutes(app: App, deps: AppDeps): void {
   const { pools, cfg, policy } = deps;
+  // A rate-limit bucket keyed on an unkeyed hash of the client IP, stored with a
+  // window_start in the same schema as the records themselves, is a reversible
+  // log of who was here and when: the whole IPv4 space hashes in minutes. The
+  // keyed pseudonym in security/pseudonym.ts is what crypto.ts and
+  // iam/rate-limit.ts already mandate for any low-entropy identifier.
+  const ipKey = ipPseudonymKey(deps.ring);
+
   const allowedHosts = cfg.INTEG_ALLOWED_HOSTS.split(',').map((h) => h.trim()).filter(Boolean);
+  // Destinations for the health probes below. `permissive` keeps development and
+  // the test suite able to probe a loopback stub; in production an empty
+  // allowlist means nothing outbound is reachable, which is the right default.
+  const integHosts = allowedHosts;
+  const permissive = cfg.NODE_ENV !== 'production';
 
   app.get('/api/v1/integrations/sources', { config: { access: { kind: 'public' } } }, async () => {
     const r = await query<Record<string, string | null>>(pools.integ,
@@ -106,7 +120,7 @@ export function registerIntegRoutes(app: App, deps: AppDeps): void {
     },
     async (req, reply) => {
       const sys = req.params.system;
-      await moduleRateLimit(pools.integ, 'integ', `integ-wh:${sys}:${req.ip}`, 300, 60);
+      await moduleRateLimit(pools.integ, 'integ', `integ-wh:${sys}:${ipBucket(ipKey, 'integ-wh', req.ip)}`, 300, 60);
       const secretEnvKey = `INTEG_WEBHOOK_SECRET_${sys.toUpperCase()}`;
       const secret = process.env[secretEnvKey];
       if (!secret) throw new AppError('NP-INTEG-0002', { system: sys, reason: 'webhook secret not configured' });
@@ -449,11 +463,17 @@ export function registerIntegRoutes(app: App, deps: AppDeps): void {
           } else {
             probeKind = 'LIVE_HTTP';
             try {
-              const res = await fetch(np.endpoint_url, { method: 'HEAD', signal: AbortSignal.timeout(3500) });
+              // notify.providers.endpoint_url is a database row, so this is an
+              // operator-supplied destination: it goes through the egress guard
+              // (https, allowlist, resolved-address check, no redirects), never
+              // a bare fetch that would happily probe 169.254.169.254.
+              const res = await safeFetch(np.endpoint_url, { method: 'HEAD' }, { allowedHosts: integHosts, timeoutMs: 3500, permissive, purpose: 'notify-health' });
               nextStatus = res.status < 500 ? 'HEALTHY' : 'FAILED';
               if (nextStatus === 'FAILED') { errCode = 'NP-INTEG-0005'; errDetail = `HTTP ${res.status}`; }
             } catch (e) {
-              nextStatus = 'FAILED'; errCode = 'NP-INTEG-0005'; errDetail = e instanceof Error ? e.message : 'Unreachable';
+              nextStatus = 'FAILED';
+              errCode = isAppError(e) && e.code === 'NP-SEC-0003' ? 'NP-SEC-0003' : 'NP-INTEG-0005';
+              errDetail = e instanceof Error ? e.message : 'Unreachable';
             }
           }
         } else if (comp.component_key.startsWith('ext:')) {
@@ -469,10 +489,15 @@ export function registerIntegRoutes(app: App, deps: AppDeps): void {
           } else {
             probeKind = 'LIVE_HTTP';
             try {
-              const res = await fetch(ds.base_url, { method: 'HEAD', signal: AbortSignal.timeout(3500) });
+              // Same for integ.connector_settings.base_url. The connector runner
+              // has always guarded this (integ/runner.ts); the health probe did
+              // not, so the probe was the way round the runner's allowlist.
+              const res = await safeFetch(ds.base_url, { method: 'HEAD' }, { allowedHosts: integHosts, timeoutMs: 3500, permissive, purpose: 'datasource-health' });
               nextStatus = res.status < 500 ? 'HEALTHY' : 'FAILED';
             } catch (e) {
-              nextStatus = 'FAILED'; errCode = 'NP-INTEG-0003'; errDetail = e instanceof Error ? e.message : 'Fetch error';
+              nextStatus = 'FAILED';
+              errCode = isAppError(e) && e.code === 'NP-SEC-0003' ? 'NP-SEC-0003' : 'NP-INTEG-0003';
+              errDetail = e instanceof Error ? e.message : 'Fetch error';
             }
           }
         }

@@ -26,17 +26,30 @@ import type { App, AppDeps } from '../http/app.js';
 import { resolveActor, staffMay } from '../http/actor.js';
 import { bucketKey } from '../iam/rate-limit.js';
 import { safeEqual, sha256 } from '../security/crypto.js';
-import { MEDIA_MIMES, contentMatches, distanceMetres, hasEicar, jpegGps, stripMetadata, type MediaMime } from './content.js';
+import { MEDIA_MIMES, STRIPPABLE_MIMES, contentMatches, distanceMetres, hasEicar, jpegGps, stripMetadata, type MediaMime } from './content.js';
 import { ClamdScanner, NoScanner, type Scanner } from './scanner.js';
 import { MediaStore } from './store.js';
 
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
 const ANON_EVIDENCE_MIMES: MediaMime[] = ['image/jpeg', 'image/png'];
-const ANON_GROUND_OR_TIP_MIMES: MediaMime[] = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf', 'video/mp4', 'video/webm'];
+/**
+ * What an anonymous ground-audit or official-tip uploader may send.
+ *
+ * This used to include application/pdf, video/mp4 and video/webm, for which
+ * `stripMetadata` returns the bytes unchanged with `stripped: false` — so an
+ * MP4 shot on a phone reached the staff reviewing an anonymous corruption tip
+ * with its GPS track and device identifiers intact, and nothing refused or
+ * even warned. WebP is kept because `stripWebp` now really does clean it; the
+ * other three are not, because this module cannot clean them (see
+ * STRIPPABLE_MIMES in content.ts for why MP4 in particular is not safe to edit
+ * by removing atoms).
+ */
+const ANON_GROUND_OR_TIP_MIMES: MediaMime[] = ['image/jpeg', 'image/png', 'image/webp'];
 
 type Row = {
   id: string; owner_kind: 'CITIZEN' | 'ANONYMOUS' | 'STAFF'; owner_id: string | null; upload_token_hash: Buffer | null; purpose: string;
   mime: MediaMime; declared_size: number; size: number | null; status: string; key_enc: string | null; grievance_id: string | null; node_id: string | null;
+  metadata_stripped: boolean | null;
 };
 
 export function registerMediaRoutes(app: App, deps: AppDeps): void {
@@ -56,7 +69,7 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
   async function load(id: string): Promise<Row> {
     const r = await query<Row>(
       pools.media,
-      'SELECT id, owner_kind, owner_id, upload_token_hash, purpose, mime, declared_size, size, status, key_enc, grievance_id, node_id FROM media.objects WHERE id = $1',
+      'SELECT id, owner_kind, owner_id, upload_token_hash, purpose, mime, declared_size, size, status, key_enc, grievance_id, node_id, metadata_stripped FROM media.objects WHERE id = $1',
       [id]
     );
     if (!r.rows[0]) throw new AppError('NP-MEDIA-0001', { id });
@@ -101,7 +114,12 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
       else if (actor.kind === 'CITIZEN' && !b.anonymous) { ownerKind = 'CITIZEN'; ownerId = actor.citizen.citizenId; }
       else {
         const allowed = b.purpose === 'GROUND_AUDIT' || b.purpose === 'OFFICIAL_TIP' ? ANON_GROUND_OR_TIP_MIMES : ANON_EVIDENCE_MIMES;
-        if (!allowed.includes(mime)) throw new AppError('NP-MEDIA-0009', {});
+        if (!allowed.includes(mime)) {
+          // A type we cannot clean gets the specific refusal, which tells the
+          // uploader what to send instead; a type we can clean but which is not
+          // allowed for this purpose keeps the existing code.
+          throw new AppError(STRIPPABLE_MIMES.includes(mime) ? 'NP-MEDIA-0009' : 'NP-SEC-0005', { mime, purpose: b.purpose });
+        }
         ownerKind = 'ANONYMOUS';
         token = randomBytes(32).toString('base64url');
       }
@@ -134,7 +152,7 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
       if (!Buffer.isBuffer(body) || req.headers['content-type']?.split(';')[0]?.trim() !== o.mime) throw new AppError('NP-MEDIA-0002', { contentType: req.headers['content-type'] });
       if (body.length > capOf(o.mime)) throw new AppError('NP-MEDIA-0003', { size: body.length });
 
-      const reject = async (status: 'REJECTED' | 'INFECTED', result: string, scannerName: string, signature: string | null, code: 'NP-MEDIA-0004' | 'NP-MEDIA-0005') => {
+      const reject = async (status: 'REJECTED' | 'INFECTED', result: string, scannerName: string, signature: string | null, code: 'NP-MEDIA-0004' | 'NP-MEDIA-0005' | 'NP-SEC-0005') => {
         await withTx(pools.media, async (c) => {
           await c.query('INSERT INTO media.scans (object_id, scanner, result, signature) VALUES ($1,$2,$3,$4)', [o.id, scannerName, result, signature]);
           await c.query('UPDATE media.objects SET status = $2, reject_reason = $3, uploaded_at = now() WHERE id = $1', [o.id, status, result]);
@@ -158,6 +176,12 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
       const clean = stripMetadata(o.mime, body);
       if (!clean) await reject('REJECTED', 'TYPE_MISMATCH', 'builtin', null, 'NP-MEDIA-0004');
       const { bytes, stripped } = clean!;
+      // Defence in depth, and the invariant that stops this coming back if the
+      // allowed list above is ever widened again: bytes we could not clean are
+      // never accepted from an anonymous uploader.
+      if (o.owner_kind === 'ANONYMOUS' && !stripped) {
+        await reject('REJECTED', 'METADATA_NOT_STRIPPABLE', 'builtin', null, 'NP-SEC-0005');
+      }
       const digest = createHash('sha256').update(bytes).digest();
       const keyEnc = await store.put(o.id, bytes);
       try {
@@ -258,7 +282,14 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
           writeAudit(c, 'media', { action: 'media.viewed', actorId: actor.auth.userId, featureCode: 'intake.grievances', scopePath: policy.pathOf(o.node_id!).join('.'), targetType: 'media', targetId: o.id, ip: req.ip })
         );
       }
-      return { url: `/api/v1/media/${o.id}/content?exp=${exp}&sig=${sign(o.id, exp)}`, expiresAt: new Date(exp * 1000).toISOString(), mime: o.mime, size: o.size };
+      return {
+        url: `/api/v1/media/${o.id}/content?exp=${exp}&sig=${sign(o.id, exp)}`,
+        expiresAt: new Date(exp * 1000).toISOString(), mime: o.mime, size: o.size,
+        // Nothing used to tell a reviewer that a file still carried its
+        // original metadata. For a staff or citizen upload this is allowed, but
+        // the person opening it should know.
+        metadataStripped: o.metadata_stripped
+      };
     }
   );
 

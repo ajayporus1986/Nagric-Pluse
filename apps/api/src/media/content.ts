@@ -78,7 +78,63 @@ export function stripPng(b: Buffer): Buffer | null {
   return null;
 }
 
-/** Strips identifying metadata where this module can do so reliably (JPEG, PNG). Other types pass through unchanged. */
+/**
+ * Keeps only the rendering chunks of a WebP (RIFF) file; drops EXIF (camera,
+ * GPS, time), `XMP ` (author, place, editing history) and ICCP, and clears the
+ * matching presence bits in VP8X so the file stays self-consistent.
+ *
+ * Chunk payloads are padded to an even length, and a dropped chunk shifts
+ * nothing that any other chunk points at — WebP carries no absolute offsets —
+ * so this is a safe byte-level edit, with the pixels untouched. (That is why
+ * MP4 is not treated the same way: `stco`/`co64` hold absolute file offsets, so
+ * removing a `udta` atom before `mdat` would break playback.)
+ */
+export function stripWebp(b: Buffer): Buffer | null {
+  if (b.length < 12) return null;
+  if (b.subarray(0, 4).toString('latin1') !== 'RIFF' || b.subarray(8, 12).toString('latin1') !== 'WEBP') return null;
+  const DROP = new Set(['EXIF', 'XMP ', 'ICCP']);
+  const kept: Buffer[] = [];
+  let i = 12;
+  while (i + 8 <= b.length) {
+    const type = b.subarray(i, i + 4).toString('latin1');
+    const len = b.readUInt32LE(i + 4);
+    const padded = len + (len % 2);
+    const end = i + 8 + padded;
+    // A length that runs past the end means the file is malformed, not that we
+    // have finished: refuse rather than silently keeping an unparsed tail.
+    if (end > b.length || len > b.length) return null;
+    if (!DROP.has(type)) {
+      const chunk = Buffer.from(b.subarray(i, end));
+      if (type === 'VP8X' && len >= 1) {
+        // VP8X flags byte: Rsv Rsv ICC Alpha EXIF XMP Anim Rsv (MSB..LSB).
+        // Clear ICC (0x20), EXIF (0x08) and XMP (0x04) now that they are gone.
+        chunk[8] = (chunk[8]! & ~0x20 & ~0x08 & ~0x04) & 0xff;
+      }
+      kept.push(chunk);
+    }
+    i = end;
+  }
+  if (kept.length === 0) return null;
+  const body = Buffer.concat(kept);
+  const out = Buffer.alloc(12 + body.length);
+  out.write('RIFF', 0, 'latin1');
+  // RIFF size counts everything after the size field itself, i.e. "WEBP" + chunks.
+  out.writeUInt32LE(4 + body.length, 4);
+  out.write('WEBP', 8, 'latin1');
+  body.copy(out, 12);
+  return out;
+}
+
+/**
+ * Types whose identifying metadata this module can actually remove. Anything
+ * outside this set passes through byte-for-byte, with `stripped: false`, and an
+ * anonymous uploader is refused (NP-SEC-0005 in media/routes.ts): a WebP or an
+ * MP4 carrying GPS and a device serial reaching the staff who review an
+ * anonymous corruption tip defeats the anonymity the tip was filed under.
+ */
+export const STRIPPABLE_MIMES: readonly MediaMime[] = ['image/jpeg', 'image/png', 'image/webp'];
+
+/** Strips identifying metadata where this module can do so reliably. Other types pass through unchanged. */
 export function stripMetadata(mime: MediaMime, b: Buffer): { bytes: Buffer; stripped: boolean } | null {
   if (mime === 'image/jpeg') {
     const s = stripJpeg(b);
@@ -86,6 +142,10 @@ export function stripMetadata(mime: MediaMime, b: Buffer): { bytes: Buffer; stri
   }
   if (mime === 'image/png') {
     const s = stripPng(b);
+    return s ? { bytes: s, stripped: true } : null;
+  }
+  if (mime === 'image/webp') {
+    const s = stripWebp(b);
     return s ? { bytes: s, stripped: true } : null;
   }
   return { bytes: b, stripped: false };

@@ -105,13 +105,31 @@ type Due = {
   mobile_number_enc: string; preferred_locale: 'hi' | 'en'; citizen_status: string; sms_enabled: boolean | null; every_update: boolean | null;
 };
 
+/**
+ * Sends the due SMS messages.
+ *
+ * This used to hold `BEGIN` ... `COMMIT` open across up to 200 awaited
+ * `sms.sendTemplate` calls. Two consequences, both bad for the citizen: a
+ * failure on message 180 rolled back `status = 'SENT'` for the 179 already
+ * delivered, so a retry sent all of them again; and the row locks were held for
+ * the whole gateway round-trip, blocking every other replica.
+ *
+ * `deliverOutboundMovements` in worker/jobs.ts already has the right shape, so
+ * this follows it: claim the batch and release the locks in one short
+ * transaction, then do the outbound work and record each outcome on its own.
+ * A message whose own status update fails is simply re-claimed later, which is
+ * the direction an SMS pipeline should fail in.
+ */
 export async function dispatchNotifications(pool: pg.Pool, ring: KeyRing, sms: SmsSender, opts: DispatchOptions): Promise<{ sent: number; suppressed: number; deferred: number; failed: number }> {
   const now = opts.now ?? new Date();
   const out = { sent: 0, suppressed: 0, deferred: 0, failed: 0 };
+
+  // ---- Claim: one short transaction, locks released before any HTTP ----------
   const client = await pool.connect();
+  let rows: Due[];
   try {
     await client.query('BEGIN');
-    const { rows } = await client.query<Due>(
+    const claimed = await client.query<Due>(
       `SELECT o.id, o.recipient_id, o.grievance_id, o.template_code, o.vars, o.priority, o.attempts,
               c.mobile_number_enc, c.preferred_locale, c.status AS citizen_status, p.sms_enabled, p.every_update
          FROM notify.outbox o
@@ -123,16 +141,36 @@ export async function dispatchNotifications(pool: pg.Pool, ring: KeyRing, sms: S
         FOR UPDATE OF o SKIP LOCKED`,
       [now]
     );
+    rows = claimed.rows;
+    if (rows.length > 0) {
+      // Push the claimed rows out of the due window so a concurrent replica, or
+      // this job's next tick, does not pick up a message we are about to send.
+      // A row we then fail to resolve simply becomes due again.
+      await client.query(
+        `UPDATE notify.outbox SET not_before = now() + interval '5 minutes' WHERE id = ANY($1::bigint[]) AND status = 'QUEUED'`,
+        [rows.map((r) => r.id)]
+      );
+    }
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw e;
+  } finally {
+    client.release();
+  }
+
+  // ---- Send: no transaction spans a gateway call ----------------------------
+  try {
     const set = (id: string, status: string, reason: string | null, extra = '') =>
-      client.query(`UPDATE notify.outbox SET status = $2, reason = $3 ${extra} WHERE id = $1`, extra.includes('$4') ? [id, status, reason, now] : [id, status, reason]);
-    const defer = (id: string, until: Date) => client.query('UPDATE notify.outbox SET not_before = $2 WHERE id = $1', [id, until]);
+      pool.query(`UPDATE notify.outbox SET status = $2, reason = $3 ${extra} WHERE id = $1`, extra.includes('$4') ? [id, status, reason, now] : [id, status, reason]);
+    const defer = (id: string, until: Date) => pool.query('UPDATE notify.outbox SET not_before = $2 WHERE id = $1', [id, until]);
 
     for (const m of rows) {
       if (m.citizen_status !== 'ACTIVE') { await set(m.id, 'SUPPRESSED', 'citizen account not active'); out.suppressed++; continue; }
       if (m.sms_enabled === false) { await set(m.id, 'SUPPRESSED', 'citizen turned SMS off'); out.suppressed++; continue; }
       if (m.priority !== 'EMERGENCY' && m.grievance_id) {
         // A newer update for the same complaint & recipient makes this one stale: send only the latest state.
-        const newer = await client.query(
+        const newer = await pool.query(
           "SELECT 1 FROM notify.outbox WHERE grievance_id = $1 AND recipient_id = $2 AND status = 'QUEUED' AND id > $3 LIMIT 1",
           [m.grievance_id, m.recipient_id, m.id]
         );
@@ -142,7 +180,7 @@ export async function dispatchNotifications(pool: pg.Pool, ring: KeyRing, sms: S
         await defer(m.id, quietEnds(now, opts.quietEndHour)); out.deferred++; continue;
       }
       if (m.priority !== 'EMERGENCY' && !m.every_update && m.grievance_id) {
-        const last = await client.query<{ sent_at: Date }>(
+        const last = await pool.query<{ sent_at: Date }>(
           "SELECT max(sent_at) AS sent_at FROM notify.outbox WHERE grievance_id = $1 AND recipient_id = $2 AND status = 'SENT'", [m.grievance_id, m.recipient_id]
         );
         const at = last.rows[0]?.sent_at;
@@ -150,7 +188,7 @@ export async function dispatchNotifications(pool: pg.Pool, ring: KeyRing, sms: S
           await defer(m.id, new Date(new Date(at).getTime() + 24 * 3600_000)); out.deferred++; continue;
         }
       }
-      const tpl = await client.query<{ body: string; dlt_template_id: string | null; locale: string }>(
+      const tpl = await pool.query<{ body: string; dlt_template_id: string | null; locale: string }>(
         `SELECT body, dlt_template_id, locale FROM notify.templates WHERE code = $1 AND channel = 'SMS' AND approved
           ORDER BY CASE locale WHEN $2 THEN 0 WHEN 'hi' THEN 1 ELSE 2 END LIMIT 1`,
         [m.template_code, m.preferred_locale]
@@ -162,25 +200,26 @@ export async function dispatchNotifications(pool: pg.Pool, ring: KeyRing, sms: S
         const mobile = decryptField(ring, m.mobile_number_enc, mobileAad(m.recipient_id));
         await sms.sendTemplate(mobile, text, m.template_code, tpl.rows[0].dlt_template_id);
         await set(m.id, 'SENT', null, ', sent_at = $4, attempts = attempts + 1');
-        await client.query("INSERT INTO notify.deliveries (outbox_id, channel, result) VALUES ($1, 'SMS', 'SENT')", [m.id]);
+        await pool.query("INSERT INTO notify.deliveries (outbox_id, channel, result) VALUES ($1, 'SMS', 'SENT')", [m.id]);
         out.sent++;
       } catch (e) {
         const attempts = m.attempts + 1;
-        await client.query("INSERT INTO notify.deliveries (outbox_id, channel, result, detail) VALUES ($1, 'SMS', 'ERROR', $2)", [m.id, String((e as Error).message).slice(0, 200)]);
+        await pool.query("INSERT INTO notify.deliveries (outbox_id, channel, result, detail) VALUES ($1, 'SMS', 'ERROR', $2)", [m.id, String((e as Error).message).slice(0, 200)]);
         if (attempts >= opts.maxAttempts) {
           await set(m.id, 'FAILED', 'gateway failed after retries', ', attempts = attempts + 1'); out.failed++;
         } else {
-          await client.query('UPDATE notify.outbox SET attempts = $2, not_before = $3 WHERE id = $1', [m.id, attempts, new Date(now.getTime() + 2 ** attempts * 60_000)]);
+          await pool.query('UPDATE notify.outbox SET attempts = $2, not_before = $3 WHERE id = $1', [m.id, attempts, new Date(now.getTime() + 2 ** attempts * 60_000)]);
           out.deferred++;
         }
       }
     }
-    await client.query('COMMIT');
   } catch (e) {
-    await client.query('ROLLBACK').catch(() => undefined);
+    // Anything still claimed is released so it becomes due again rather than
+    // waiting out the five-minute window.
+    await pool
+      .query(`UPDATE notify.outbox SET not_before = now() WHERE id = ANY($1::bigint[]) AND status = 'QUEUED'`, [rows.map((r) => r.id)])
+      .catch(() => undefined);
     throw e;
-  } finally {
-    client.release();
   }
   return out;
 }

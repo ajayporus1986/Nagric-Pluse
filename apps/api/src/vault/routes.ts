@@ -17,6 +17,8 @@ import { query, withTx } from '../db/pools.js';
 import { writeAudit } from '../audit/outbox.js';
 import type { App, AppDeps } from '../http/app.js';
 import { authOf, rolesOf } from '../http/app.js';
+import { recordScope } from '../http/scope.js';
+import { coarseCoord, floorCount } from '../agg/privacy.js';
 import { keyIdOf } from '../audit/checkpoint.js';
 import { citizenLookupKey, lookupHash, randomToken, sha256 } from '../security/crypto.js';
 import { merkleRoot } from '../agg/merkle.js';
@@ -46,12 +48,41 @@ export function computeVaultItemHash(prevHash: Buffer, oid: string, seq: number,
 export function registerVaultRoutes(app: App, deps: AppDeps): void {
   const { pools, policy, ring, cfg } = deps;
   const hmacKey = citizenLookupKey(cfg.CITIZEN_LOOKUP_KEY, ring);
-  const callerNode = (req: { auth?: { assignments: { nodeId: string }[] } }) => req.auth?.assignments[0]?.nodeId ?? policy.rootId();
+
+  /**
+   * The scope node an officer's career record lives at: their current posting,
+   * else the most recent one. Every `:oid` route authorises against THIS node,
+   * never the caller's own — see `http/scope.ts`.
+   */
+  async function nodeOfOid(oid: string): Promise<string | null> {
+    const r = await query<{ node_id: string }>(
+      pools.vault,
+      'SELECT node_id FROM vault.postings WHERE oid = $1 ORDER BY (to_date IS NULL) DESC, from_date DESC LIMIT 1',
+      [oid]
+    );
+    return r.rows[0]?.node_id ?? null;
+  }
+  const oidParamScope = recordScope(policy, (req) => nodeOfOid((req.params as { oid: string }).oid));
+
+  /** The scope node of the career record a single hash-chained item belongs to. */
+  async function nodeOfItem(recordItemId: string): Promise<string | null> {
+    const r = await query<{ oid: string }>(pools.vault, 'SELECT oid FROM vault.record_items WHERE id = $1', [recordItemId]);
+    const oid = r.rows[0]?.oid;
+    return oid ? nodeOfOid(oid) : null;
+  }
+
+  /** A public evidence tip carries the area it was filed about on the row itself. */
+  async function nodeOfTip(tipId: string): Promise<string | null> {
+    const r = await query<{ node_id: string }>(pools.vault, 'SELECT node_id FROM vault.public_tips WHERE id = $1', [tipId]);
+    return r.rows[0]?.node_id ?? null;
+  }
 
   app.post(
     '/api/v1/vault/officials',
     {
-      config: { access: { kind: 'feature', feature: 'vault.records', action: 'create', node: (req) => callerNode(req) } },
+      // A career record is created before any posting exists, so there is no
+      // record scope yet: creating one is a national custodian act.
+      config: { access: { kind: 'feature', feature: 'vault.records', action: 'create', node: () => policy.rootId() } },
       schema: { body: z.object({ userId: z.string().uuid(), cadre: z.string().min(2).max(80), custodian: z.string().min(2).max(120) }).strict() }
     },
     async (req, reply) => {
@@ -76,7 +107,7 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
   app.get(
     '/api/v1/vault/officials/:oid/record',
     {
-      config: { access: { kind: 'feature', feature: 'vault.records', action: 'view', node: (req) => callerNode(req) } },
+      config: { access: { kind: 'feature', feature: 'vault.records', action: 'view', node: oidParamScope } },
       schema: { params: oidParam, querystring: z.object({ purpose: z.string().min(2).max(200).default('supervisory_review') }).strict() }
     },
     async (req) => {
@@ -127,7 +158,7 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
   app.post(
     '/api/v1/vault/officials/:oid/items',
     {
-      config: { access: { kind: 'feature', feature: 'vault.records', action: 'create', node: (req) => callerNode(req) } },
+      config: { access: { kind: 'feature', feature: 'vault.records', action: 'create', node: oidParamScope } },
       schema: {
         params: oidParam,
         body: z.object({
@@ -211,7 +242,7 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
   app.post(
     '/api/v1/vault/transfers',
     {
-      config: { access: { kind: 'feature', feature: 'vault.transfers', action: 'create', node: (req) => callerNode(req) } },
+      config: { access: { kind: 'feature', feature: 'vault.transfers', action: 'create', node: recordScope(policy, (req) => nodeOfOid((req.body as { oid: string }).oid)) } },
       schema: { body: z.object({ oid: z.string().regex(/^[0-9a-f]{16,64}$/), toVault: z.string().min(2).max(80) }).strict() }
     },
     async (req, reply) => {
@@ -254,7 +285,7 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
   app.post(
     '/api/v1/vault/hr-feed',
     {
-      config: { access: { kind: 'feature', feature: 'vault.transfers', action: 'create', node: (req) => callerNode(req) } },
+      config: { access: { kind: 'feature', feature: 'vault.transfers', action: 'create', node: recordScope(policy, (req) => nodeOfItem((req.body as { recordItemId: string }).recordItemId)) } },
       schema: { body: z.object({ recordItemId: z.string().uuid(), mode: z.enum(['SHADOW', 'LIVE']).default('SHADOW'), targetSystem: z.string().min(2).max(80) }).strict() }
     },
     async (req, reply) => {
@@ -279,7 +310,22 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
     }
   );
   // ===== Public & Oversight Employee/Officer/Contractor Lifecycle + Financials + Evidence Tips =====
-  async function loadOfficialsOverview(nodeId: string) {
+  /**
+   * Officer, contractor and financial overview for one area.
+   *
+   * `audience: 'PUBLIC'` serves the unauthenticated portal and withholds what no
+   * unauthenticated reader needs in order to hold an office to account:
+   *   - the real HR `employee_code` and `joining_date` (service-record
+   *     identifiers, used elsewhere to look a person up), replaced by a handle
+   *     derived from the opaque OID;
+   *   - person-level workload metrics whose cell is below the k-anonymity floor,
+   *     because "3 citizens complained about this officer in this ward" names
+   *     those three people to the officer.
+   * `audience: 'OVERSIGHT'` is reached only through a feature-gated staff route
+   * and keeps everything.
+   */
+  async function loadOfficialsOverview(nodeId: string, audience: 'PUBLIC' | 'OVERSIGHT' = 'OVERSIGHT') {
+    const isPublic = audience === 'PUBLIC';
     const subtree = policy.subtree(nodeId, 5000);
     const [offRows, finCounts, tipCounts, itemCounts, postRows, metricsRows, worksRows] = await Promise.all([
       query<{
@@ -294,10 +340,13 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
                 o.entity_code, o.joining_date::text, o.kpi_citizen_rating::text
            FROM vault.officials o
            LEFT JOIN vault.postings p ON p.oid = o.oid
-          WHERE p.node_id = ANY($1::text[]) OR p.id IS NULL
+          -- "OR p.id IS NULL" used to return every officer with no posting row
+          -- whatever area was asked for, so a village query listed the nation.
+          -- Unposted officers have no area, so they belong only to oversight.
+          WHERE p.node_id = ANY($1::text[]) OR (NOT $2::boolean AND p.id IS NULL)
           ORDER BY o.cadre ASC
           LIMIT 200`,
-        [subtree]
+        [subtree, isPublic]
       ),
       query<{ oid: string; n: string; latest_year: string | null; latest_net: string | null }>(
         pools.vault,
@@ -363,7 +412,9 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
         : null;
       return {
         oid: o.oid,
-        employeeCode: o.employee_code ?? `EMP-${o.oid.slice(0, 8).toUpperCase()}`,
+        // The public portal gets a handle derived from the opaque OID, never the
+        // service-record employee code.
+        employeeCode: isPublic ? `EMP-${o.oid.slice(0, 8).toUpperCase()}` : (o.employee_code ?? `EMP-${o.oid.slice(0, 8).toUpperCase()}`),
         cadre: o.cadre,
         designationEn: o.designation_en ?? o.cadre,
         designationHi: o.designation_hi ?? o.cadre,
@@ -372,7 +423,7 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
         entityCode: o.entity_code,
         status: o.status,
         custodian: o.custodian,
-        joiningDate: o.joining_date,
+        joiningDate: isPublic ? null : o.joining_date,
         kpiCitizenRating: o.kpi_citizen_rating ? Number(o.kpi_citizen_rating) : 4.2,
         postingsCount: posts.length,
         recordItemsCount: itemMap.get(o.oid) ?? 0,
@@ -384,12 +435,14 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
         latestPosting: posts[0] ?? null,
         metrics: m
           ? {
-              assignedCount: m.assigned_count,
-              resolvedCount: m.resolved_count,
-              slaMetCount: m.sla_met_count,
-              slaBreachedCount: m.sla_breached_count,
+              assignedCount: isPublic ? floorCount(m.assigned_count, m.assigned_count) : m.assigned_count,
+              resolvedCount: isPublic ? floorCount(m.assigned_count, m.resolved_count) : m.resolved_count,
+              slaMetCount: isPublic ? floorCount(m.assigned_count, m.sla_met_count) : m.sla_met_count,
+              slaBreachedCount: isPublic ? floorCount(m.assigned_count, m.sla_breached_count) : m.sla_breached_count,
               avgResolutionHours: m.avg_time_to_resolution_hours ? Number(m.avg_time_to_resolution_hours) : null,
-              distinctCitizens: m.distinct_citizens,
+              // The number of distinct complainants is the most identifying
+              // figure here: it is a head count of real people in one ward.
+              distinctCitizens: isPublic ? floorCount(m.distinct_citizens, m.distinct_citizens) : m.distinct_citizens,
               slaCompliancePct
             }
           : null
@@ -420,8 +473,8 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
     '/api/v1/public/officials',
     { config: { access: { kind: 'public' } }, schema: { querystring: z.object({ nodeId: nodeIdField }).strict() } },
     async (req) => {
-      const data = await loadOfficialsOverview(req.query.nodeId);
-      const topIssues = await computeTopIssues(pools, policy, req.query.nodeId, 90);
+      const data = await loadOfficialsOverview(req.query.nodeId, 'PUBLIC');
+      const topIssues = await computeTopIssues(pools, policy, req.query.nodeId, 90, { kAnonymity: true });
       return { ...data, topIssues, visibility: ['GOVERNMENT', 'CAG_AUDITOR', 'LOKAYUKTA_OFFICER', 'POLITICAL_LEADERSHIP', 'CITIZEN_PUBLIC'] };
     }
   );
@@ -471,13 +524,21 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
              FROM vault.financial_disclosures WHERE oid = $1 ORDER BY fiscal_year DESC`,
           [req.params.oid]
         ),
+        // An unauthenticated reader sees only tips an authorised reviewer has
+        // VERIFIED, and never `reporter_alias` (the tipster chose it, so it is
+        // often their own name) or `review_note` (internal deliberation). An
+        // unverified allegation published under an officer's name, with a
+        // pointer to who made it, is both defamatory and de-anonymising; staff
+        // read the full set through the feature-gated GET /vault/tips.
         query<{
-          id: string; category: string; summary_scrubbed: string; reporter_alias: string | null;
-          media_ids: unknown; status: string; review_note: string | null; created_at: string;
+          id: string; category: string; summary_scrubbed: string;
+          media_ids: unknown; status: string; created_at: string;
         }>(
           pools.vault,
-          `SELECT id, category, summary_scrubbed, reporter_alias, media_ids, status, review_note, created_at
-             FROM vault.public_tips WHERE target_kind = 'OFFICIAL' AND target_ref = $1 ORDER BY created_at DESC LIMIT 50`,
+          `SELECT id, category, summary_scrubbed, media_ids, status, created_at
+             FROM vault.public_tips
+            WHERE target_kind = 'OFFICIAL' AND target_ref = $1 AND status = 'VERIFIED'
+            ORDER BY created_at DESC LIMIT 50`,
           [req.params.oid]
         ),
         query<{ assigned_count: number; resolved_count: number; sla_met_count: number; sla_breached_count: number; avg_time_to_resolution_hours: string | null; distinct_citizens: number }>(
@@ -501,7 +562,8 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
       return {
         official: {
           oid: off.oid,
-          employeeCode: off.employee_code ?? `EMP-${off.oid.slice(0, 8).toUpperCase()}`,
+          // Derived handle, not the service-record employee code (see S2).
+          employeeCode: `EMP-${off.oid.slice(0, 8).toUpperCase()}`,
           cadre: off.cadre,
           designationEn: off.designation_en ?? off.cadre,
           designationHi: off.designation_hi ?? off.cadre,
@@ -509,18 +571,20 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
           departmentHi: off.department_hi ?? off.custodian,
           status: off.status,
           custodian: off.custodian,
-          joiningDate: off.joining_date,
+          // Date of joining is a service-record identifier, not an
+          // accountability fact; the designation and department below are.
+          joiningDate: null,
           kpiCitizenRating: off.kpi_citizen_rating ? Number(off.kpi_citizen_rating) : 4.2
         },
         chainValid,
         metrics: m
           ? {
-              assignedCount: m.assigned_count,
-              resolvedCount: m.resolved_count,
-              slaMetCount: m.sla_met_count,
-              slaBreachedCount: m.sla_breached_count,
+              assignedCount: floorCount(m.assigned_count, m.assigned_count),
+              resolvedCount: floorCount(m.assigned_count, m.resolved_count),
+              slaMetCount: floorCount(m.assigned_count, m.sla_met_count),
+              slaBreachedCount: floorCount(m.assigned_count, m.sla_breached_count),
               avgResolutionHours: m.avg_time_to_resolution_hours ? Number(m.avg_time_to_resolution_hours) : null,
-              distinctCitizens: m.distinct_citizens,
+              distinctCitizens: floorCount(m.distinct_citizens, m.distinct_citizens),
               slaCompliancePct: (m.sla_met_count + m.sla_breached_count) > 0
                 ? Math.round((100 * m.sla_met_count) / (m.sla_met_count + m.sla_breached_count))
                 : null
@@ -529,9 +593,16 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
         postings: postings.rows.map((p) => ({
           id: p.id, officeRef: p.office_ref, nodeId: p.node_id, fromDate: p.from_date, toDate: p.to_date, chargeType: p.charge_type, orderRef: p.order_ref
         })),
-        recordItems: items.rows.map((it) => ({
-          id: it.id, seq: it.seq, kind: it.kind, summary: it.summary, status: it.status, createdAt: it.created_at
-        })),
+        // Due process first: an entry still PENDING or under APPEAL has not been
+        // concluded, so publishing its text to an unauthenticated reader
+        // pre-empts the officer's right of reply. FINAL and OVERTURNED are
+        // concluded (and OVERTURNED clears the officer, so it must be shown).
+        recordItems: items.rows
+          .filter((it) => it.status === 'FINAL' || it.status === 'OVERTURNED')
+          .map((it) => ({
+            id: it.id, seq: it.seq, kind: it.kind, summary: it.summary, status: it.status, createdAt: it.created_at
+          })),
+        recordItemsWithheld: items.rows.filter((it) => it.status !== 'FINAL' && it.status !== 'OVERTURNED').length,
         replies: replies.rows.map((r) => ({ id: r.id, recordItemId: r.record_item_id, replyText: r.reply_text, createdAt: r.created_at })),
         financialDisclosures: disclosures.rows.map((f) => ({
           id: f.id,
@@ -549,8 +620,8 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
           declaredAt: f.declared_at
         })),
         publicTips: tips.rows.map((t) => ({
-          id: t.id, category: t.category, summary: t.summary_scrubbed, reporterAlias: t.reporter_alias,
-          mediaIds: Array.isArray(t.media_ids) ? t.media_ids : [], status: t.status, reviewNote: t.review_note, createdAt: t.created_at
+          id: t.id, category: t.category, summary: t.summary_scrubbed, reporterAlias: null,
+          mediaIds: Array.isArray(t.media_ids) ? t.media_ids : [], status: t.status, reviewNote: null, createdAt: t.created_at
         }))
       };
     }
@@ -565,7 +636,7 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
     async (req) => {
       const subtree = policy.subtree(req.query.nodeId, 5000);
       const [{ officials, contractorsSummary }, topIssues, recentTips, disclosures] = await Promise.all([
-        loadOfficialsOverview(req.query.nodeId),
+        loadOfficialsOverview(req.query.nodeId, 'OVERSIGHT'),
         computeTopIssues(pools, policy, req.query.nodeId, 90),
         query<{
           id: string; target_kind: string; target_ref: string; node_id: string; category: string;
@@ -610,7 +681,7 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
   app.post(
     '/api/v1/vault/officials/:oid/disclosures',
     {
-      config: { access: { kind: 'feature', feature: 'vault.records', action: 'create', node: (req) => callerNode(req) } },
+      config: { access: { kind: 'feature', feature: 'vault.records', action: 'create', node: oidParamScope } },
       schema: {
         params: oidParam,
         body: z.object({
@@ -691,7 +762,10 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
           [
             b.targetKind, req.params.oid, b.nodeId, b.category, scrubPersonalData(b.summary).scrubbed,
-            b.reporterAlias ?? null, JSON.stringify(b.mediaIds), b.location?.lat ?? null, b.location?.lng ?? null,
+            // Every public tip is structurally anonymous (public route, no
+            // session, `ip: null` in the audit record), so the submitter's
+            // device GPS is coarsened to ~1.1 km before it is stored.
+            b.reporterAlias ?? null, JSON.stringify(b.mediaIds), coarseCoord(b.location?.lat), coarseCoord(b.location?.lng),
             sha256(receiptSecret)
           ]
         );
@@ -737,7 +811,7 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
   app.post(
     '/api/v1/vault/tips/:id/review',
     {
-      config: { access: { kind: 'feature', feature: 'vault.records', action: 'approve', node: (req) => callerNode(req) } },
+      config: { access: { kind: 'feature', feature: 'vault.records', action: 'approve', node: recordScope(policy, (req) => nodeOfTip((req.params as { id: string }).id)) } },
       schema: {
         params: uuidParam,
         body: z.object({ status: z.enum(['UNDER_REVIEW', 'VERIFIED', 'DISMISSED']), reviewNote: z.string().trim().min(3).max(1000) }).strict()

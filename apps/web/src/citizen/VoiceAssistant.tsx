@@ -52,6 +52,8 @@ export interface VoiceCapturedState {
 
 type ConverseResponse = {
   sessionId: string;
+  /** Returned once, when the session is created; required to continue or read it. */
+  sessionSecret?: string;
   providerUsed: string;
   workflow: Exclude<VoiceWorkflow, 'AUTO'>;
   captured: VoiceCapturedState;
@@ -99,6 +101,7 @@ export function VoiceAssistant({
   const [open, setOpen] = useState(false);
   const [workflow, setWorkflow] = useState<VoiceWorkflow>(activeWorkflowHint);
   const [sessionId, setSessionId] = useState<string | undefined>(undefined);
+  const [sessionSecret, setSessionSecret] = useState<string | undefined>(undefined);
   const [utterance, setUtterance] = useState('');
   const [listening, setListening] = useState(false);
   const [recording, setRecording] = useState(false);
@@ -138,7 +141,7 @@ export function VoiceAssistant({
     setSubmittedRef(null);
     try {
       const res = await post<ConverseResponse>('/api/v1/public/voice/converse', {
-        ...(sessionId && !resetSession ? { sessionId } : {}),
+        ...(sessionId && !resetSession && sessionSecret ? { sessionId, sessionSecret } : {}),
         nodeId,
         locale,
         workflow,
@@ -147,6 +150,7 @@ export function VoiceAssistant({
         reset: resetSession
       }, locale);
       setSessionId(res.sessionId);
+      if (res.sessionSecret) setSessionSecret(res.sessionSecret);
       setState(res);
       setUtterance('');
       speakAloud(res.questionToAsk);
@@ -155,7 +159,7 @@ export function VoiceAssistant({
     } finally {
       setBusy(false);
     }
-  }, [sessionId, nodeId, locale, workflow, gpsCoords, speakAloud]);
+  }, [sessionId, sessionSecret, nodeId, locale, workflow, gpsCoords, speakAloud]);
 
   /** Captures browser GPS coordinates and resolves cascading India Post / admin hierarchy. */
   const captureGpsForVoice = useCallback(() => {
