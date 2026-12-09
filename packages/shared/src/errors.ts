@@ -403,6 +403,17 @@ export const ERRORS = {
   'NP-HUB-0005': { http: 400, level: 'warn', en: 'POD onboarding certificate or mTLS trust configuration failed validation.', hi: 'POD ऑनबोर्डिंग प्रमाणपत्र या mTLS विश्वास विन्यास सत्यापन विफल रहा।' },
   'NP-CIT-0010': { http: 409, level: 'warn', en: 'Civil death registration not found, duplicate certificate, or approval separation violated.', hi: 'मृत्यु पंजीकरण नहीं मिला, डुप्लिकेट प्रमाणपत्र है, या अनुमोदन पृथक्करण नियम का उल्लंघन हुआ।' },
 
+  // ---- Workflow end states (FLOW) ------------------------------------------
+  // Guards that keep every stateful record on a path to a terminal state:
+  // escalation ceilings, extension ceilings, separation of duties on an
+  // extension, and the resolve-before-close order of the responder machine.
+  'NP-FLOW-0001': { http: 409, level: 'info', en: 'This case is already at the highest escalation level; it cannot be escalated further.', hi: 'यह मामला पहले से उच्चतम वृद्धि स्तर पर है; इसे और आगे नहीं बढ़ाया जा सकता।' },
+  'NP-FLOW-0002': { http: 409, level: 'info', en: 'The permitted number of deadline extensions for this case has been used up.', hi: 'इस मामले के लिए अनुमत समय-सीमा विस्तार की संख्या समाप्त हो चुकी है।' },
+  'NP-FLOW-0003': { http: 403, level: 'warn', en: 'A deadline extension cannot be approved by the officer who requested it.', hi: 'समय-सीमा विस्तार को वही अधिकारी स्वीकृत नहीं कर सकता जिसने इसका अनुरोध किया था।' },
+  'NP-FLOW-0004': { http: 409, level: 'info', en: 'This case must be resolved or rejected before it can be closed.', hi: 'इस मामले को बंद करने से पहले इसका निस्तारण या अस्वीकरण आवश्यक है।' },
+  'NP-FLOW-0005': { http: 403, level: 'warn', en: 'Only a supervisory officer may close a case.', hi: 'केवल पर्यवेक्षी अधिकारी ही किसी मामले को बंद कर सकता है।' },
+  'NP-FLOW-0006': { http: 500, level: 'error', en: 'A background lifecycle sweep could not complete.', hi: 'पृष्ठभूमि जीवनचक्र सफ़ाई पूरी नहीं हो सकी।' },
+
   // ---- Catch-all (INT) -----------------------------------------------------
   'NP-INT-0001': { http: 500, level: 'error', en: 'Something went wrong. The incident has been logged.', hi: 'कुछ गड़बड़ हुई। घटना दर्ज कर ली गई है।' }
 } as const satisfies Record<string, ErrorSpec>;
@@ -450,6 +461,7 @@ const CATEGORY_METADATA: Record<string, { category: string; module: string; acti
   AI: { category: 'AI', module: 'LLM/SLM Gateway & Guardrails', action: 'Route classified workloads to local/in-pod SLM or adjust approved guardrail policies.' },
   CIT: { category: 'CIT', module: 'Citizen Identity & Vital Events', action: 'Verify citizen session, mobile OTP, or civil death registration prerequisites.' },
   CLIENT: { category: 'API', module: 'Web Client', action: 'Check network connectivity and share Diagnostic ID if UI error persists.' },
+  FLOW: { category: 'WF', module: 'Workflow End States', action: 'See docs/workflow-state-machines.md for the states, the terminal states and what drives each transition.' },
   INT: { category: 'SYS', module: 'System Core', action: 'Share requestId with platform support to inspect structured logs.' }
 };
 

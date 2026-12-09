@@ -29,8 +29,9 @@ import {
   checkCaseloadAlerts, cleanupCitizen, cleanupIam, cleanupModuleRateLimits, deliverOutboundMovements,
   escalateOverdueCases, expireInterimCouncils, expireRecords, fireSlaAlerts, pushMonthlyRollup, relayAudit,
   rollupAggregates, rollupPersonMetrics, rollupProcessMetrics, signCheckpointIfDue, sweepBridgeUnanswered,
-  sweepClosureConfirmations, sweepExpiredCrises, sweepExpiredDebarments, sweepExpiredPolls,
-  sweepOverduePromises, sweepQuestionDeadlines
+  sweepCaseTransfers, sweepClosureConfirmations, sweepExpiredCrises, sweepExpiredDebarments, sweepExpiredPolls,
+  sweepOverduePromises, sweepQuestionDeadlines, sweepStaleConnectorRuns, sweepStaleMediaUploads,
+  sweepUndeliverableNotifications
 } from './worker/jobs.js';
 import { aggCellLeafHash, batchSignMessage, merkleRoot } from './agg/merkle.js';
 import { keyIdOf, signCheckpoint } from './audit/checkpoint.js';
@@ -1789,7 +1790,7 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     const rl = new pg.Client({ connectionString: ownerUrl });
     await rl.connect();
     await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
-    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username IN ('dm1', 'clerk1', 'clerk2')`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username IN ('dm1', 'clerk1', 'clerk2', 'state1', 'ohead1', 'depthead1')`);
 
     const dm = await signIn('dm1');
     const clerk1 = await signIn('clerk1');
@@ -1841,11 +1842,29 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     const afterEscalate = await call(dm, 'GET', `/api/v1/intake/grievances/${grievanceId}`);
     // escalation bumps the level but never the status -- that is still staff's call.
     expect(afterEscalate.json().status).toBe('NEW');
-    // Still overdue: it keeps escalating each tick, up to the default cap of 3.
-    expect(await escalateOverdueCases(pools.case)).toBe(1); // level 1 -> 2
-    expect(await escalateOverdueCases(pools.case)).toBe(1); // level 2 -> 3
-    // At the cap, a further tick does not escalate the same case again.
+    // One escalation per SLA breach step, not one per tick. The case is still
+    // overdue (the statutory deadline is never moved to pace escalation), but
+    // the step interval has not passed, so the next sweeps do nothing.
     expect(await escalateOverdueCases(pools.case)).toBe(0);
+    expect(await escalateOverdueCases(pools.case)).toBe(0);
+    expect((await rl.query('SELECT escalation_level FROM intake.grievances WHERE id = $1', [grievanceId])).rows[0].escalation_level).toBe(1);
+    // Each further step interval raises it one rung, and it stops at the ceiling.
+    for (const level of [2, 3, 4]) {
+      await rl.query(`UPDATE "case".sla_escalations SET escalated_at = now() - interval '30 days' WHERE grievance_id = $1`, [grievanceId]);
+      expect(await escalateOverdueCases(pools.case)).toBe(1);
+      expect((await rl.query('SELECT escalation_level FROM intake.grievances WHERE id = $1', [grievanceId])).rows[0].escalation_level).toBe(level);
+    }
+    await rl.query(`UPDATE "case".sla_escalations SET escalated_at = now() - interval '30 days' WHERE grievance_id = $1`, [grievanceId]);
+    expect(await escalateOverdueCases(pools.case)).toBe(0);
+    expect((await rl.query('SELECT escalation_level FROM intake.grievances WHERE id = $1', [grievanceId])).rows[0].escalation_level).toBe(4);
+    // One row per rung, never one per tick.
+    expect(Number((await rl.query('SELECT count(*)::int AS n FROM "case".sla_escalations WHERE grievance_id = $1', [grievanceId])).rows[0].n)).toBe(4);
+    // A case at the ceiling is still visible to the top of the ladder: the
+    // loaded D144 ladder stops at level 3, so the platform default supplies
+    // level 4 (state leadership) instead of the case matching nothing at all.
+    const ceilVisible = await call(await signIn('state1'), 'GET', '/api/v1/case/escalations/mine');
+    expect(ceilVisible.statusCode, ceilVisible.body).toBe(200);
+    expect(ceilVisible.json().escalations.map((e: { id: string }) => e.id)).toContain(grievanceId);
 
     // Move it to RESOLVED the ordinary way, then the closure sweep opens a confirmation window.
     expect((await call(dm, 'PATCH', `/api/v1/intake/grievances/${grievanceId}/status`, { toStatus: 'ACKNOWLEDGED' })).statusCode).toBe(200);
@@ -3444,5 +3463,182 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     expect(expPdf.statusCode).toBe(200);
     expect(expPdf.rawPayload.slice(0, 5).toString()).toBe('%PDF-'); // Authentic PDF binary header
     expect((await app.inject({ method: 'GET', url: '/api/v1/public/error-codes' })).json().errors.length).toBeGreaterThanOrEqual(200);
+  });
+
+  it('0050 workflow end states: walks the responder machine to CLOSED, caps escalation and extensions, and sweeps abandoned runs, uploads and queued messages to a terminal state', async () => {
+    const rl = new pg.Client({ connectionString: ownerUrl });
+    await rl.connect();
+    await rl.query(`DELETE FROM iam.rate_limits WHERE bucket LIKE 'login-ip:%'`);
+    await rl.query(`UPDATE iam.users SET status = 'ACTIVE', failed_logins = 0, locked_until = NULL WHERE username IN ('dm1','clerk1','clerk2','depthead1','state1')`);
+
+    const dm = await signIn('dm1');
+    const clerk1 = await signIn('clerk1');
+    const depthead = await signIn('depthead1');
+    const clerk1Id = ids.get('clerk1')!;
+
+    /** Files a citizen complaint at SUB_A and returns its id plus that citizen's session. */
+    async function fileAs(mobile: string, type: 'CITIZEN' | 'ANONYMOUS'): Promise<{ id: string; cookie: string; csrf: string }> {
+      await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/request', payload: { mobileNumber: mobile, nodeId: 'SUB_A' } });
+      const otp = otpSender.sent.get(`+91${mobile}`)!;
+      const v = await app.inject({ method: 'POST', url: '/api/v1/citizen/otp/verify', payload: { mobileNumber: mobile, nodeId: 'SUB_A', otp } });
+      const cookie = citizenCookieOf(v);
+      const csrf = v.json().csrfToken as string;
+      const filed = await app.inject({
+        method: 'POST', url: '/api/v1/intake/grievances', headers: { cookie, 'x-csrf-token': csrf },
+        payload: { nodeId: 'SUB_A', subject: 'Street light out', description: 'Dark lane for a week near the school.', complainant: { type } }
+      });
+      expect(filed.statusCode, filed.body).toBe(201);
+      return { id: filed.json().id as string, cookie, csrf };
+    }
+
+    const main = await fileAs('9123459970', 'CITIZEN');
+    expect((await call(dm, 'POST', '/api/v1/case/assignments', { grievanceId: main.id, assigneeUserId: clerk1Id })).statusCode).toBe(201);
+    const act = (s: { cookie: string; csrf: string }, body: Record<string, unknown>) =>
+      call(s, 'POST', `/api/v1/case/tasks/${main.id}/action`, body);
+
+    // ---- The transition guard. Closing is only reachable after resolving. ----
+    expect((await act(dm, { actionKind: 'CLOSE', comment: 'close it now please' })).json().error.code).toBe('NP-FLOW-0004');
+    // An extension cannot be approved when none was asked for.
+    expect((await act(depthead, { actionKind: 'APPROVE_EXTENSION' })).json().error.code).toBe('NP-CASE-0011');
+
+    expect((await act(clerk1, { actionKind: 'ACCEPT' })).json().workflowState).toBe('ACCEPTED');
+    expect((await act(clerk1, { actionKind: 'START_PROCESSING' })).json().workflowState).toBe('IN_PROGRESS');
+
+    // ---- Deadline extensions: separation of duties, and a ceiling. ----
+    expect((await act(dm, { actionKind: 'REQUEST_EXTENSION', extendHours: 24 })).json().workflowState).toBe('AWAITING_APPROVAL');
+    // The officer who asked may not grant it to themselves...
+    expect((await act(dm, { actionKind: 'APPROVE_EXTENSION' })).json().error.code).toBe('NP-FLOW-0003');
+    // ...an ordinary officer may not grant it at all...
+    expect((await act(clerk1, { actionKind: 'APPROVE_EXTENSION' })).json().error.code).toBe('NP-POL-0001');
+    // ...an independent supervisor may.
+    expect((await act(depthead, { actionKind: 'APPROVE_EXTENSION' })).json().workflowState).toBe('IN_PROGRESS');
+    for (let i = 0; i < 2; i++) {
+      expect((await act(dm, { actionKind: 'REQUEST_EXTENSION', extendHours: 24 })).statusCode).toBe(200);
+      expect((await act(depthead, { actionKind: 'APPROVE_EXTENSION' })).statusCode).toBe(200);
+    }
+    // Three granted; the request/approve cycle can no longer push the deadline out.
+    const extTask = await call(dm, 'GET', `/api/v1/case/tasks/${main.id}`);
+    expect(extTask.json().workflow.slaExtensionCount).toBe(3);
+    expect((await act(dm, { actionKind: 'REQUEST_EXTENSION', extendHours: 24 })).json().error.code).toBe('NP-FLOW-0002');
+
+    // ---- Escalation stops at the ceiling and stays visible. ----
+    await rl.query(`UPDATE intake.grievances SET escalation_level = 4 WHERE id = $1`, [main.id]);
+    expect((await act(clerk1, { actionKind: 'ESCALATE', comment: 'still unresolved after three extensions' })).json().error.code).toBe('NP-FLOW-0001');
+    // At the ceiling it is still routed to somebody (the top rung), rather than
+    // matching no step and disappearing from everyone's list.
+    const topOfLadder = await call(await signIn('state1'), 'GET', '/api/v1/case/escalations/mine');
+    expect(topOfLadder.statusCode, topOfLadder.body).toBe(200);
+    expect(topOfLadder.json().escalations.map((e: { id: string }) => e.id)).toContain(main.id);
+    await rl.query(`UPDATE intake.grievances SET escalation_level = 1 WHERE id = $1`, [main.id]);
+
+    // The console can see both the loaded rules and what routing actually uses.
+    const ladder = await call(dm, 'GET', '/api/v1/case/escalation-ladder?nodeId=SUB_A');
+    expect(ladder.json().effectiveSteps.map((s: { level: number }) => s.level)).toEqual([1, 2, 3, 4]);
+
+    // ---- RESOLVE opens the citizen's window; a dispute reopens consistently. ----
+    const resolved = await act(clerk1, { actionKind: 'RESOLVE', comment: 'Lamp replaced and tested at dusk.' });
+    expect(resolved.statusCode, resolved.body).toBe(200);
+    expect(resolved.json()).toMatchObject({ workflowState: 'REVIEWED', intakeStatus: 'RESOLVED' });
+    expect((await rl.query('SELECT confirmed FROM "case".closure_confirmations WHERE grievance_id = $1', [main.id])).rows[0].confirmed).toBeNull();
+
+    const dispute = await app.inject({
+      method: 'POST', url: `/api/v1/case/grievances/${main.id}/confirm-closure`,
+      headers: { cookie: main.cookie, 'x-csrf-token': main.csrf }, payload: { confirmed: false, note: 'Still dark at night.' }
+    });
+    expect(dispute.statusCode, dispute.body).toBe(200);
+    const afterDispute = await rl.query(
+      `SELECT g.status, g.escalation_level, ts.workflow_state,
+              (SELECT count(*)::int FROM "case".task_actions ta WHERE ta.grievance_id = g.id AND ta.actor_role = 'CITIZEN') AS citizen_actions
+         FROM intake.grievances g JOIN "case".task_states ts ON ts.grievance_id = g.id WHERE g.id = $1`,
+      [main.id]
+    );
+    // intake and the responder inbox now agree; before, intake said
+    // IN_PROGRESS while the officer's inbox still showed REVIEWED.
+    expect(afterDispute.rows[0].status).toBe('IN_PROGRESS');
+    expect(afterDispute.rows[0].workflow_state).toBe('IN_PROGRESS');
+    expect(afterDispute.rows[0].escalation_level).toBe(2);
+    expect(afterDispute.rows[0].citizen_actions).toBe(1);
+
+    // ---- Terminal state, reached through the machine. ----
+    expect((await act(clerk1, { actionKind: 'RESOLVE', comment: 'Second lamp on the pole replaced too.' })).json().intakeStatus).toBe('RESOLVED');
+    // Closing needs a remark and a supervisory officer.
+    expect((await act(dm, { actionKind: 'CLOSE' })).json().error.code).toBe('NP-VAL-0001');
+    expect((await act(clerk1, { actionKind: 'CLOSE', comment: 'Citizen satisfied on the phone.' })).json().error.code).toBe('NP-FLOW-0005');
+    const closed = await act(dm, { actionKind: 'CLOSE', comment: 'Citizen satisfied; closing on the record.' });
+    expect(closed.statusCode, closed.body).toBe(200);
+    expect(closed.json()).toMatchObject({ workflowState: 'CLOSED', intakeStatus: 'CLOSED' });
+    const final = await rl.query(
+      `SELECT g.status, ts.workflow_state, cc.confirmed
+         FROM intake.grievances g
+         JOIN "case".task_states ts ON ts.grievance_id = g.id
+         LEFT JOIN "case".closure_confirmations cc ON cc.grievance_id = g.id WHERE g.id = $1`,
+      [main.id]
+    );
+    expect(final.rows[0]).toMatchObject({ status: 'CLOSED', workflow_state: 'CLOSED', confirmed: true });
+    // Nothing is legal from a terminal state.
+    expect((await act(dm, { actionKind: 'START_PROCESSING' })).json().error.code).toBe('NP-CASE-0011');
+
+    // ---- An anonymous filing is never auto-closed; staff close it instead. ----
+    const anon = (await app.inject({
+      method: 'POST', url: '/api/v1/intake/grievances',
+      payload: { nodeId: 'SUB_A', subject: 'Open drain cover', description: 'Uncovered drain beside the bus stop.', complainant: { type: 'ANONYMOUS' } }
+    })).json().id as string;
+    expect((await call(dm, 'POST', '/api/v1/case/assignments', { grievanceId: anon, assigneeUserId: clerk1Id })).statusCode).toBe(201);
+    expect((await call(clerk1, 'POST', `/api/v1/case/tasks/${anon}/action`, { actionKind: 'ACCEPT' })).statusCode).toBe(200);
+    expect((await call(clerk1, 'POST', `/api/v1/case/tasks/${anon}/action`, { actionKind: 'RESOLVE', comment: 'Drain cover refitted.' })).json().intakeStatus).toBe('RESOLVED');
+    // No window is opened: there is nobody to ask.
+    expect((await rl.query('SELECT 1 FROM "case".closure_confirmations WHERE grievance_id = $1', [anon])).rowCount).toBe(0);
+    await sweepClosureConfirmations(pools.case, 7);
+    expect((await rl.query('SELECT 1 FROM "case".closure_confirmations WHERE grievance_id = $1', [anon])).rowCount).toBe(0);
+    expect((await rl.query('SELECT status FROM intake.grievances WHERE id = $1', [anon])).rows[0].status).toBe('RESOLVED');
+    expect((await call(dm, 'POST', `/api/v1/case/tasks/${anon}/action`, { actionKind: 'CLOSE', comment: 'Verified on site; closing.' })).json().intakeStatus).toBe('CLOSED');
+
+    // ---- Connector runs: a run that never reported back becomes FAILED. ----
+    const run = await rl.query<{ id: string }>(
+      `INSERT INTO integ.runs (connector, trigger, started_at, status) VALUES ('demo-endstate','MANUAL', now() - interval '6 hours', 'RUNNING') RETURNING id`
+    );
+    expect(await sweepStaleConnectorRuns(pools.integ, 120)).toBeGreaterThanOrEqual(1);
+    const runRow = await rl.query('SELECT status, error_code, finished_at FROM integ.runs WHERE id = $1', [run.rows[0]!.id]);
+    expect(runRow.rows[0]).toMatchObject({ status: 'FAILED', error_code: 'NP-FLOW-0006' });
+    expect(runRow.rows[0].finished_at).not.toBeNull();
+    expect(await sweepStaleConnectorRuns(pools.integ, 120)).toBe(0);
+
+    // ---- Evidence: an upload that never arrived becomes REJECTED. ----
+    const obj = randomUUID();
+    await rl.query(
+      `INSERT INTO media.objects (id, owner_kind, owner_id, purpose, mime, declared_size, created_at, upload_deadline_at)
+       VALUES ($1, 'STAFF', $2, 'EVIDENCE', 'image/png', 1024, now() - interval '3 days', now() - interval '2 days')`,
+      [obj, clerk1Id]
+    );
+    expect(await sweepStaleMediaUploads(pools.media)).toBeGreaterThanOrEqual(1);
+    expect((await rl.query('SELECT status, reject_reason FROM media.objects WHERE id = $1', [obj])).rows[0]).toMatchObject({
+      status: 'REJECTED', reject_reason: 'Upload window lapsed before the file arrived'
+    });
+    expect(await sweepStaleMediaUploads(pools.media)).toBe(0);
+
+    // ---- Notifications: a message that was never dispatched becomes FAILED. ----
+    const recipient = (await rl.query<{ id: string }>('SELECT id FROM citizen.citizens LIMIT 1')).rows[0]!.id;
+    await rl.query(
+      `INSERT INTO notify.outbox (recipient_id, template_code, dedupe_key, created_at, not_before)
+       VALUES ($1, 'STATUS_RESOLVED', $2, now() - interval '60 days', now() + interval '365 days')`,
+      [recipient, `endstate:${randomUUID()}`]
+    );
+    expect(await sweepUndeliverableNotifications(pools.notify, 30)).toBeGreaterThanOrEqual(1);
+    expect((await rl.query(`SELECT count(*)::int AS n FROM notify.outbox WHERE status = 'QUEUED' AND created_at < now() - interval '30 days'`)).rows[0].n).toBe(0);
+
+    // ---- Case transfers: the tombstone follows its envelope to a terminal state. ----
+    const xfer = await rl.query<{ id: string; envelope_id: string }>(
+      `SELECT id, envelope_id FROM "case".transfers WHERE state = 'INITIATED' ORDER BY created_at LIMIT 1`
+    );
+    if (xfer.rows[0]) {
+      await rl.query(`UPDATE mover.outbound SET state = 'ACKED' WHERE id = $1`, [xfer.rows[0].envelope_id]);
+      expect((await sweepCaseTransfers(pools.case)).completed).toBeGreaterThanOrEqual(1);
+      const t = await rl.query('SELECT state, completed_at FROM "case".transfers WHERE id = $1', [xfer.rows[0].id]);
+      expect(t.rows[0].state).toBe('COMPLETED');
+      expect(t.rows[0].completed_at).not.toBeNull();
+      expect((await sweepCaseTransfers(pools.case)).completed).toBe(0);
+    }
+
+    await rl.end();
   });
 });

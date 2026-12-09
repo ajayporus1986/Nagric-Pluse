@@ -640,6 +640,17 @@ Every failure carries one of these codes in the API response (`error.code`), in 
 | --- | --- | --- | --- | --- |
 | `NP-CIT-0010` | 409 | warn | Civil death registration not found, duplicate certificate, or approval separation violated. | मृत्यु पंजीकरण नहीं मिला, डुप्लिकेट प्रमाणपत्र है, या अनुमोदन पृथक्करण नियम का उल्लंघन हुआ। |
 
+## Workflow end states
+
+| Code | HTTP | Log level | English | Hindi |
+| --- | --- | --- | --- | --- |
+| `NP-FLOW-0001` | 409 | info | This case is already at the highest escalation level; it cannot be escalated further. | यह मामला पहले से उच्चतम वृद्धि स्तर पर है; इसे और आगे नहीं बढ़ाया जा सकता। |
+| `NP-FLOW-0002` | 409 | info | The permitted number of deadline extensions for this case has been used up. | इस मामले के लिए अनुमत समय-सीमा विस्तार की संख्या समाप्त हो चुकी है। |
+| `NP-FLOW-0003` | 403 | warn | A deadline extension cannot be approved by the officer who requested it. | समय-सीमा विस्तार को वही अधिकारी स्वीकृत नहीं कर सकता जिसने इसका अनुरोध किया था। |
+| `NP-FLOW-0004` | 409 | info | This case must be resolved or rejected before it can be closed. | इस मामले को बंद करने से पहले इसका निस्तारण या अस्वीकरण आवश्यक है। |
+| `NP-FLOW-0005` | 403 | warn | Only a supervisory officer may close a case. | केवल पर्यवेक्षी अधिकारी ही किसी मामले को बंद कर सकता है। |
+| `NP-FLOW-0006` | 500 | error | A background lifecycle sweep could not complete. | पृष्ठभूमि जीवनचक्र सफ़ाई पूरी नहीं हो सकी। |
+
 ## Unexpected
 
 | Code | HTTP | Log level | English | Hindi |

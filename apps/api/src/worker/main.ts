@@ -16,8 +16,9 @@ import {
   checkCaseloadAlerts, cleanupCitizen, cleanupIam, cleanupModuleRateLimits, deliverOutboundMovements,
   escalateOverdueCases, expireInterimCouncils, expireJitAccess, expireRecords, fireSlaAlerts, pushMonthlyRollup, relayAudit,
   rollupAggregates, rollupPersonMetrics, rollupProcessMetrics, signCheckpointIfDue, sweepBridgeUnanswered,
-  sweepClosureConfirmations, sweepDueRetentionItems, sweepExpiredCrises, sweepExpiredDebarments, sweepExpiredPolls,
-  sweepOverduePromises, sweepQuestionDeadlines, type SigningKey
+  sweepCaseTransfers, sweepClosureConfirmations, sweepDueRetentionItems, sweepExpiredCrises, sweepExpiredDebarments,
+  sweepExpiredPolls, sweepOverduePromises, sweepQuestionDeadlines, sweepStaleConnectorRuns, sweepStaleMediaUploads,
+  sweepUndeliverableNotifications, type SigningKey
 } from './jobs.js';
 import { buildKeyRing, type KeyRing } from '../security/crypto.js';
 import { dispatchNotifications, enqueueNotifications } from '../notify/jobs.js';
@@ -92,6 +93,14 @@ const env = z
     CHECKPOINT_MAX_AGE_MS: z.coerce.number().int().min(10_000).default(300_000),
     CASE_SWEEP_INTERVAL_MS: z.coerce.number().int().min(10_000).max(3_600_000).default(300_000),
     CASE_CLOSURE_CONFIRMATION_WINDOW_DAYS: z.coerce.number().int().min(1).max(60).default(7),
+    // Minimum gap between two escalation steps on the same case. This, and not
+    // the sweep interval, is what paces escalation; sla_due_at is left alone
+    // because it is the statutory deadline (see escalateOverdueCases).
+    CASE_ESCALATION_STEP_HOURS: z.coerce.number().int().min(1).max(8760).default(48),
+    // Workflow end-state sweeps (docs/workflow-state-machines.md).
+    INTEG_RUN_STALE_MINUTES: z.coerce.number().int().min(5).max(10_080).default(120),
+    NOTIFY_STUCK_MAX_DAYS: z.coerce.number().int().min(1).max(365).default(30),
+    LIFECYCLE_SWEEP_INTERVAL_MS: z.coerce.number().int().min(10_000).max(21_600_000).default(900_000),
     ACCOUNTABILITY_ROLLUP_WINDOW_DAYS: z.coerce.number().int().min(1).max(30).default(3),
     ACCOUNTABILITY_PERSON_WINDOW_DAYS: z.coerce.number().int().min(7).max(180).default(30),
     ACCOUNTABILITY_MIN_RESOLVED_CASES: z.coerce.number().int().min(1).max(1000).default(10),
@@ -103,6 +112,20 @@ const env = z
   .parse(Object.fromEntries(Object.entries(process.env).filter(([, v]) => v !== ''))); // empty = not set
 
 const log = createLogger('worker', env.LOG_LEVEL);
+
+// Last-resort handlers, the same pair the API process installs. `every()`
+// catches anything a scheduled job throws, but a rejection raised outside it
+// (a pool's own callback, an await in this module's start-up, a listener added
+// by a library) otherwise killed the process silently and took all 25+
+// background jobs with it -- every lifecycle sweep in this file included.
+process.on('unhandledRejection', (err) => {
+  log.fatal({ err, errCode: 'NP-INT-0001' }, 'unhandled promise rejection');
+  process.exit(1);
+});
+process.on('uncaughtException', (err) => {
+  log.fatal({ err, errCode: 'NP-INT-0001' }, 'uncaught exception');
+  process.exit(1);
+});
 
 /** Resolves a module URL, falling back to DATABASE_URL outside production. */
 function url(specific: string | undefined, name: string): string {
@@ -210,7 +233,7 @@ async function main(): Promise<void> {
     every('expireRecords', 60_000, 'NP-WORK-0001', () => expireRecords(pools.platform)),
     every('cleanupIam', 3_600_000, 'NP-WORK-0001', () => cleanupIam(pools.iam)),
     every('cleanupCitizen', 3_600_000, 'NP-WORK-0001', () => cleanupCitizen(pools.citizen)),
-    every('escalateOverdueCases', env.CASE_SWEEP_INTERVAL_MS, 'NP-WORK-0001', () => escalateOverdueCases(pools.case)),
+    every('escalateOverdueCases', env.CASE_SWEEP_INTERVAL_MS, 'NP-WORK-0001', () => escalateOverdueCases(pools.case, undefined, env.CASE_ESCALATION_STEP_HOURS)),
     every('sweepClosureConfirmations', env.CASE_SWEEP_INTERVAL_MS, 'NP-WORK-0001', () => sweepClosureConfirmations(pools.case, env.CASE_CLOSURE_CONFIRMATION_WINDOW_DAYS)),
     every('rollupProcessMetrics', env.ACCOUNTABILITY_ROLLUP_INTERVAL_MS, 'NP-WORK-0001', () => rollupProcessMetrics(pools.accountability, env.ACCOUNTABILITY_ROLLUP_WINDOW_DAYS)),
     every('rollupPersonMetrics', env.ACCOUNTABILITY_ROLLUP_INTERVAL_MS, 'NP-WORK-0001', () =>
@@ -260,6 +283,12 @@ async function main(): Promise<void> {
   timers.push(every('expireJitAccess', 60_000, 'NP-WORK-0001', () => expireJitAccess(pools.iam)));
   if (optPools.consent) timers.push(every('sweepDueRetentionItems', 3_600_000, 'NP-WORK-0001', () => sweepDueRetentionItems(optPools.consent!)));
   timers.push(every('cleanupModuleRateLimits', 3_600_000, 'NP-WORK-0001', () => cleanupModuleRateLimits(allPools)));
+  // Workflow end states: records whose finishing step is never written by the
+  // path that created them (docs/workflow-state-machines.md).
+  timers.push(every('sweepStaleConnectorRuns', env.LIFECYCLE_SWEEP_INTERVAL_MS, 'NP-FLOW-0006', () => sweepStaleConnectorRuns(pools.integ, env.INTEG_RUN_STALE_MINUTES)));
+  timers.push(every('sweepCaseTransfers', env.LIFECYCLE_SWEEP_INTERVAL_MS, 'NP-FLOW-0006', () => sweepCaseTransfers(pools.case)));
+  timers.push(every('sweepUndeliverableNotifications', env.LIFECYCLE_SWEEP_INTERVAL_MS, 'NP-FLOW-0006', () => sweepUndeliverableNotifications(pools.notify, env.NOTIFY_STUCK_MAX_DAYS)));
+  if (optPools.media) timers.push(every('sweepStaleMediaUploads', env.LIFECYCLE_SWEEP_INTERVAL_MS, 'NP-FLOW-0006', () => sweepStaleMediaUploads(optPools.media!)));
   // Connectors switched on by CONNECTOR_SET run on their own interval.
   const integHosts = (env.INTEG_ALLOWED_HOSTS ?? '').split(',').map((h) => h.trim()).filter(Boolean);
   timers.push(every('runDueConnectors', 60_000, 'NP-WORK-0001', () => runDueConnectors(pools.integ, connectors(), { allowedHosts: integHosts, env: process.env, log })));

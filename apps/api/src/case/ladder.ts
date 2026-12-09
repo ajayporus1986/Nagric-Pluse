@@ -5,9 +5,12 @@
  *   PUT /case/escalation-ladder/:nodeId      set an area's ladder from the state's rules (levels 1–4: role, optional post, source rule)
  *   GET /case/escalations/mine               overdue complaints that have reached the level mapped to me
  *
- * The worker already raises escalation_level once per SLA breach step; this
- * decides who sees each step, so "late cases rise to office head, department
- * head, DM and state" follows the state's own rules rather than code.
+ * The worker raises escalation_level once per SLA breach step (it advances
+ * sla_due_at with the step, and stops at MAX_ESCALATION_LEVEL); this decides
+ * who sees each step, so "late cases rise to office head, department head, DM
+ * and state" follows the state's own rules rather than code. Where a state has
+ * loaded no rule, the platform default in ./workflow.ts applies, so an
+ * escalated case is never invisible.
  */
 import { z } from 'zod';
 import { AppError } from '../core/errors.js';
@@ -16,6 +19,7 @@ import { writeAudit } from '../audit/outbox.js';
 import type { App, AppDeps } from '../http/app.js';
 import { authOf, rolesOf } from '../http/app.js';
 import { getRole } from '@np/shared';
+import { DEFAULT_LADDER } from './workflow.js';
 
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
 type Step = { level: number; role: string; postId: string | null; sourceRule: string; definedAt: string };
@@ -38,13 +42,44 @@ export function registerLadderRoutes(app: App, deps: AppDeps): void {
     return [...best.values()].sort((a, b) => a.level - b.level).map(({ depth: _d, ...s }) => s);
   }
 
+  /**
+   * The ladder actually used to decide who sees an escalation: the loaded
+   * rules, with every level the state has not loaded filled in from the
+   * platform default. No installation has ever populated
+   * `"case".escalation_ladder`, so without this every escalated case matched
+   * no step and was invisible to everyone. GET/PUT keep returning only what
+   * the state has actually loaded, so the console still shows the gap.
+   */
+  async function effectiveLadderFor(nodeId: string): Promise<Step[]> {
+    const loaded = await ladderFor(nodeId);
+    const byLevel = new Map(loaded.map((s) => [s.level, s]));
+    for (const d of DEFAULT_LADDER) {
+      if (!byLevel.has(d.level)) byLevel.set(d.level, { level: d.level, role: d.role, postId: null, sourceRule: d.sourceRule, definedAt: policy.rootId() });
+    }
+    return [...byLevel.values()].sort((a, b) => a.level - b.level);
+  }
+
+  /**
+   * The step a case at `level` belongs to. A case escalated past the top rung
+   * stays with the top rung instead of dropping out of the list: the most
+   * urgent cases must not become the invisible ones.
+   */
+  function stepFor(steps: Step[], level: number): Step | undefined {
+    return steps.find((s) => s.level === level) ?? steps[steps.length - 1];
+  }
+
   app.get(
     '/api/v1/case/escalation-ladder',
     {
       config: { access: { kind: 'feature', feature: 'case.escalation_ladder', action: 'view', node: (req) => (req.query as { nodeId: string }).nodeId } },
       schema: { querystring: z.object({ nodeId: nodeIdField }).strict() }
     },
-    async (req) => ({ steps: await ladderFor(req.query.nodeId) })
+    async (req) => ({
+      steps: await ladderFor(req.query.nodeId),
+      // What escalation routing actually uses: the loaded rules plus the
+      // platform default for every level the state has not loaded.
+      effectiveSteps: await effectiveLadderFor(req.query.nodeId)
+    })
   );
 
   app.put(
@@ -110,8 +145,8 @@ export function registerLadderRoutes(app: App, deps: AppDeps): void {
     const ladders = new Map<string, Step[]>();
     const out = [];
     for (const g of r.rows) {
-      if (!ladders.has(g.node_id)) ladders.set(g.node_id, await ladderFor(g.node_id));
-      const step = ladders.get(g.node_id)!.find((s) => s.level === g.escalation_level);
+      if (!ladders.has(g.node_id)) ladders.set(g.node_id, await effectiveLadderFor(g.node_id));
+      const step = stepFor(ladders.get(g.node_id)!, g.escalation_level);
       if (!step) continue;
       const path = policy.pathOf(g.node_id);
       const mine = step.postId
