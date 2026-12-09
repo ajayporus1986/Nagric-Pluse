@@ -190,6 +190,9 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     await seedUser(owner, 'nat1', [['NATIONAL_LEADERSHIP', 'IN']]);
     await seedUser(owner, 'ohead1', [['OFFICE_HEAD', 'SUB_A']]);
     await seedUser(owner, 'dpo1', [['DATA_PROTECTION_OFFICER', 'D144']]);
+    // A second Data Protection Officer: crypto-shredding needs an independent
+    // approver, so one DPO alone cannot exercise the flow.
+    await seedUser(owner, 'dpo2', [['DATA_PROTECTION_OFFICER', 'D144']]);
     await seedUser(owner, 'eo1', [['ELECTION_OFFICER', 'D144']]);
     await seedUser(owner, 'ea1', [['ELECTION_APPROVER', 'D144']]);
     await seedUser(owner, 'rep1', [['ELECTED_REPRESENTATIVE', 'SUB_A']]);
@@ -2301,6 +2304,22 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     });
     expect(sched.statusCode, sched.body).toBe(201);
     expect((await call(dpo, 'GET', '/api/v1/privacy/retention?nodeId=D144')).json().counts.due).toBeGreaterThanOrEqual(1);
+
+    // NP-SEC: crypto-shredding is irreversible, so the dual control in
+    // /disposal-decide has to bind. The sweep on its own now shreds nothing and
+    // queues the due items for an approver instead.
+    const unapproved = await call(dpo, 'POST', '/api/v1/privacy/retention/sweep', { nodeId: 'D144', maxItems: 20 });
+    expect(unapproved.statusCode, unapproved.body).toBe(200);
+    expect(unapproved.json().shredded).toBe(0);
+    expect(unapproved.json().awaitingApproval).toBeGreaterThanOrEqual(1);
+    // The officer who owns the item cannot approve their own disposal.
+    expect((await call(dpo, 'POST', `/api/v1/privacy/retention/${sched.json().id}/disposal-decide`, {
+      approve: true, reason: 'approving my own request'
+    })).json().error.code).toBe('NP-RET-0002');
+    // An independent Data Protection Officer can.
+    const dpo2 = await signIn('dpo2');
+    expect((await call(dpo2, 'POST', `/api/v1/privacy/retention/${sched.json().id}/disposal-decide`, {
+      approve: true, reason: 'retention period elapsed, no legal hold' })).statusCode).toBe(200);
     const sweep = await call(dpo, 'POST', '/api/v1/privacy/retention/sweep', { nodeId: 'D144', maxItems: 20 });
     expect(sweep.json().shredded).toBeGreaterThanOrEqual(1);
 

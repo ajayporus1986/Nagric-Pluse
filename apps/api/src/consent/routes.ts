@@ -33,6 +33,7 @@ import { query, withTx } from '../db/pools.js';
 import { moduleRateLimit } from '../db/module-rate-limit.js';
 import { writeAudit } from '../audit/outbox.js';
 import type { App, AppDeps } from '../http/app.js';
+import { recordScope } from '../http/scope.js';
 import { resolveActor } from '../http/actor.js';
 import { bucketKey } from '../iam/rate-limit.js';
 import { mobileAad } from '../citizen/routes.js';
@@ -680,7 +681,23 @@ export function registerConsentRoutes(app: App, deps: AppDeps): void {
   app.post(
     '/api/v1/privacy/retention/:id/disposal-decide',
     {
-      config: { access: { kind: 'feature', feature: 'consent.requests', action: 'update', node: () => policy.rootId() } },
+      // The item carries the area its data belongs to, so authorise against
+      // that, not the root. Root-gating made the approval step unreachable for
+      // every district Data Protection Officer — which is half the reason the
+      // dual control had come to be ignored by the sweep below: nobody could
+      // satisfy it. A D144 officer may now approve D144 data and still not
+      // state or national data.
+      config: {
+        access: {
+          kind: 'feature', feature: 'consent.requests', action: 'update',
+          node: recordScope(policy, async (req) => {
+            const r = await query<{ node_id: string }>(
+              pools.consent, 'SELECT node_id FROM consent.retention_items WHERE id = $1', [(req.params as { id: string }).id]
+            );
+            return r.rows[0]?.node_id ?? null;
+          })
+        }
+      },
       schema: {
         params: z.object({ id: z.string().uuid() }).strict(),
         body: z.object({
@@ -705,8 +722,14 @@ export function registerConsentRoutes(app: App, deps: AppDeps): void {
           throw new AppError('NP-RET-0002', { id: req.params.id });
         }
         await c.query(
+          // Every parameter is cast: $2 appears both as a uuid column value and
+          // in the `<>` comparison, where Postgres otherwise deduces text and
+          // fails the whole statement with 42P08 "inconsistent types deduced
+          // for parameter $2". Nothing had hit it because the route was gated
+          // at the root and no national Data Protection Officer exists, so the
+          // approval step had never run.
           `INSERT INTO consent.disposal_approvals (retention_item_id, requested_by, approver_id, decision, reason)
-           SELECT $1, $2, $3, $4, $5 WHERE $2 <> $3`,
+           SELECT $1::uuid, $2::uuid, $3::uuid, $4::text, $5::text WHERE $2::uuid <> $3::uuid`,
           [req.params.id, requesterId, auth.userId, req.body.approve ? 'APPROVED' : 'REJECTED', req.body.reason]
         );
         await c.query(
@@ -783,13 +806,41 @@ export function registerConsentRoutes(app: App, deps: AppDeps): void {
         );
         const blockedRefs = new Set(preservedOrders.rows.map((r) => r.target_ref));
 
+        // Dual control, actually enforced.
+        //
+        // `/privacy/retention/:id/disposal-decide` goes to real trouble over
+        // this: it refuses an approval from the person who owns the item
+        // (NP-RET-0002), writes a consent.disposal_approvals row and sets
+        // disposal_status = 'APPROVED_DISPOSAL'. Nothing consulted that. This
+        // query asked only `disposal_status <> 'LEGAL_HOLD'`, so one holder of
+        // consent.requests:update could enrol a batch and shred it in the same
+        // request — which is what the integration test did — and the approval
+        // flow was decoration. Crypto-shredding is irreversible and reaches
+        // grievance text, citizen identities and evidence files, so the one
+        // control standing in front of it has to bind.
+        //
+        // Due items that have not been approved are moved to PENDING_APPROVAL
+        // and counted, so the retention obligation stays visible as a queue for
+        // the approver rather than silently stalling: failing to dispose on
+        // time is also a compliance failure, and an operator must be able to
+        // see which it is.
+        const awaiting = await c.query(
+          `UPDATE consent.retention_items
+              SET disposal_status = 'PENDING_APPROVAL'
+            WHERE node_id = ANY($1::text[])
+              AND shredded_at IS NULL
+              AND legal_hold = false
+              AND disposal_status IN ('ACTIVE', 'REVIEW_DUE')
+              AND due_at <= now()`,
+          [subtree]
+        );
         const due = await c.query<{ id: string; entity_kind: string; entity_id: string; node_id: string }>(
           `SELECT id, entity_kind, entity_id, node_id
              FROM consent.retention_items
             WHERE node_id = ANY($1::text[])
               AND shredded_at IS NULL
               AND legal_hold = false
-              AND disposal_status <> 'LEGAL_HOLD'
+              AND disposal_status = 'APPROVED_DISPOSAL'
               AND due_at <= now()
             ORDER BY due_at ASC
             LIMIT $2
@@ -849,7 +900,7 @@ export function registerConsentRoutes(app: App, deps: AppDeps): void {
           );
           shredded++;
         }
-        return { enrolled, shredded, heldSkipped };
+        return { enrolled, shredded, heldSkipped, awaitingApproval: awaiting.rowCount ?? 0 };
       });
       // Erase physical media AFTER database transaction commits so rollbacks never destroy files.
       if (mediaIdsToErase.length > 0) {
