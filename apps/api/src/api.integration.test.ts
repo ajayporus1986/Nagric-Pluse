@@ -1438,8 +1438,25 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
     const pack = (await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${g}/bridge-pack`, headers: { cookie: me.cookie } })).json();
     expect(pack).toMatchObject({ onPlatform: false, office: { id: off } });
     expect(pack.text).toContain('Drain choked');
-    expect(pack.text).toContain('5 days');
+    // This letter goes to CPGRAMS in the citizen's own name, so it may not assert a
+    // statutory deadline the platform cannot stand behind. Until a human confirms
+    // the Act notifying this service at this node (registry.services
+    // source_act_verified, see db/migrations/0055_demo_provenance.sql), it asks for
+    // action and a reply WITHOUT naming a time limit.
+    expect(pack.text).not.toContain('5 days');
+    expect(pack.text).not.toContain('statutory time limit');
+    expect(pack.text).toContain('timeline notified for this service');
     expect(pack.destinations.map((d: { channel: string }) => d.channel)).toEqual(['CPGRAMS', 'STATE_PORTAL', 'POST']);
+    // Once the Act is confirmed, the statutory sentence comes back.
+    await rl.query(
+      `UPDATE registry.services SET source_act_en = $1, source_act_hi = $2, source_act_verified = true
+        WHERE id = (SELECT service_id FROM intake.grievances WHERE id = $3)`,
+      ['Uttar Pradesh Janhit Guarantee Adhiniyam, 2011', 'उत्तर प्रदेश जनहित गारंटी अधिनियम, 2011', g]
+    );
+    const packVerified = (await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${g}/bridge-pack`, headers: { cookie: me.cookie } })).json();
+    expect(packVerified.text).toContain('5 days');
+    expect(packVerified.text).toContain('Janhit Guarantee Adhiniyam');
+    expect(packVerified.text).toContain('The statutory time limit for this service is 5 days');
     expect((await app.inject({ method: 'POST', url: `/api/v1/citizen/grievances/${g}/external-refs`, headers: me, payload: { channel: 'CPGRAMS', reference: 'GOVUP/E/2026/0012345', submittedOn: '2026-12-01' } })).statusCode).toBe(201);
     expect((await app.inject({ method: 'GET', url: `/api/v1/citizen/grievances/${g}/bridge-pack`, headers: { cookie: me.cookie } })).json().references).toEqual([expect.objectContaining({ channel: 'CPGRAMS', remindAfter: expect.stringMatching(/2026-12-31/) })]);
 
@@ -3705,6 +3722,23 @@ describe.skipIf(!ADMIN_URL)('API (integration)', () => {
       const seedClient = new pg.Client({ connectionString: ownerUrl });
       await seedClient.connect();
       try {
+        // The seeder attaches the demo grievances to these service codes, and files
+        // the statutory appeal only when the certificate service exists — on a
+        // seeded pod they come from india-ministries-services.ts, which this suite
+        // does not run. source_act_en/_hi are supplied because 0055 dropped the
+        // column DEFAULT that used to name an Act nobody had verified.
+        for (const [code, nameEn, nameHi, dept] of [
+          ['water_supply_repair', 'Drinking water supply repair', 'पेयजल आपूर्ति मरम्मत', 'Jal Nigam'],
+          ['road_pothole_repair', 'Road pothole repair', 'सड़क गड्ढा मरम्मत', 'Public Works'],
+          ['income_caste_domicile', 'Income, caste and domicile certificate', 'आय, जाति एवं निवास प्रमाण पत्र', 'Revenue']
+        ]) {
+          await seedClient.query(
+            `INSERT INTO registry.services (node_id, code, name_en, name_hi, department_en, department_hi, sla_days, created_by, source_act_en, source_act_hi, source_act_verified, is_demo)
+             VALUES ('D144', $1, $2, $3, $4, $4, 7, $5, 'DEMO DATA — statutory source not verified', 'डेमो डेटा — वैधानिक स्रोत असत्यापित', false, true)
+             ON CONFLICT (node_id, code) DO NOTHING`,
+            [code, nameEn, nameHi, dept, ids.get('dm1')]
+          );
+        }
         await seedDemoCitizens(seedClient, new Set(['IN', 'UP', 'D144', 'SUB_A', 'SUB_B']));
       } finally {
         await seedClient.end();

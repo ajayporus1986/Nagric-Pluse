@@ -273,6 +273,8 @@ export async function seedSampleAll(db: pg.Client, haveNodes: ReadonlySet<string
     type: 'CITIZEN' | 'BUSINESS' | 'ANONYMOUS'; status: string; subject: string; desc: string;
     escalation: number; overdue?: boolean; receipt?: string; pin?: string; po?: string; addr?: string;
     friction?: boolean;
+    /** Required when status is MERGED: intake.grievances CHECKs that the two agree. */
+    mergedInto?: string | null;
   }): Promise<string> => {
     const existingGr = await db.query<{ id: string }>(`SELECT id FROM intake.grievances WHERE reference_code = $1 LIMIT 1`, [g.ref]);
     if (existingGr.rows[0]) return existingGr.rows[0].id;
@@ -282,14 +284,15 @@ export async function seedSampleAll(db: pg.Client, haveNodes: ReadonlySet<string
     await db.query(
       `INSERT INTO intake.grievances
          (id, reference_code, node_id, service_id, entity_id, citizen_id, complainant_type, business_profile, friction_report,
-          subject, description, locale, subtype, sla_days, sla_due_at, receipt_hash, summary_scrubbed, escalation_level, shareable, pin_code, post_office, address_line, location_lat, location_lng, resolved_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'en','STANDARD',$12,${dueExpr},$13,$11,$14,true,$15,$16,$17,28.5355,77.3910, CASE WHEN $18 IN ('RESOLVED','CLOSED') THEN now() - interval '1 day' ELSE NULL END)`,
+          subject, description, locale, subtype, sla_days, sla_due_at, receipt_hash, summary_scrubbed, escalation_level, shareable, pin_code, post_office, address_line, location_lat, location_lng, status, merged_into, resolved_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'en','STANDARD',$12,${dueExpr},$13,$11,$14,true,$15,$16,$17,28.5355,77.3910, $18, $19, CASE WHEN $18 IN ('RESOLVED','CLOSED') THEN now() - interval '1 day' ELSE NULL END)`,
       [
         id, g.ref, g.nodeId, g.svcId, g.entId, g.citId, g.type,
         g.type === 'BUSINESS' ? JSON.stringify({ sectorFormality: 'MSME', operatingContext: 'SHOP_ESTABLISHMENT', gstin: '09AAACN0001A1Z5' }) : null,
         g.friction ? JSON.stringify({ occurred: true, reasonCodes: ['OTHER'], otherText: 'Middleman demanded facilitation fee at counter' }) : null,
         g.subject, g.desc, slaDays, g.receipt ? sha256(g.receipt) : null, g.escalation,
-        g.pin ?? '201306', g.po ?? 'Surajpur SO', g.addr ?? 'Sector 18 / Near Collectorate', g.status
+        g.pin ?? '201306', g.po ?? 'Surajpur SO', g.addr ?? 'Sector 18 / Near Collectorate', g.status,
+        g.mergedInto ?? null
       ]
     );
     await db.query(`INSERT INTO intake.grievance_events (grievance_id, from_status, to_status, note) VALUES ($1, NULL, 'NEW', 'Grievance registered')`, [id]);
@@ -339,7 +342,10 @@ export async function seedSampleAll(db: pg.Client, haveNodes: ReadonlySet<string
   const gMerged = await insertGrievance({
     ref: 'NP-D144-900008', nodeId: 'D144', svcId: svcWater, entId: entWater, citId: cit2,
     type: 'CITIZEN', status: 'MERGED', subject: 'Duplicate report: Sector water pressure drop combined into primary work ticket',
-    desc: 'Same feeder zone shortage merged with master ticket.', escalation: 0
+    desc: 'Same feeder zone shortage merged with master ticket.', escalation: 0,
+    // intake.grievances CHECKs that (status = 'MERGED') = (merged_into IS NOT NULL),
+    // so the duplicate has to name the master ticket it was folded into.
+    mergedInto: gNew
   });
   const gTransferred = await insertGrievance({
     ref: 'NP-D144-900009', nodeId: 'D144', svcId: svcRoad, entId: entPwd, citId: cit1,

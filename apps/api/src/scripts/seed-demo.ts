@@ -448,7 +448,6 @@ export async function seedDemoCoverage(db: pg.Client, haveNodes: ReadonlySet<str
   const officerId = u('demo_officer', 'governor1');
   const dmId = u('demo_dm', 'governor1');
   const dpoId = u('demo_dpo', 'operator1');
-  const modId = u('demo_moderator', 'governor1');
   const integrityId = u('demo_integrity', 'governor2');
   const dadriSub = ctx.node('SUB_DADRI', ctx.node('T_DADRI'));
   const filled = new Set<string>();
