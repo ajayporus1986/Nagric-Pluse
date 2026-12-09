@@ -4,7 +4,7 @@
  * trial & demo pods. Safe to re-run repeatedly without overwriting admin edits.
  */
 import pg from 'pg';
-import { buildAllIndiaScopeNodes } from './india-geo-part2.js';
+import { buildLgdScopeNodes } from './lgd/build-lgd-nodes.js';
 import { ALL_COURTS, ALL_ENTITIES, ALL_SERVICES } from './india-ministries-services.js';
 import { seedDemoCitizens, seedDemoCoverage } from './seed-demo.js';
 import { seedSampleAll } from './seed-sample-all.js';
@@ -32,15 +32,16 @@ async function main(): Promise<void> {
       return;
     }
 
-    // 1. Ensure all 36 States/UTs, all 780+ Districts, Metro Municipal Bodies, Wards,
-    //    Tehsils, Blocks & Gram Panchayats exist under IN.
-    const extraNodes = buildAllIndiaScopeNodes(haveNodes);
-    for (const n of extraNodes) {
+    // 1. Seed all 36 States/UTs, 763 Districts, 6,921 Subdistricts, 7,223 Blocks
+    //    with real LGD (Local Government Directory) codes.
+    const lgdNodes = buildLgdScopeNodes(haveNodes);
+    for (const n of lgdNodes) {
       await db.query(
         `INSERT INTO platform.scope_nodes (id, parent_id, level, lgd_code, name_en, name_hi)
-         VALUES ($1, $2, $3, NULL, $4, $5)
-         ON CONFLICT (id) DO NOTHING`,
-        [n.id, n.parentId, n.level, n.nameEn, n.nameHi]
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (id) DO UPDATE SET lgd_code = EXCLUDED.lgd_code
+           WHERE platform.scope_nodes.lgd_code IS NULL AND EXCLUDED.lgd_code IS NOT NULL`,
+        [n.id, n.parentId || null, n.level, n.lgdCode, n.nameEn, n.nameHi]
       );
       haveNodes.add(n.id);
     }
