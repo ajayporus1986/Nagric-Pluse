@@ -147,7 +147,7 @@ export async function dispatchNotifications(pool: pg.Pool, ring: KeyRing, sms: S
       // this job's next tick, does not pick up a message we are about to send.
       // A row we then fail to resolve simply becomes due again.
       await client.query(
-        `UPDATE notify.outbox SET not_before = now() + interval '5 minutes' WHERE id = ANY($1::uuid[]) AND status = 'QUEUED'`,
+        `UPDATE notify.outbox SET not_before = now() + interval '5 minutes' WHERE id = ANY($1::bigint[]) AND status = 'QUEUED'`,
         [rows.map((r) => r.id)]
       );
     }
@@ -217,7 +217,7 @@ export async function dispatchNotifications(pool: pg.Pool, ring: KeyRing, sms: S
     // Anything still claimed is released so it becomes due again rather than
     // waiting out the five-minute window.
     await pool
-      .query(`UPDATE notify.outbox SET not_before = now() WHERE id = ANY($1::uuid[]) AND status = 'QUEUED'`, [rows.map((r) => r.id)])
+      .query(`UPDATE notify.outbox SET not_before = now() WHERE id = ANY($1::bigint[]) AND status = 'QUEUED'`, [rows.map((r) => r.id)])
       .catch(() => undefined);
     throw e;
   }
