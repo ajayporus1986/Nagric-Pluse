@@ -9,9 +9,10 @@ import { ALL_COURTS, ALL_ENTITIES, ALL_SERVICES } from './india-ministries-servi
 import { seedDemoCitizens, seedDemoCoverage } from './seed-demo.js';
 import { seedSampleAll } from './seed-sample-all.js';
 import { UMANG_ENTITIES, UMANG_SERVICES } from './umang-directory.js';
+import { APISETU_ENTITIES, APISETU_SERVICES } from './apisetu-directory.js';
 
-const ENTITIES = [...ALL_ENTITIES, ...UMANG_ENTITIES];
-const SERVICES = [...ALL_SERVICES, ...UMANG_SERVICES];
+const ENTITIES = [...ALL_ENTITIES, ...UMANG_ENTITIES, ...APISETU_ENTITIES];
+const SERVICES = [...ALL_SERVICES, ...UMANG_SERVICES, ...APISETU_SERVICES];
 
 /**
  * The source-act label every seeded service carries. Unmistakably demo, so a
