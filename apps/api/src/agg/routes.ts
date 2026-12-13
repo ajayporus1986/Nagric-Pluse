@@ -7,7 +7,7 @@
  *
  * Raw grievance text, citizen ids and officer names are never read or emitted.
  */
-import { createPrivateKey, sign } from 'node:crypto';
+import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
 import type pg from 'pg';
@@ -42,7 +42,10 @@ async function loadPodKey(keyFile: string | undefined) {
     const pem = await readFile(keyFile, 'utf8');
     const privateKey = createPrivateKey(pem);
     if (privateKey.asymmetricKeyType !== 'ed25519') return null;
-    const keyId = keyIdOf(privateKey);
+    // keyIdOf requires a public-key export (spki/der): a PrivateKeyObject
+    // cannot be exported that way and throws ERR_INVALID_ARG_VALUE, so the
+    // public key must be derived from the private key first.
+    const keyId = keyIdOf(createPublicKey(privateKey));
     return { privateKey, keyId };
   } catch {
     return null;

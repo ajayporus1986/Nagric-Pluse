@@ -4,7 +4,7 @@
  *   - F119 Joint cases across multiple partner departments
  *   - F122 Vacancy & officer caseload panel + F123 caseload alerts
  */
-import { createPrivateKey } from 'node:crypto';
+import { createPrivateKey, createPublicKey } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
 import { AppError } from '../core/errors.js';
@@ -33,7 +33,10 @@ export function registerPhase6CaseRoutes(app: App, deps: AppDeps): void {
     if (!file) return null;
     try {
       const k = createPrivateKey(await readFile(file, 'utf8'));
-      return k.asymmetricKeyType === 'ed25519' ? { privateKey: k, keyId: keyIdOf(k) } : null;
+      // keyIdOf requires a public-key export (spki/der): a PrivateKeyObject
+      // cannot be exported that way and throws ERR_INVALID_ARG_VALUE, so the
+      // public key must be derived from the private key first.
+      return k.asymmetricKeyType === 'ed25519' ? { privateKey: k, keyId: keyIdOf(createPublicKey(k)) } : null;
     } catch {
       return null;
     }

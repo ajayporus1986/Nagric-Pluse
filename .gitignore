@@ -20,6 +20,14 @@ apps/web/e2e/.tmp/
 docker/secrets/
 var/
 
+# Per-pod generated env files (real per-pod DB passwords, field-encryption
+# keys) and per-pod federation key material (Ed25519 + hybrid ML-KEM/ML-DSA
+# key files, including pqc-keys.json which *.pem/*.key don't catch) produced
+# by ops/gen-pod-env.mjs. Real secrets for whichever pods are actually
+# running -- never committed, regenerated per environment.
+docker/pods/*.env
+docker/pods-secrets/
+
 # Package store and build caches
 .pnpm-store/
 .vite/

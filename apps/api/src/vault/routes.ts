@@ -9,7 +9,7 @@
  *   POST /api/v1/vault/transfers                  build Merkle-rooted signed M4 transfer package
  *   POST /api/v1/vault/hr-feed                    emit finalized items to shadow/live HRMS log
  */
-import { createHash, createPrivateKey, sign } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
 import { AppError } from '../core/errors.js';
@@ -258,7 +258,10 @@ export function registerVaultRoutes(app: App, deps: AppDeps): void {
         try {
           const pk = createPrivateKey(await readFile(keyFile, 'utf8'));
           if (pk.asymmetricKeyType === 'ed25519') {
-            keyId = keyIdOf(pk);
+            // keyIdOf requires a public-key export (spki/der): a
+            // PrivateKeyObject cannot be exported that way and throws
+            // ERR_INVALID_ARG_VALUE, so derive the public key first.
+            keyId = keyIdOf(createPublicKey(pk));
             sig = sign(null, Buffer.from(`np-vault-m4|${req.body.oid}|${req.body.toVault}|${root.toString('hex')}`), pk);
           }
         } catch { /* unsigned only in non-prod */ }

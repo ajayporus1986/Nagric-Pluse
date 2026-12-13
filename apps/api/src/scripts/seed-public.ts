@@ -3,6 +3,7 @@
  * statutory authorities, notified services, and public offices) for local
  * trial & demo pods. Safe to re-run repeatedly without overwriting admin edits.
  */
+import { createHash } from 'node:crypto';
 import pg from 'pg';
 import { buildLgdScopeNodes } from './lgd/build-lgd-nodes.js';
 import { ALL_COURTS, ALL_ENTITIES, ALL_SERVICES } from './india-ministries-services.js';
@@ -12,8 +13,105 @@ import { UMANG_ENTITIES, UMANG_SERVICES } from './umang-directory.js';
 import { APISETU_ENTITIES, APISETU_SERVICES } from './apisetu-directory.js';
 import { buildLocalBodyEntities, buildLocalBodyServices } from './local-body-directory.js';
 
-const ENTITIES = [...ALL_ENTITIES, ...UMANG_ENTITIES, ...APISETU_ENTITIES, ...buildLocalBodyEntities()];
-const SERVICES = [...ALL_SERVICES, ...UMANG_SERVICES, ...APISETU_SERVICES, ...buildLocalBodyServices()];
+/**
+ * Four independent data sources (hand-curated ministries/courts, the UMANG
+ * app catalogue, the API Setu registry, and the generated local-body list)
+ * can legitimately describe the same real-world department under the same
+ * scope node — e.g. "Swayam Prabha" appears in both the UMANG and API Setu
+ * pulls with different canonical codes, so the ON CONFLICT (canonical_code)
+ * dedup below never catches it, and it collides instead on the DB's
+ * case-insensitive org_entities_unique_active_name index on
+ * (node_id, kind, lower(name_en)). De-duplicate here, by that same composite
+ * key, keeping the first occurrence in source-priority order below so no
+ * legitimate entity is lost — only exact cross-source name collisions at the
+ * same node+kind are dropped.
+ */
+function dedupeEntitiesByNodeKindName<T extends { nodeId: string; kind: string; nameEn: string }>(
+  entities: readonly T[]
+): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const e of entities) {
+    const key = `${e.nodeId}|${e.kind}|${e.nameEn.trim().toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(e);
+  }
+  return out;
+}
+
+const ENTITIES = dedupeEntitiesByNodeKindName([
+  ...ALL_ENTITIES,
+  ...UMANG_ENTITIES,
+  ...APISETU_ENTITIES,
+  ...buildLocalBodyEntities(),
+]);
+/**
+ * registry.services.code is constrained to `^[a-z][a-z0-9_]{1,60}$` (lowercase
+ * only — see db/migrations/0007_registry.sql), but the UMANG and API Setu
+ * pulls (and a handful of hand-curated/local-body entries) generated codes
+ * such as 'UMANG_SVC_17' / 'APISETU_SVC_21497' with uppercase letters, which
+ * the check constraint rejects outright. A smaller, separate defect in the
+ * API Setu pull is worse: for ~120 entries the scraper had no short API name
+ * to work with and fell back to the full free-text API description as the
+ * "code" — e.g. 'APISETU_SVC_This API comes under the department of
+ * SSP.This API gives the SSP previousmarks details.' — well over the
+ * 60-character limit and full of spaces/punctuation the pattern forbids.
+ * Normalize every code here, at the single point all four sources converge,
+ * rather than rewriting codes across the four source files:
+ *   1. lower-case it;
+ *   2. if it still doesn't match the DB's own pattern, slugify it (non
+ *      [a-z0-9] runs become single underscores, trimmed), and if that slug is
+ *      still over the length limit, truncate it and append a short SHA-1
+ *      hash of the original text so two different overlong descriptions that
+ *      happen to share the same first ~50 characters don't collide.
+ * Case-folding (or slugifying) two formerly-distinct codes for the same node
+ * down to one value would just mean a real duplicate service slipped through
+ * under different spelling, so also drop any (node_id, code) collision this
+ * produces, keeping the first occurrence in source-priority order (mirrors
+ * dedupeEntitiesByNodeKindName's reasoning above).
+ */
+const SERVICE_CODE_PATTERN = /^[a-z][a-z0-9_]{1,60}$/;
+
+function slugifyServiceCode(raw: string): string {
+  let slug = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (!/^[a-z]/.test(slug)) slug = `s_${slug}`;
+  if (slug.length < 2) slug = `${slug}_x`;
+  if (slug.length > 61) {
+    const hash = createHash('sha1').update(raw).digest('hex').slice(0, 8);
+    slug = `${slug.slice(0, 52)}_${hash}`;
+  }
+  return slug;
+}
+
+function normalizeServiceCode(raw: string): string {
+  const lowered = raw.toLowerCase();
+  if (SERVICE_CODE_PATTERN.test(lowered)) return lowered;
+  return slugifyServiceCode(raw);
+}
+
+function normalizeAndDedupeServiceCodes<T extends { nodeId: string; code: string }>(services: readonly T[]): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const s of services) {
+    const code = normalizeServiceCode(s.code);
+    const key = `${s.nodeId}|${code}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(code === s.code ? s : { ...s, code });
+  }
+  return out;
+}
+
+const SERVICES = normalizeAndDedupeServiceCodes([
+  ...ALL_SERVICES,
+  ...UMANG_SERVICES,
+  ...APISETU_SERVICES,
+  ...buildLocalBodyServices(),
+]);
 
 /** Splits an array into fixed-size chunks, for batched multi-row inserts. */
 function chunk<T>(arr: readonly T[], size: number): T[][] {

@@ -875,13 +875,26 @@ export async function seedDemoCoverage(db: pg.Client, haveNodes: ReadonlySet<str
     );
   });
   await ifEmpty('iam.jit_requests', async () => {
+    // iam.jit_requests has CHECK (approver_id IS NULL OR approver_id <>
+    // requester_id). op1 and gov1 are both looked up with safe fallbacks
+    // (u(name, alt)) for pods bootstrapped without a dedicated 'operator1'
+    // demo user (op1 then falls back to governor1's own id, same as gov1),
+    // so only seed the approved/reviewed rows — which carry a real
+    // approver — when the requester and approver genuinely differ. The
+    // pending row has no approver yet and is unaffected.
     await db.query(
       `INSERT INTO iam.jit_requests (requester_id, requested_role, node_id, duration_minutes, reason, justification, is_break_glass, status, approver_id, approver_name, approver_designation, approved_at, activated_at, expires_at, revoked_at, post_review_required, post_reviewed_by, post_review_note, post_reviewed_at) VALUES
-         ($1, 'CAG_AUDITOR', 'D144', 60, 'Demo: pending request', 'Demo: a just-in-time request still awaiting an independent approver.', false, 'PENDING', NULL, NULL, NULL, NULL, NULL, NULL, NULL, true, NULL, NULL, NULL),
-         ($1, 'CAG_AUDITOR', 'D144', 120, 'Demo: approved and active', 'Demo: approved by an independent governor and currently active.', false, 'ACTIVE', $2, 'Governor Two', 'Realm Governor', now() - interval '1 hour', now() - interval '1 hour', now() + interval '1 hour', NULL, true, NULL, NULL, NULL),
-         ($1, 'CAG_AUDITOR', 'D144', 60, 'Demo: break-glass, reviewed', 'Demo: break-glass access used, revoked early and reviewed afterwards — the full lifecycle.', true, 'REVIEWED', $2, 'Governor Two', 'Realm Governor', now() - interval '3 days', now() - interval '3 days', now() - interval '3 days' + interval '1 hour', now() - interval '3 days' + interval '20 minutes', true, $3, 'Demo: post-use review found the access proportionate and correctly scoped.', now() - interval '2 days')`,
-      [op1, gov1, gov2]
+         ($1, 'CAG_AUDITOR', 'D144', 60, 'Demo: pending request', 'Demo: a just-in-time request still awaiting an independent approver.', false, 'PENDING', NULL, NULL, NULL, NULL, NULL, NULL, NULL, true, NULL, NULL, NULL)`,
+      [op1]
     );
+    if (op1 !== gov1) {
+      await db.query(
+        `INSERT INTO iam.jit_requests (requester_id, requested_role, node_id, duration_minutes, reason, justification, is_break_glass, status, approver_id, approver_name, approver_designation, approved_at, activated_at, expires_at, revoked_at, post_review_required, post_reviewed_by, post_review_note, post_reviewed_at) VALUES
+           ($1, 'CAG_AUDITOR', 'D144', 120, 'Demo: approved and active', 'Demo: approved by an independent governor and currently active.', false, 'ACTIVE', $2, 'Governor Two', 'Realm Governor', now() - interval '1 hour', now() - interval '1 hour', now() + interval '1 hour', NULL, true, NULL, NULL, NULL),
+           ($1, 'CAG_AUDITOR', 'D144', 60, 'Demo: break-glass, reviewed', 'Demo: break-glass access used, revoked early and reviewed afterwards — the full lifecycle.', true, 'REVIEWED', $2, 'Governor Two', 'Realm Governor', now() - interval '3 days', now() - interval '3 days', now() - interval '3 days' + interval '1 hour', now() - interval '3 days' + interval '20 minutes', true, $3, 'Demo: post-use review found the access proportionate and correctly scoped.', now() - interval '2 days')`,
+        [op1, gov1, gov2]
+      );
+    }
   });
   await ifEmpty('iam.profile_change_requests', async () => {
     await db.query(
@@ -1200,6 +1213,13 @@ export async function seedDemoCoverage(db: pg.Client, haveNodes: ReadonlySet<str
     );
   });
   await ifEmpty('consent.disposal_approvals', async () => {
+    // consent.disposal_approvals has CHECK (approver_id <> requested_by).
+    // dpoId is u('demo_dpo', 'operator1') with a further fallback to the
+    // first iam.users row when neither username exists (e.g. a pod
+    // bootstrapped without a dedicated DPO/operator demo user), which can
+    // land on the same id as gov1. Only seed this pair when requester and
+    // approver genuinely differ.
+    if (dpoId === gov1) return;
     const items = (await db.query<{ id: string }>('SELECT id FROM consent.retention_items ORDER BY id LIMIT 2')).rows;
     if (items.length === 0) return;
     await db.query(

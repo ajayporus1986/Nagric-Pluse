@@ -419,12 +419,20 @@ export async function seedSampleAll(db: pg.Client, haveNodes: ReadonlySet<string
   if (entPwd && entWater) {
     await db.query(`INSERT INTO "case".case_partners (grievance_id, entity_id, role, status, note, added_by) VALUES ($1,$2,'PARTNER','OPEN','Coordinating road trench backfill after pipeline weld',$3) ON CONFLICT DO NOTHING`, [gNew, entPwd, oheadId]);
   }
-  await db.query(
-    `INSERT INTO "case".transfers (grievance_id, from_node_id, to_node_id, target_pod_id, reason, envelope_id, redirect_token_hash, state, initiated_by)
-     SELECT $1, 'D144', $2, 'UP-LKO', 'NH corridor falls under Lucknow State Highway jurisdiction', $3, $4, 'SENT', $5
-     WHERE NOT EXISTS (SELECT 1 FROM "case".transfers WHERE grievance_id = $1)`,
-    [gTransferred, lucknowNode, randomUUID(), sha256('sample-redirect-token-900009'), dmId]
-  );
+  // case.transfers has CHECK (from_node_id <> to_node_id): on a pod seeded
+  // with only its own district's LGD hierarchy (e.g. a single-district pilot
+  // pod), D_UP_LUCKNOW is absent, so node()'s fallback would resolve
+  // lucknowNode to 'D144' itself — the same as the hardcoded from_node_id —
+  // and violate the constraint. Only seed this sample cross-jurisdiction
+  // transfer where a genuinely distinct destination node exists.
+  if (lucknowNode !== 'D144') {
+    await db.query(
+      `INSERT INTO "case".transfers (grievance_id, from_node_id, to_node_id, target_pod_id, reason, envelope_id, redirect_token_hash, state, initiated_by)
+       SELECT $1, 'D144', $2, 'UP-LKO', 'NH corridor falls under Lucknow State Highway jurisdiction', $3, $4, 'SENT', $5
+       WHERE NOT EXISTS (SELECT 1 FROM "case".transfers WHERE grievance_id = $1)`,
+      [gTransferred, lucknowNode, randomUUID(), sha256('sample-redirect-token-900009'), dmId]
+    );
+  }
   await db.query(`INSERT INTO "case".caseload_alerts (assignee_user_id, node_id, open_count, overdue_count, threshold) VALUES ($1, $2, 28, 4, 25) ON CONFLICT DO NOTHING`, [officerId, dadriSub]);
   await db.query(
     `INSERT INTO "case".external_referrals (grievance_id, target_body, consent_at, package_hash, receipt_ref, referred_by)
