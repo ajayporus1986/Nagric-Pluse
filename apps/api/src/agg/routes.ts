@@ -19,7 +19,9 @@ import { authOf, rolesOf } from '../http/app.js';
 import { aggCellLeafHash, batchSignMessage, merkleRoot } from './merkle.js';
 import { DEFAULT_EPSILON, publishCell } from './privacy.js';
 import { keyIdOf } from '../audit/checkpoint.js';
-import { encryptEnvelope } from '../mover/envelope.js';
+import { encryptEnvelope, sealEnvelopeHybrid } from '../mover/envelope.js';
+import { hybridSign } from '../security/pqc.js';
+import { loadPodHybridKeyFile } from '../security/pqc-keyfile.js';
 
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
 
@@ -54,9 +56,15 @@ async function loadPodKey(keyFile: string | undefined) {
  */
 export async function runAggregationWindow(
   aggPool: pg.Pool,
-  opts: { podId: string; periodStart: Date; periodEnd: Date; periodKind: '15M' | 'DAILY'; signingKeyFile?: string; actorId?: string | null; hubPodId?: string; hubUrl?: string; ring?: import('../security/crypto.js').KeyRing }
+  opts: {
+    podId: string; periodStart: Date; periodEnd: Date; periodKind: '15M' | 'DAILY'; signingKeyFile?: string; actorId?: string | null;
+    hubPodId?: string; hubUrl?: string; ring?: import('../security/crypto.js').KeyRing;
+    /** Hybrid ML-DSA-65+Ed25519 signing / ML-KEM-768+X25519 KEM key file (security/pqc.ts). Optional -- a pod without one keeps signing/sealing with Ed25519/AES-256-GCM alone. */
+    pqcKeyFile?: string;
+  }
 ): Promise<AggRunResult> {
   const key = await loadPodKey(opts.signingKeyFile);
+  const ownHybridKeys = await loadPodHybridKeyFile(opts.pqcKeyFile);
   const startIso = opts.periodStart.toISOString();
   const endIso = opts.periodEnd.toISOString();
 
@@ -120,15 +128,18 @@ export async function runAggregationWindow(
 
     const root = merkleRoot(prepared.map((x) => x.leafHash));
     const sig = key ? sign(null, batchSignMessage(opts.podId, startIso, opts.periodKind, root), key.privateKey) : null;
+    const sigPqc = ownHybridKeys
+      ? Buffer.from(hybridSign(batchSignMessage(opts.podId, startIso, opts.periodKind, root), ownHybridKeys.sig.secretKey), 'utf8')
+      : null;
 
     const batchRes = await c.query<{ id: string }>(
-      `INSERT INTO agg.batches (period_start, period_end, period_kind, merkle_root, signature, key_id, row_count)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)
+      `INSERT INTO agg.batches (period_start, period_end, period_kind, merkle_root, signature, key_id, signature_pqc, row_count)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
        ON CONFLICT (period_start, period_kind) DO UPDATE
          SET period_end = EXCLUDED.period_end, merkle_root = EXCLUDED.merkle_root, signature = EXCLUDED.signature,
-             key_id = EXCLUDED.key_id, row_count = EXCLUDED.row_count
+             key_id = EXCLUDED.key_id, signature_pqc = EXCLUDED.signature_pqc, row_count = EXCLUDED.row_count
        RETURNING id`,
-      [startIso, endIso, opts.periodKind, root, sig, key?.keyId ?? null, prepared.length]
+      [startIso, endIso, opts.periodKind, root, sig, key?.keyId ?? null, sigPqc, prepared.length]
     );
     const batchId = batchRes.rows[0]!.id;
 
@@ -170,15 +181,37 @@ export async function runAggregationWindow(
       };
       const idempKey = `M2:${opts.podId}:${opts.periodKind}:${startIso}`;
       const sealed = encryptEnvelope(opts.ring, 'M2', idempKey, payload, key?.privateKey ?? null);
+
+      let kemWrapped: string | null = null;
+      let payloadEncPqc: string | null = null;
+      let signaturePqc: Buffer | null = null;
+      if (ownHybridKeys) {
+        const hubRow = await c.query<{ pqc_kem_public_key: string | null }>(
+          'SELECT pqc_kem_public_key FROM platform.pod_roots WHERE pod_id = $1', [opts.hubPodId]
+        );
+        const hubKemPub = hubRow.rows[0]?.pqc_kem_public_key;
+        if (hubKemPub) {
+          const hybridSealed = sealEnvelopeHybrid(opts.podId, opts.hubPodId!, 'M2', idempKey, payload, hubKemPub, ownHybridKeys.sig.secretKey);
+          kemWrapped = hybridSealed.kemWrapped;
+          payloadEncPqc = hybridSealed.payloadCiphertext;
+          signaturePqc = hybridSealed.signaturePqc;
+        }
+      }
+
       const out = await c.query<{ id: string }>(
         `INSERT INTO mover.outbound
-           (contract_id, version, purpose, sender_pod, receiver_pod, receiver_url, idempotency_key, payload_enc, payload_hash, signature, key_id, expires_at, created_by)
-         VALUES ('M2','1.0','aggregate_rollup',$1,$2,$3,$4,$5,$6,$7,$8, now() + interval '24 hours',$9)
+           (contract_id, version, purpose, sender_pod, receiver_pod, receiver_url, idempotency_key, payload_enc, payload_hash, signature, key_id, kem_wrapped, payload_enc_pqc, signature_pqc, expires_at, created_by)
+         VALUES ('M2','1.0','aggregate_rollup',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11, now() + interval '24 hours',$12)
          ON CONFLICT (idempotency_key) DO UPDATE
            SET receiver_url = EXCLUDED.receiver_url, payload_enc = EXCLUDED.payload_enc, payload_hash = EXCLUDED.payload_hash,
-               signature = EXCLUDED.signature, key_id = EXCLUDED.key_id, expires_at = now() + interval '24 hours', updated_at = now()
+               signature = EXCLUDED.signature, key_id = EXCLUDED.key_id, kem_wrapped = EXCLUDED.kem_wrapped,
+               payload_enc_pqc = EXCLUDED.payload_enc_pqc, signature_pqc = EXCLUDED.signature_pqc,
+               expires_at = now() + interval '24 hours', updated_at = now()
          RETURNING id`,
-        [opts.podId, opts.hubPodId, opts.hubUrl ?? null, idempKey, sealed.payloadEnc, sealed.payloadHash, sealed.signature, key?.keyId ?? null, opts.actorId ?? null]
+        [
+          opts.podId, opts.hubPodId, opts.hubUrl ?? null, idempKey, sealed.payloadEnc, sealed.payloadHash, sealed.signature, key?.keyId ?? null,
+          kemWrapped, payloadEncPqc, signaturePqc, opts.actorId ?? null
+        ]
       );
       await c.query('UPDATE agg.batches SET envelope_id = $2 WHERE id = $1', [batchId, out.rows[0]!.id]);
     }
@@ -250,6 +283,7 @@ export function registerAggRoutes(app: App, deps: AppDeps): void {
         periodEnd,
         periodKind: b.periodKind,
         signingKeyFile: cfg.FEDERATION_SIGNING_KEY_FILE ?? process.env.AUDIT_SIGNING_KEY_FILE,
+        pqcKeyFile: cfg.FEDERATION_PQC_KEY_FILE,
         actorId: auth.userId,
         hubPodId: b.hubPodId,
         hubUrl: b.hubUrl,

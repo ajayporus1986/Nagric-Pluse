@@ -71,6 +71,7 @@ const env = z
     FEDERATION_POD_ID: z.string().regex(/^[A-Za-z0-9_-]{2,64}$/).default('local-pod'),
     FEDERATION_ALLOWED_HOSTS: z.string().default(''),
     FEDERATION_SIGNING_KEY_FILE: z.string().optional(),
+    FEDERATION_PQC_KEY_FILE: z.string().optional(),
     FEDERATION_HUB_POD_ID: z.string().optional(),
     FEDERATION_HUB_URL: z.string().url().optional(),
     AGG_ROLLUP_INTERVAL_MS: z.coerce.number().int().min(60_000).max(3_600_000).default(900_000),
@@ -268,6 +269,7 @@ async function main(): Promise<void> {
     rollupAggregates(pools.agg, {
       podId: env.FEDERATION_POD_ID,
       signingKeyFile: fedKeyFile,
+      pqcKeyFile: env.FEDERATION_PQC_KEY_FILE,
       hubPodId: env.FEDERATION_HUB_POD_ID,
       hubUrl: env.FEDERATION_HUB_URL,
       ring: workerRing

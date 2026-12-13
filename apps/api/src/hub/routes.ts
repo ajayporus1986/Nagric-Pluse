@@ -21,6 +21,7 @@ import { moduleRateLimit } from '../db/module-rate-limit.js';
 import type { App, AppDeps } from '../http/app.js';
 import { authOf, rolesOf } from '../http/app.js';
 import { aggCellLeafHash, batchSignMessage, merkleRoot } from '../agg/merkle.js';
+import { decodeHybridSigPublicKey, hybridVerify } from '../security/pqc.js';
 
 const nodeIdField = z.string().regex(/^[A-Za-z0-9_]{1,64}$/);
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
@@ -59,6 +60,12 @@ export function registerHubRoutes(app: App, deps: AppDeps): void {
           periodKind: z.enum(['15M', 'DAILY']),
           merkleRootHex: z.string().regex(/^[0-9a-f]{64}$/),
           signatureHex: z.string().regex(/^[0-9a-f]+$/),
+          // Hybrid ML-DSA-65+Ed25519 batch signature (FIPS 204), present once the
+          // sending pod has published a hub.pod_roster.pqc_sig_public_key. Required
+          // and checked alongside the classical signature whenever that key is on
+          // file -- a pod that has rotated onto hybrid signing cannot fall back to
+          // classical-only by simply omitting this field.
+          signaturePqcHex: z.string().regex(/^[0-9a-f]+$/).optional(),
           keyId: z.string().min(4).max(64),
           cells: z.array(
             z.object({
@@ -81,9 +88,9 @@ export function registerHubRoutes(app: App, deps: AppDeps): void {
       const b = req.body;
       const startIso = new Date(b.periodStart).toISOString();
 
-      const rosterRes = await query<{ root_node_id: string; public_key: string; key_id: string; status: string }>(
+      const rosterRes = await query<{ root_node_id: string; public_key: string; key_id: string; status: string; pqc_sig_public_key: string | null }>(
         pools.hub,
-        'SELECT root_node_id, public_key, key_id, status FROM hub.pod_roster WHERE pod_id = $1',
+        'SELECT root_node_id, public_key, key_id, status, pqc_sig_public_key FROM hub.pod_roster WHERE pod_id = $1',
         [b.podId]
       );
       const roster = rosterRes.rows[0];
@@ -119,14 +126,38 @@ export function registerHubRoutes(app: App, deps: AppDeps): void {
         sigOk = false;
       }
 
+      // Hybrid ML-DSA-65+Ed25519 verification (FIPS 204): once a pod has
+      // published a pqc_sig_public_key in hub.pod_roster, a batch from it is
+      // accepted only when the hybrid signature ALSO verifies -- a pod that
+      // has rotated onto hybrid signing cannot be downgraded to classical-only
+      // by an attacker simply stripping the signaturePqcHex field in transit.
+      let sigPqcBuf: Buffer | null = null;
+      if (roster.pqc_sig_public_key) {
+        if (!b.signaturePqcHex) {
+          sigOk = false;
+        } else {
+          try {
+            sigPqcBuf = Buffer.from(b.signaturePqcHex, 'hex');
+            const pqcOk = hybridVerify(
+              batchSignMessage(b.podId, startIso, b.periodKind, claimedRoot),
+              sigPqcBuf.toString('utf8'),
+              decodeHybridSigPublicKey(roster.pqc_sig_public_key)
+            );
+            sigOk = sigOk && pqcOk;
+          } catch {
+            sigOk = false;
+          }
+        }
+      }
+
       if (!sigOk) {
         await withTx(pools.hub, async (c) => {
           await c.query(
-            `INSERT INTO hub.batches (pod_id, period_start, period_kind, merkle_root, signature, key_id, quarantined, quarantine_reason)
-             VALUES ($1,$2,$3,$4,$5,$6,true,'verification_failed')
+            `INSERT INTO hub.batches (pod_id, period_start, period_kind, merkle_root, signature, key_id, signature_pqc, quarantined, quarantine_reason)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,true,'verification_failed')
              ON CONFLICT (pod_id, period_start, period_kind) DO UPDATE
                SET quarantined = true, quarantine_reason = 'verification_failed', verified_at = now()`,
-            [b.podId, startIso, b.periodKind, claimedRoot, sigBuf, b.keyId]
+            [b.podId, startIso, b.periodKind, claimedRoot, sigBuf, b.keyId, sigPqcBuf]
           );
           await writeAudit(c, 'hub', {
             action: 'hub.batch.quarantined', targetType: 'pod', targetId: b.podId, ip: req.ip,
@@ -144,13 +175,13 @@ export function registerHubRoutes(app: App, deps: AppDeps): void {
         if (dup.rows[0]) throw new AppError('NP-HUB-0003', { podId: b.podId });
 
         const ins = await c.query<{ id: string }>(
-          `INSERT INTO hub.batches (pod_id, period_start, period_kind, merkle_root, signature, key_id, quarantined)
-           VALUES ($1,$2,$3,$4,$5,$6,false)
+          `INSERT INTO hub.batches (pod_id, period_start, period_kind, merkle_root, signature, key_id, signature_pqc, quarantined)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,false)
            ON CONFLICT (pod_id, period_start, period_kind) DO UPDATE
              SET merkle_root = EXCLUDED.merkle_root, signature = EXCLUDED.signature, key_id = EXCLUDED.key_id,
-                 quarantined = false, quarantine_reason = NULL, verified_at = now()
+                 signature_pqc = EXCLUDED.signature_pqc, quarantined = false, quarantine_reason = NULL, verified_at = now()
            RETURNING id`,
-          [b.podId, startIso, b.periodKind, computedRoot, sigBuf, b.keyId]
+          [b.podId, startIso, b.periodKind, computedRoot, sigBuf, b.keyId, sigPqcBuf]
         );
         const bid = ins.rows[0]!.id;
         await c.query('DELETE FROM hub.cells WHERE batch_id = $1', [bid]);

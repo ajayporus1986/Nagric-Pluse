@@ -558,7 +558,7 @@ export async function pushMonthlyRollup(accPool: pg.Pool): Promise<number> {
  */
 export async function rollupAggregates(
   aggPool: pg.Pool,
-  opts: { podId: string; signingKeyFile?: string; hubPodId?: string; hubUrl?: string; ring?: KeyRing }
+  opts: { podId: string; signingKeyFile?: string; pqcKeyFile?: string; hubPodId?: string; hubUrl?: string; ring?: KeyRing }
 ): Promise<boolean> {
   const ran = await exclusive(aggPool, LOCK.aggRollup, async (c) => {
     const endMs = Math.floor(Date.now() / 900_000) * 900_000;
@@ -572,6 +572,7 @@ export async function rollupAggregates(
       periodEnd: end,
       periodKind: '15M',
       signingKeyFile: opts.signingKeyFile,
+      pqcKeyFile: opts.pqcKeyFile,
       hubPodId: opts.hubPodId,
       hubUrl: opts.hubUrl,
       ring: opts.ring
@@ -595,13 +596,15 @@ export async function deliverOutboundMovements(
     id: string; contract_id: string; sender_pod: string; receiver_pod: string; receiver_url: string | null;
     idempotency_key: string; lineage_id: string; payload_enc: string; payload_hash: Buffer;
     signature: Buffer | null; expires_at: string; attempts: number;
+    kem_wrapped: string | null; payload_enc_pqc: string | null; signature_pqc: Buffer | null;
   };
   // Claim a batch and release DB locks/advisory lock before issuing outbound HTTP requests.
   const rows = (await exclusive(moverPool, LOCK.moverDeliver, async (c) => {
     const due = await c.query<DueRow>(
       `SELECT o.id, o.contract_id, o.sender_pod, o.receiver_pod,
               coalesce(o.receiver_url, CASE WHEN pr.endpoint_url IS NOT NULL THEN rtrim(pr.endpoint_url, '/') || '/api/v1/mover/inbound' ELSE NULL END) AS receiver_url,
-              o.idempotency_key, o.lineage_id, o.payload_enc, o.payload_hash, o.signature, o.expires_at, o.attempts
+              o.idempotency_key, o.lineage_id, o.payload_enc, o.payload_hash, o.signature, o.expires_at, o.attempts,
+              o.kem_wrapped, o.payload_enc_pqc, o.signature_pqc
          FROM mover.outbound o
          LEFT JOIN platform.pod_roots pr ON pr.pod_id = o.receiver_pod AND pr.status = 'ACTIVE'
         WHERE o.state = 'PENDING' AND o.next_attempt_at <= now()
@@ -707,12 +710,23 @@ export async function deliverOutboundMovements(
       continue;
     }
 
+    // A hybrid-PQC-sealed envelope (ML-KEM-768/ML-DSA-65, FIPS 203/204) is sent
+    // as its application-layer ciphertext instead of plaintext: the payload
+    // then never exists as TLS-protected plaintext on the wire at all, so a
+    // "harvest now, decrypt later" break of today's classical TLS key
+    // exchange gives an attacker nothing to decrypt. Only the envelope's
+    // creation time (mover/routes.ts POST /movements) decides whether a given
+    // outbound row is hybrid-sealed, based on whether the receiver pod had
+    // already published a hybrid KEM key then.
+    const isPqcSealed = Boolean(row.kem_wrapped && row.payload_enc_pqc && row.signature_pqc);
     let payload: unknown;
-    try {
-      payload = decryptEnvelopePayload(ring, row.contract_id, row.idempotency_key, row.payload_enc);
-    } catch (err) {
-      await deadLetter(row.id, row.contract_id, 'SCHEMA', 'NP-MOVER-0001', String(err));
-      continue;
+    if (!isPqcSealed) {
+      try {
+        payload = decryptEnvelopePayload(ring, row.contract_id, row.idempotency_key, row.payload_enc);
+      } catch (err) {
+        await deadLetter(row.id, row.contract_id, 'SCHEMA', 'NP-MOVER-0001', String(err));
+        continue;
+      }
     }
 
     try {
@@ -727,8 +741,9 @@ export async function deliverOutboundMovements(
           lineageId: row.lineage_id,
           expiresAt: new Date(row.expires_at).toISOString(),
           payloadHashHex: row.payload_hash.toString('hex'),
-          signatureHex: row.signature.toString('hex'),
-          payload
+          ...(isPqcSealed
+            ? { kemWrapped: row.kem_wrapped, payloadEncPqc: row.payload_enc_pqc, signaturePqcHex: row.signature_pqc!.toString('hex') }
+            : { signatureHex: row.signature!.toString('hex'), payload })
         }),
         signal: AbortSignal.timeout(10_000)
       });

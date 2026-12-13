@@ -71,6 +71,13 @@ const schema = z
     FEDERATION_POD_ID: z.string().regex(/^[A-Za-z0-9_-]{2,64}$/).default('UP-144'),
     FEDERATION_ALLOWED_HOSTS: z.string().default(''),
     FEDERATION_SIGNING_KEY_FILE: z.string().optional(),
+    // Hybrid ML-KEM-768/ML-DSA-65 (FIPS 203/204) + X25519/Ed25519 pod identity: a
+    // JSON key-file bundle (security/pqc.ts HybridPodKeyFile), generated once per
+    // pod by scripts/generate-pod-pqc-keys.ts. Optional: a pod without this file
+    // keeps working on the pre-existing Ed25519-only federation path; one with it
+    // gets end-to-end hybrid encryption and hybrid signatures for Data Mover
+    // envelopes and aggregate batches.
+    FEDERATION_PQC_KEY_FILE: z.string().optional(),
     // Hosts connectors may call (comma-separated). A connector whose host is not listed is skipped.
     INTEG_ALLOWED_HOSTS: z.string().default(''),
     // Hosts the AI gateway may call (comma-separated). Empty = only the built-in rules provider.

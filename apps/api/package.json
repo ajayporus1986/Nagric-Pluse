@@ -18,6 +18,7 @@
   "dependencies": {
     "@fastify/cookie": "^11.0.2",
     "@fastify/helmet": "^13.0.1",
+    "@noble/post-quantum": "0.8.0",
     "@np/policy": "workspace:*",
     "@np/shared": "workspace:*",
     "@simplewebauthn/server": "13.1.1",
