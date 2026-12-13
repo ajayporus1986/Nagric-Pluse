@@ -12,6 +12,7 @@
  *   (prevents session fixation).
  */
 import { createHmac } from 'node:crypto';
+import type { DataClassification, PrincipalAttributes } from '@np/policy';
 import type pg from 'pg';
 import { AppError } from '../core/errors.js';
 import { randomToken, safeEqual, sha256 } from '../security/crypto.js';
@@ -40,8 +41,12 @@ export interface AuthContext {
   locale: 'hi' | 'en';
   mfaVerified: boolean;
   totpEnrolled: boolean;
+  /** True ONLY for explicitly seeded demo/emergency Super Admin accounts exempt from 2FA. */
+  mfaExempt: boolean;
   mustChangePassword: boolean;
   assignments: SessionAssignment[];
+  /** ABAC attributes bound to the user account (department/entity scope & max clearance). */
+  attributes?: PrincipalAttributes;
   /** Raw session token from the cookie, kept only in memory to derive the CSRF token. */
   token: string;
 }
@@ -49,9 +54,10 @@ export interface AuthContext {
 /** What the client should do next after signing in. */
 export type NextStep = 'CHANGE_PASSWORD' | 'MFA_ENROLL' | 'MFA_VERIFY' | 'READY';
 
-/** Derives the next step from session state. Order: password → enrol → verify. */
-export function nextStep(a: Pick<AuthContext, 'mustChangePassword' | 'totpEnrolled' | 'mfaVerified'>): NextStep {
+/** Derives the next step from session state. Order: password → mfaExempt shortcut → enrol → verify. */
+export function nextStep(a: Pick<AuthContext, 'mustChangePassword' | 'totpEnrolled' | 'mfaVerified'> & { mfaExempt?: boolean }): NextStep {
   if (a.mustChangePassword) return 'CHANGE_PASSWORD';
+  if (a.mfaExempt) return 'READY';
   if (!a.totpEnrolled) return 'MFA_ENROLL';
   if (!a.mfaVerified) return 'MFA_VERIFY';
   return 'READY';
@@ -119,6 +125,7 @@ interface SessionRow {
   status: string;
   mfa_verified_at: Date | null;
   totp_enrolled_at: Date | null;
+  mfa_exempt: boolean;
   must_change_password: boolean;
   revoked_at: Date | null;
   idle_expires_at: Date;
@@ -134,7 +141,7 @@ interface SessionRow {
 export async function loadSession(db: pg.Pool, token: string, times: SessionTimes): Promise<AuthContext> {
   const { rows } = await db.query<SessionRow>(
     `SELECT s.id AS session_id, u.id AS user_id, u.username, u.display_name, u.preferred_locale, u.status,
-            s.mfa_verified_at, u.totp_enrolled_at, u.must_change_password, s.revoked_at,
+            s.mfa_verified_at, u.totp_enrolled_at, u.mfa_exempt, u.must_change_password, s.revoked_at,
             s.idle_expires_at, s.absolute_expires_at, s.last_seen_at
        FROM iam.sessions s JOIN iam.users u ON u.id = s.user_id
       WHERE s.token_hash = $1`,
@@ -158,22 +165,32 @@ export async function loadSession(db: pg.Pool, token: string, times: SessionTime
     );
   }
 
-  // Active role assignments with their scope paths (ltree text "IN.UP.D144").
-  // Plus roles held by delegation (F35): only while the delegation runs and the delegator still holds the role.
-  // Time-bound grants (F113) stop counting the moment they expire, before the cleanup job revokes them.
-  const roles = await db.query<{ role: string; node_id: string; path: string; acting_for: string | null }>(
-    `SELECT ra.role, ra.node_id, sn.path::text AS path, NULL::uuid AS acting_for
-       FROM iam.role_assignments ra JOIN platform.scope_nodes sn ON sn.id = ra.node_id
-      WHERE ra.user_id = $1 AND ra.revoked_at IS NULL AND (ra.expires_at IS NULL OR ra.expires_at > now()) AND sn.active
-     UNION ALL
-     SELECT d.role, d.node_id, sn.path::text, d.from_user
-       FROM iam.delegations d JOIN platform.scope_nodes sn ON sn.id = d.node_id
-      WHERE d.to_user = $1 AND d.revoked_at IS NULL AND now() >= d.starts_at AND now() < d.ends_at AND sn.active
-        AND EXISTS (SELECT 1 FROM iam.role_assignments ra WHERE ra.user_id = d.from_user AND ra.role = d.role AND ra.node_id = d.node_id
-                     AND ra.revoked_at IS NULL AND (ra.expires_at IS NULL OR ra.expires_at > now()))`,
-    [s.user_id]
-  );
+  // Active role assignments + time-bound delegations + active approved JIT emergency elevations.
+  const [roles, attrs] = await Promise.all([
+    db.query<{ role: string; node_id: string; path: string; acting_for: string | null }>(
+      `SELECT ra.role, ra.node_id, sn.path::text AS path, NULL::uuid AS acting_for
+         FROM iam.role_assignments ra JOIN platform.scope_nodes sn ON sn.id = ra.node_id
+        WHERE ra.user_id = $1 AND ra.revoked_at IS NULL AND (ra.expires_at IS NULL OR ra.expires_at > now()) AND sn.active
+       UNION ALL
+       SELECT d.role, d.node_id, sn.path::text, d.from_user
+         FROM iam.delegations d JOIN platform.scope_nodes sn ON sn.id = d.node_id
+        WHERE d.to_user = $1 AND d.revoked_at IS NULL AND now() >= d.starts_at AND now() < d.ends_at AND sn.active
+          AND EXISTS (SELECT 1 FROM iam.role_assignments ra WHERE ra.user_id = d.from_user AND ra.role = d.role AND ra.node_id = d.node_id
+                       AND ra.revoked_at IS NULL AND (ra.expires_at IS NULL OR ra.expires_at > now()))
+       UNION ALL
+       SELECT j.requested_role AS role, j.node_id, sn.path::text, NULL::uuid AS acting_for
+         FROM iam.jit_requests j JOIN platform.scope_nodes sn ON sn.id = j.node_id
+        WHERE j.requester_id = $1 AND j.status IN ('APPROVED', 'ACTIVE') AND j.revoked_at IS NULL
+          AND j.expires_at IS NOT NULL AND j.expires_at > now() AND sn.active`,
+      [s.user_id]
+    ),
+    db.query<{ entity_ids: string[]; department_codes: string[]; max_classification: DataClassification }>(
+      'SELECT entity_ids, department_codes, max_classification FROM iam.user_attributes WHERE user_id = $1',
+      [s.user_id]
+    )
+  ]);
 
+  const attrRow = attrs.rows[0];
   return {
     sessionId: s.session_id,
     userId: s.user_id,
@@ -182,8 +199,10 @@ export async function loadSession(db: pg.Pool, token: string, times: SessionTime
     locale: s.preferred_locale,
     mfaVerified: s.mfa_verified_at !== null,
     totpEnrolled: s.totp_enrolled_at !== null,
+    mfaExempt: Boolean(s.mfa_exempt),
     mustChangePassword: s.must_change_password,
     assignments: roles.rows.map((r) => ({ role: r.role, nodeId: r.node_id, path: r.path.split('.'), ...(r.acting_for ? { actingFor: r.acting_for } : {}) })),
+    ...(attrRow ? { attributes: { entityIds: attrRow.entity_ids, departmentCodes: attrRow.department_codes, maxClassification: attrRow.max_classification } } : {}),
     token
   };
 }

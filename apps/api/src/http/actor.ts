@@ -40,6 +40,11 @@ export async function resolveActor(req: FastifyRequest, deps: AppDeps): Promise<
   return { kind: 'NONE' };
 }
 
+/** True when `actor` is an authenticated staff member holding `role`. */
+export function actorHasRole(actor: Actor, role: string): boolean {
+  return actor.kind === 'STAFF' && actor.auth.assignments.some((a) => a.role === role);
+}
+
 /** True when the staff session may perform `action` on `feature` at `nodeId`. */
 export function staffMay(deps: AppDeps, auth: AuthContext, feature: string, action: 'view' | 'create' | 'update' | 'delete' | 'approve' | 'special', nodeId: string): boolean {
   return deps.policy.decide(auth, feature, action, nodeId).decision !== 'BLOCK';

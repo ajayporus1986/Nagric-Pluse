@@ -19,3 +19,7 @@ apps/web/e2e/.tmp/
 # Deployment secrets
 docker/secrets/
 var/
+
+# Package store and build caches
+.pnpm-store/
+.vite/

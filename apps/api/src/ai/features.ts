@@ -38,6 +38,26 @@ export const AI_FEATURES: ReadonlyArray<AiFeature> = [
     code: 'voice.transcribe', module: 'intake', input: 'AUDIO', classes: ['ASR'],
     name: { en: 'Turn a voice note into text', hi: 'वॉइस नोट को पाठ में बदलें' },
     instruction: 'Transcribe the speech.'
+  },
+  {
+    code: 'voice.conversation', module: 'ai', input: 'TEXT', classes: ['SLM', 'LLM'],
+    name: { en: 'Conversational speech intake & follow-up Q&A', hi: 'संवाद-आधारित वॉइस आवेदन एवं अनुवर्ती प्रश्न' },
+    instruction: 'Extract structured civic intake fields from the citizen speech turn and ask one concise clarifying follow-up question in the caller language for any missing field. Respond strictly with valid JSON: {"assistantReply":"...","questionToAsk":"..."}.'
+  },
+  {
+    code: 'triage.route', module: 'case', input: 'TEXT', classes: ['SLM', 'LLM'],
+    name: { en: 'Department routing & urgency triage', hi: 'विभाग रूटिंग और तात्कालिकता निर्धारण' },
+    instruction: 'Identify the responsible government department/ministry, civic category, and urgency (LOW, NORMAL, HIGH, IMMEDIATE) in 2 concise sentences without naming individuals.'
+  },
+  {
+    code: 'work.audit_summary', module: 'works', input: 'TEXT', classes: ['SLM', 'LLM'],
+    name: { en: 'Public works & financial audit synthesis', hi: 'लोक निर्माण व वित्तीय ऑडिट सार' },
+    instruction: 'Synthesise verified contract milestones, GPS ground-audit findings, and declared vs flagged financial ratios into a neutral 3-sentence oversight note.'
+  },
+  {
+    code: 'legal.aid_assist', module: 'judiciary', input: 'TEXT', classes: ['LLM', 'SLM'],
+    name: { en: 'Legal aid, BNS section & Lok Adalat guidance', hi: 'विधिक सहायता, BNS धारा एवं लोक अदालत मार्गदर्शन' },
+    instruction: 'Identify the closest DLSA legal aid path or BNS 2023 chapter/section and summarize citizen documentation needed, neutrally stating a panel advocate makes legal decisions.'
   }
 ];
 

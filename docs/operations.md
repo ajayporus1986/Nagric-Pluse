@@ -56,6 +56,28 @@ Migrations create NOLOGIN group roles with least-privilege grants. `db-roles.js`
 | `np_appeal` | `np_appeal_rw` | statutory appeals (`appeal.*`): orders and the penalty register are insert-only for this role, so a recorded order cannot be edited; reads services, posts and post holders to route appeals |
 | `np_ai` | `np_ai_rw` | AI gateway (`ai.*`): reads providers and bindings (changed only by quorum change requests, applied by the platform role), writes call logs that hold **no prompt or output text**; reads scrubbed complaint summaries only (`intake.grievances.summary_scrubbed`), never names, numbers or descriptions. API keys live only in `AI_KEY_*` environment variables, never in the database |
 | `np_integ` | `np_integ_rw` | Integrations (`integ.*`): reads the source catalogue and connector settings (changed only by CONNECTOR_SET change requests, applied by the platform role); writes runs, cursors and fetched raw records. Domain modules read `integ.raw_records` and map them into their own tables. Keys live only in `INTEG_KEY_*` environment variables |
+| `np_agg` | `np_agg_rw` | Privacy-preserving aggregator (`agg.*`): computes `k >= 20` suppressed and Laplace-noised aggregate cells and Merkle-signed batches from anonymized grievance metadata (never PII/text) |
+| `np_mover` | `np_mover_rw` | Data Mover (`mover.*`): manages Ed25519-signed and AES-256-GCM encrypted inter-tier movement envelopes (`M2–M10`), sagas, idempotency receipts, and dual-control dead-letter replays |
+| `np_hub` | `np_hub_rw` | State/National Hub (`hub.*`): verifies pod roster & Merkle/checkpoint signatures, ingests de-identified aggregate cells, tracks checkpoint anchors (`transparency_log`), and executes logged leadership drill-downs |
+| `np_bridge` | `np_bridge_rw` | Civic Bridge (`bridge.*`): maintains cited official channels, consent-bound citizen-carried submission packs, official reference tracking, and the public unanswered ledger |
+| `np_geo` | `np_geo_rw` | Constituency overlay (`geo.*`): ECI/SEC election areas, node overlap shares, and elected representatives directory |
+| `np_party` | `np_party_rw` | Party realm & Rep Desk (`party.*`): party units, cadence/assisted agents, area views, consent-gated citizen contact requests, and representative escalations |
+| `np_mcc` | `np_mcc_rw` | Election MCC enforcement (`mcc.*`): Ed25519-signed election order bundles, runtime enforcement rules, and publication hold queues |
+| `np_gov` | `np_gov_rw` | Civic Oversight Councils (`gov.*`): councils, citizen-majority seats, VRF lot draws, meetings, cross-group decisions, appointments, appeals, and charters |
+| `np_forum` | `np_forum_rw` | Public forum (`forum.*`): work/ward threads, formal questions with statutory deadlines, community needs, dual-moderator appeals, Jan Sunwai hearings, and promises |
+| `np_learn` | `np_learn_rw` | Bilingual training (`learn.*`): role certification courses and completion records |
+| `np_works` | `np_works_rw` | Public works (`works.*`): contractors, dedup flags, contracts, milestones, geo-tagged inspections, defect links, and dual-control penalties/debarment |
+| `np_audit_ground` | `np_audit_ground_rw` | Ground audits (`audit_ground.*`): community verification tasks, nullifier verdicts, reality scores, social audits, and village scheme checks |
+| `np_integrity` | `np_integrity_rw` | Integrity & anti-retaliation (`integrity.*`): campaign clusters, quarantine, labels/appeals, sanctions, harassment/retaliation protection, and neutrality reports |
+| `np_emergency` | `np_emergency_rw` | Emergency lane (`emergency.*`): invariant 112/108 dispatch with consented location capture and response latency tracking |
+| `np_dropbox` | `np_dropbox_rw` | Whistleblower dropbox (`dropbox.*`): isolated AES-256-GCM reports and two-way anonymous receipt messaging |
+| `np_files` | `np_files_rw` | Application file tracker (`files.*`): application tracking, desk transit visits, and statutory desk rules |
+| `np_vault` | `np_vault_rw` | Official Career Vault (`vault.*`): OID-keyed hash-chained officer record, access log, M4 transfer packages, and HRMS feed |
+| `np_poll` | `np_poll_rw` | Civic Polls (`poll.*`): decoupled poll responses & nullifiers, neutrality reviews, opt-ins, and `k=20` public results |
+| `np_pub` | `np_pub_rw` | Public Outputs (`pub.*`): "You said, we did" action records, public commendations, lagged snapshots, and signed dossiers |
+| `np_channel` | `np_channel_rw` | Omnichannel (`channel.*`): IVR / SMS / WhatsApp sessions and scrubbed dialogue transcripts |
+| `np_intel` | `np_intel_rw` | Intelligence (`intel.*`): advisory NLP categorization, entity extraction, and semantic clustering |
+| `np_crisis` | `np_crisis_rw` | Crisis Mode (`crisis.*`): emergency activations and hierarchical relief resource transfers |
 
 No service role can UPDATE or DELETE the audit ledger; triggers refuse it even for the owner.
 
@@ -65,8 +87,19 @@ In addition to the audit-outbox relay (per module, draining `*.audit_outbox` int
 
 | Job | Interval | Does |
 | --- | --- | --- |
-| `escalateOverdueCases` | `CASE_SWEEP_INTERVAL_MS` (default 5 min) | Bumps `intake.grievances.escalation_level` by 1 for every open grievance past its `sla_due_at`, up to a cap (default 3), logging each step to `"case".sla_escalations`. Re-escalates every tick while a case remains open and overdue, until the cap. |
-| `sweepClosureConfirmations` | same tick as above | Opens a confirmation window (`"case".closure_confirmations`) for every grievance that just turned `RESOLVED`, and auto-closes (`RESOLVED` → `CLOSED`) any window that lapsed with no citizen response after `CASE_CLOSURE_CONFIRMATION_WINDOW_DAYS` (default 7). |
+| `escalateOverdueCases` | `CASE_SWEEP_INTERVAL_MS` (default 5 min) | Bumps `intake.grievances.escalation_level` by 1 for every open grievance past its `sla_due_at`, **once per breach step** — at most one rung per `CASE_ESCALATION_STEP_HOURS` (default 48), paced off `"case".sla_escalations` (`UNIQUE (grievance_id, to_level)`) — and stops at `MAX_ESCALATION_LEVEL` (4). It never moves `sla_due_at`: that is the statutory deadline accountability measures breaches against and appeals start their window at. |
+| `sweepClosureConfirmations` | same tick as above | Opens a confirmation window (`"case".closure_confirmations`) for every grievance that just turned `RESOLVED` **and was filed by an identified citizen**, and auto-closes (`RESOLVED` → `CLOSED`) any window that lapsed with no citizen response after `CASE_CLOSURE_CONFIRMATION_WINDOW_DAYS` (default 7). An anonymous or business filing never gets a window and never auto-closes — staff close it by hand. |
+
+Four more jobs exist only to give records a path to a terminal state; see
+`docs/workflow-state-machines.md` for what each module's states are and which of
+them are reachable.
+
+| Job | Interval | Does |
+| --- | --- | --- |
+| `sweepStaleConnectorRuns` | `LIFECYCLE_SWEEP_INTERVAL_MS` (default 15 min) | Marks any `integ.runs` row still `RUNNING` past `INTEG_RUN_STALE_MINUTES` (default 120) as `FAILED` with `NP-FLOW-0006`: a worker that died mid-run otherwise left it `RUNNING` for ever. |
+| `sweepStaleMediaUploads` | same interval | Marks a `media.objects` row still `PENDING` past its `upload_deadline_at` (default 24 h) as `REJECTED`. An upload that never arrived previously had no path to any terminal state. |
+| `sweepCaseTransfers` | same interval | Advances `"case".transfers` from `INITIATED` to `COMPLETED` or `FAILED` from the state of its own `mover.outbound` envelope (read through a column-level `SELECT` grant; it writes only the `case` schema). |
+| `sweepUndeliverableNotifications` | same interval | Marks a `notify.outbox` row still `QUEUED` after `NOTIFY_STUCK_MAX_DAYS` (default 30) as `FAILED`, so a message the citizen never got is visible in the operator console instead of sitting in the queue. |
 
 The accountability module adds four more:
 
@@ -110,6 +143,96 @@ Audit verification failures log at `fatal` with `NP-AUDIT-0001` (chain broken) o
 - `webhook` HTTPS-POSTs an HMAC-signed `{mobile, otp, purpose, requestId}` payload to `SMS_WEBHOOK_URL`, signed with `SMS_WEBHOOK_SECRET` (header `x-np-signature`, `HMAC-SHA256("<x-np-timestamp>.<body>")`). That endpoint is expected to be the operator's own bridge into whichever SMS gateway they hold an account with; this project does not wire in a gateway SDK directly, since no account or credential format has been confirmed for one.
 
 `OTP_TTL_SECONDS` and `OTP_MAX_ATTEMPTS` are ordinary config, not Lego settings, the same way session lifetimes are: they are operational/security parameters, not civic data that varies per district.
+
+## Demo sign-in identities (development only)
+
+`NP_DEMO_OTP=true` gives a small, fixed set of demo mobile numbers a documented,
+deterministic OTP, so the verified-citizen journey can be exercised without
+reading the API log for a `console`-sender code. **The process refuses to start
+in production with it set**, exactly as it refuses `SMS_PROVIDER=console`
+(`core/config.ts`); when it is active the API logs every number and code at
+`warn` on startup, and `GET /api/v1/citizen/demo-identities` lists them
+(`NP-DEMO-0001` when the facility is off).
+
+| Mobile number | Code | State you land in at `/citizen/#mine` |
+| --- | --- | --- |
+| `+91 5550000001` | `100001` | Brand new: the account is created on first verification and has no grievances |
+| `+91 5550000002` | `100002` | Two grievances in flight — one `NEW`, one `IN_PROGRESS` with a four-step responder action trail |
+| `+91 5550000003` | `100003` | One grievance at `CLOSED` with the citizen closure confirmation recorded and a six-step trail, plus one resolved, disputed and re-resolved with the confirmation window reopened |
+| `+91 5550000004` | `100004` | A `REJECTED` grievance with a level-1 statutory appeal filed and listed for hearing |
+| `+91 5550000005` | `100005` | Every DPDP consent purpose withdrawn, plus an open erasure request |
+
+Why these numbers are safe to hardcode: India publishes no reserved fictional or
+test range, so one had to be chosen that cannot route to a real subscriber.
+TRAI's numbering reviews (Recommendations 29.05.2020, paras 2.18/2.24/2.25;
+Recommendations 06.02.2025) allocate mobile service on levels 6, 7, 8 and 9
+only — the spare sub-levels of 7 and 8 are recorded as exhausted — while level 5
+carries fixed-line sub-levels appended to SDCA codes and content short codes,
+never a bare ten-digit mobile number. A ten-digit number beginning `5` is
+therefore unroutable, and it is **already rejected by the production validator**
+`normalizeIndianMobile` (`/^[6-9]\d{9}$/`), which is the second half of the
+gate: even if `NP_DEMO_OTP` somehow reached production, these numbers would
+still fail with `NP-CIT-0002`.
+
+The facility changes exactly one thing: which six digits are stored in the
+challenge row. The challenge, its TTL, the attempt cap, the single-use
+consumption and both rate-limit buckets are the ordinary code path, and a real
+number's behaviour — including timing — is unchanged. Signing in as
+`+915550000001` once makes it no longer brand new; rebuild the database (or
+delete that citizen row) to get the first-registration journey back.
+
+One grievance is deliberately **anonymous** and sits at `RESOLVED` with its
+confirmation window already past (`NP-DEMO-ANON-01`, receipt
+`NP_Demo_Anon_Resolved_Receipt_2026_00000001`). The closure sweep must leave it
+alone: there is no one to ask for confirmation, so only an explicit staff
+closure may end an anonymous case. If that row ever turns up `CLOSED` with
+`auto_closed = true`, the sweep has regressed.
+
+The demo citizens are created by `seed-public.js`, which also fills the module
+tables the sample seeders leave empty (`apps/api/src/scripts/seed-demo.ts`).
+That file's header records which tables are deliberately left alone and why —
+chiefly the runtime-only ones (`*.audit_outbox`, `*.rate_limits`, sessions,
+challenges, idempotency and access logs) and the Ed25519 audit chain, which is
+produced by `audit-key.js generate|register` plus the relay and checkpoint
+worker jobs rather than by seeding.
+
+## Demo data provenance
+
+Seeded demo data stays in place for testing, but it must never be readable as an
+official statistic. `db/migrations/0055_demo_provenance.sql` adds
+`is_demo boolean NOT NULL DEFAULT false` to `judiciary.courts`,
+`works.contracts`, `works.contractors` and `registry.services`; the default is
+`false`, so a real deployment's own rows are untouched and only the seeders mark
+what they own.
+
+The public read paths then label or withhold:
+
+- **`judiciary.courts`** carries invented `pending_civil` / `pending_criminal` /
+  `disposed_last_12m` / `oldest_pending_years` for 19 real courts (the Supreme
+  Court and nine High Courts among them), because no eCourts/NJDG feed is wired
+  up. `GET /api/v1/judiciary/dashboard` no longer sums these into the
+  citizen-facing `clearanceRatePct`: demo courts are counted into a separate
+  `demoKpis` block, the response carries a `provenance` summary, and each court
+  carries `isDemo` with a bilingual `statsLabel`. The courts stay listed, so the
+  directory, Lok Adalat and legal-aid flows remain testable.
+- **`works.contracts`** holds invented contracts that were stamped with real
+  portal URLs (`gem.gov.in`, `omms.nic.in`, `egramswaraj.gov.in`) and a fresh
+  `last_synced_at`. For a demo row the public routes return `sourceUrl: null`
+  and `lastSyncedAt: null` and prefix the portal name `DEMO:`, rather than
+  implying a government portal supplied the record. `POST /works/sync-portals`
+  fabricates its catalogue in code, so everything it writes is now `is_demo`.
+- **`registry.services.source_act_en/_hi`** had a column DEFAULT naming
+  *Uttar Pradesh Janhit Guarantee Adhiniyam, 2011*, which 59 seeded services
+  inherited silently — including central services such as PAN and GST that the
+  Act does not govern — and which `intake/phase5c.ts` wrote into a citizen's
+  outgoing CPGRAMS letter as a statutory deadline. The default is dropped, rows
+  that still carried it are relabelled, seeded services carry
+  `DEMO DATA — statutory source not verified`, and a new `source_act_verified`
+  flag now gates that sentence: until a human confirms the notifying Act for a
+  service at a node, the letter asks for action and a written reply **without
+  asserting a legal deadline**. The services themselves are kept. Set the Act
+  and `sourceActVerified` together on `POST /api/v1/registry/services` to
+  restore the statutory wording for a service you have checked.
 
 ## Capacity (measured)
 

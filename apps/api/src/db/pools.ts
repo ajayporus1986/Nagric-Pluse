@@ -28,6 +28,31 @@ export interface Pools {
   appeal: pg.Pool;
   ai: pg.Pool;
   integ: pg.Pool;
+  agg: pg.Pool;
+  mover: pg.Pool;
+  hub: pg.Pool;
+  bridge: pg.Pool;
+  geo: pg.Pool;
+  party: pg.Pool;
+  mcc: pg.Pool;
+  gov: pg.Pool;
+  forum: pg.Pool;
+  learn: pg.Pool;
+  works: pg.Pool;
+  audit_ground: pg.Pool;
+  integrity: pg.Pool;
+  emergency: pg.Pool;
+  dropbox: pg.Pool;
+  files: pg.Pool;
+  vault: pg.Pool;
+  poll: pg.Pool;
+  pub: pg.Pool;
+  channel: pg.Pool;
+  intel: pg.Pool;
+  crisis: pg.Pool;
+  business: pg.Pool;
+  crime: pg.Pool;
+  judiciary: pg.Pool;
 }
 
 /** Creates one pool with safe defaults and error logging. */
@@ -66,13 +91,38 @@ export function createPools(cfg: Config, log: Logger): Pools {
     consent: makePool('consent', cfg.db.consent, cfg, log),
     appeal: makePool('appeal', cfg.db.appeal, cfg, log),
     ai: makePool('ai', cfg.db.ai, cfg, log),
-    integ: makePool('integ', cfg.db.integ, cfg, log)
+    integ: makePool('integ', cfg.db.integ, cfg, log),
+    agg: makePool('agg', cfg.db.agg, cfg, log),
+    mover: makePool('mover', cfg.db.mover, cfg, log),
+    hub: makePool('hub', cfg.db.hub, cfg, log),
+    bridge: makePool('bridge', cfg.db.bridge, cfg, log),
+    geo: makePool('geo', cfg.db.geo, cfg, log),
+    party: makePool('party', cfg.db.party, cfg, log),
+    mcc: makePool('mcc', cfg.db.mcc, cfg, log),
+    gov: makePool('gov', cfg.db.gov, cfg, log),
+    forum: makePool('forum', cfg.db.forum, cfg, log),
+    learn: makePool('learn', cfg.db.learn, cfg, log),
+    works: makePool('works', cfg.db.works, cfg, log),
+    audit_ground: makePool('audit_ground', cfg.db.audit_ground, cfg, log),
+    integrity: makePool('integrity', cfg.db.integrity, cfg, log),
+    emergency: makePool('emergency', cfg.db.emergency, cfg, log),
+    dropbox: makePool('dropbox', cfg.db.dropbox, cfg, log),
+    files: makePool('files', cfg.db.files, cfg, log),
+    vault: makePool('vault', cfg.db.vault, cfg, log),
+    poll: makePool('poll', cfg.db.poll, cfg, log),
+    pub: makePool('pub', cfg.db.pub, cfg, log),
+    channel: makePool('channel', cfg.db.channel, cfg, log),
+    intel: makePool('intel', cfg.db.intel, cfg, log),
+    crisis: makePool('crisis', cfg.db.crisis, cfg, log),
+    business: makePool('business', cfg.db.business, cfg, log),
+    crime: makePool('crime', cfg.db.crime, cfg, log),
+    judiciary: makePool('judiciary', cfg.db.judiciary, cfg, log)
   };
 }
 
 /** Closes all pools; used on graceful shutdown. */
 export async function closePools(p: Pools): Promise<void> {
-  await Promise.allSettled([p.platform.end(), p.iam.end(), p.audit.end(), p.registry.end(), p.citizen.end(), p.org.end(), p.intake.end(), p.case.end(), p.accountability.end(), p.media.end(), p.notify.end(), p.consent.end(), p.appeal.end(), p.ai.end(), p.integ.end()]);
+  await Promise.allSettled([p.platform.end(), p.iam.end(), p.audit.end(), p.registry.end(), p.citizen.end(), p.org.end(), p.intake.end(), p.case.end(), p.accountability.end(), p.media.end(), p.notify.end(), p.consent.end(), p.appeal.end(), p.ai.end(), p.integ.end(), p.agg.end(), p.mover.end(), p.hub.end(), p.bridge.end(), p.geo.end(), p.party.end(), p.mcc.end(), p.gov.end(), p.forum.end(), p.learn.end(), p.works.end(), p.audit_ground.end(), p.integrity.end(), p.emergency.end(), p.dropbox.end(), p.files.end(), p.vault.end(), p.poll.end(), p.pub.end(), p.channel.end(), p.intel.end(), p.crisis.end(), p.business.end(), p.crime.end(), p.judiciary.end()]);
 }
 
 /**
@@ -88,6 +138,7 @@ export async function withTx<T>(pool: pg.Pool, fn: (c: pg.PoolClient) => Promise
     // Could not even get a connection: report as database unavailable.
     throw fromPgError(e) ?? new AppError('NP-DB-0001', { reason: (e as Error).message }, { cause: e });
   }
+  let rollbackFailed = false;
   try {
     await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
     const out = await fn(client);
@@ -96,10 +147,12 @@ export async function withTx<T>(pool: pg.Pool, fn: (c: pg.PoolClient) => Promise
   } catch (e) {
     // Rollback failure is ignored: the original error is the one that matters,
     // and a broken connection is discarded by release(true) below.
-    await client.query('ROLLBACK').catch(() => undefined);
+    await client.query('ROLLBACK').catch(() => {
+      rollbackFailed = true;
+    });
     throw fromPgError(e) ?? e;
   } finally {
-    client.release();
+    client.release(rollbackFailed);
   }
 }
 

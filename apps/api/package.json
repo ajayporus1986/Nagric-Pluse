@@ -10,7 +10,7 @@
     "dev": "node --watch --env-file-if-exists=../../.env dist/server.js",
     "start": "node dist/server.js",
     "db:migrate": "node --env-file-if-exists=../../.env dist/scripts/migrate.js",
-    "admin:bootstrap": "node --env-file-if-exists=../../.env dist/scripts/bootstrap-admin.js",
+    "admin:bootstrap": "node --env-file-if-exists=../../.env dist/scripts/bootstrap.js",
     "db:roles": "node dist/scripts/db-roles.js",
     "citizen:rehash": "node --env-file-if-exists=../../.env dist/scripts/citizen-rehash.js",
     "lgd:sync": "node --env-file-if-exists=../../.env dist/scripts/lgd-sync.js"

@@ -33,7 +33,7 @@ async function pickArea(page: import('@playwright/test').Page): Promise<void> {
 test('files anonymously, gets a one-time receipt, and tracks with it', async ({ page }) => {
   await page.goto('/citizen/');
   await page.getByRole('button', { name: 'English' }).click();
-  await page.getByTestId('tile-file').click();
+  await page.getByTestId('tab-file').click();
   await pickArea(page);
   await expect(page.getByTestId('anonymous')).toBeChecked();
   await page.fill('input[name=subject]', 'Handpump broken near the school');
@@ -47,15 +47,15 @@ test('files anonymously, gets a one-time receipt, and tracks with it', async ({ 
 
   await page.goto('/citizen/#track');
   await page.getByRole('tab', { name: 'Secret receipt' }).click();
-  await page.fill('input[name=track]', receipt);
-  await page.getByRole('button', { name: 'Check status' }).click();
-  await expect(page.getByTestId('status-card')).toContainText('Handpump broken near the school');
-  await expect(page.getByTestId('status-card')).toContainText('Received');
+  await page.fill('#track input[name=track]', receipt);
+  await page.locator('#track').getByRole('button', { name: 'Check status' }).click();
+  await expect(page.locator('#track').getByTestId('status-card')).toContainText('Handpump broken near the school');
+  await expect(page.locator('#track').getByTestId('status-card')).toContainText('Received');
 
   // A wrong receipt gets the same "not found" as a non-existent one.
-  await page.fill('input[name=track]', 'A'.repeat(43));
-  await page.getByRole('button', { name: 'Check status' }).click();
-  await expect(page.locator('[data-code="NP-INTAKE-0008"]')).toBeVisible();
+  await page.fill('#track input[name=track]', 'A'.repeat(43));
+  await page.locator('#track').getByRole('button', { name: 'Check status' }).click();
+  await expect(page.locator('#track [data-code="NP-INTAKE-0008"]')).toBeVisible();
 });
 
 test('verifies a mobile number, files under it, and lists it under My complaints', async ({ page }) => {
@@ -79,7 +79,7 @@ test('verifies a mobile number, files under it, and lists it under My complaints
   await page.goto('/citizen/#mine');
   await expect(page.getByTestId('mine-list').locator('li')).toHaveCount(1);
   await page.getByTestId('mine-list').getByText('Ration card not issued').click();
-  await expect(page.getByTestId('status-card')).toContainText('Received');
+  await expect(page.locator('#mine').getByTestId('status-card')).toContainText('Received');
 });
 
 test('Phase 5: a photo with the complaint, neighbours add their voice, privacy choices, feedback and the data charter', async ({ page, browser }) => {
@@ -133,16 +133,104 @@ test('Phase 5: a photo with the complaint, neighbours add their voice, privacy c
   // Privacy: consent choices save; SMS settings show.
   await page.goto('/citizen/#privacy');
   await expect(page.getByText('Privacy notice')).toBeVisible();
-  await page.getByLabel('Party workers may contact me about problems in my area').check();
-  await page.getByRole('button', { name: 'Save my choices' }).first().click();
-  await expect(page.getByText('Saved', { exact: true })).toBeVisible();
-  await expect(page.getByLabel('Send me SMS updates')).toBeChecked();
+  await page.locator('#privacy').getByLabel('Party workers may contact me about problems in my area').check();
+  await page.locator('#privacy').getByRole('button', { name: 'Save my choices' }).first().click();
+  await expect(page.locator('#privacy').getByText('Saved', { exact: true })).toBeVisible();
+  await expect(page.locator('#privacy').getByLabel('Send me SMS updates')).toBeChecked();
 
   // Feedback about the platform, and the data trust charter.
-  await page.goto('/citizen/#feedback');
-  await page.locator('textarea').fill('The upload button is hard to find on small phones.');
-  await page.getByRole('button', { name: 'Send' }).click();
-  await expect(page.getByText('Thank you. The platform team will reply here.')).toBeVisible();
-  await page.goto('/citizen/#charter');
-  await expect(page.getByText(/No sale/)).toBeVisible();
+  await page.locator('#feedback textarea').fill('The upload button is hard to find on small phones.');
+  await page.locator('#feedback').getByRole('button', { name: 'Send' }).click();
+  await expect(page.locator('#feedback').getByText('Thank you. The platform team will reply here.')).toBeVisible();
+  await expect(page.locator('#charter')).toContainText(/No sale/);
+});
+
+test('Phase 6+: receipt privacy export and crypto-shred erasure erase anonymous grievance text', async ({ page }) => {
+  await page.goto('/citizen/');
+  await page.getByRole('button', { name: 'English' }).click();
+  await page.getByTestId('tab-file').click();
+  await pickArea(page);
+  await page.fill('input[name=subject]', 'Temporary drainage leak report');
+  await page.fill('textarea[name=description]', 'Stagnant water behind dispensary.');
+  await page.getByRole('button', { name: 'Submit complaint' }).click();
+  await expect(page.getByTestId('filed')).toBeVisible();
+  const receipt = (await page.getByTestId('receipt').textContent())!.trim();
+
+  await page.goto('/citizen/#privacy');
+  const receiptSection = page.locator('#privacy section.c-card', { hasText: 'Filed without your name?' });
+  await receiptSection.locator('input').fill(receipt);
+  await receiptSection.getByRole('button', { name: 'See what is held' }).click();
+  await expect(receiptSection.locator('pre.c-pack')).toContainText('Stagnant water behind dispensary.');
+
+  await receiptSection.getByRole('button', { name: 'Erase the complaint text and photos' }).click();
+  await expect(receiptSection.locator('p.ok')).toContainText('Saved');
+
+  await receiptSection.getByRole('button', { name: 'See what is held' }).click();
+  await expect(receiptSection.locator('pre.c-pack')).toContainText('[erased at the request of the person who filed it]');
+});
+
+test('primary home page / serves tabbed public portal with departments/ministries, ground audit, transparency, emergency, whistleblower, privacy tabs, and staff console link', async ({ page }) => {
+  await page.goto('/');
+  await page.getByTestId('lang-toggle').click();
+
+  for (const tid of [
+    'tab-file', 'tab-mine', 'tab-forum', 'tab-polls', 'tab-ground', 'tab-works',
+    'tab-accountability', 'tab-transparency', 'tab-emergency', 'tab-dropbox', 'tab-privacy'
+  ]) {
+    await expect(page.getByTestId(tid), `tab ${tid} visible on primary page`).toBeVisible();
+  }
+
+  // Theme switcher changes data-theme attribute dynamically
+  await expect(page.getByTestId('theme-switcher')).toBeVisible();
+  await page.getByTestId('theme-royal').click();
+  await expect(page.locator('.c-page')).toHaveAttribute('data-theme', 'royal');
+  await page.getByTestId('theme-midnight').click();
+  await expect(page.locator('.c-page')).toHaveAttribute('data-theme', 'midnight');
+  await page.getByTestId('theme-tricolor').click();
+  await expect(page.locator('.c-page')).toHaveAttribute('data-theme', 'tricolor');
+
+  // Default Complaints & Track tab
+  await expect(page.locator('#area')).toBeVisible();
+  await expect(page.locator('#file')).toBeVisible();
+  await expect(page.locator('#track')).toBeVisible();
+  await expect(page.getByTestId('entity-select')).toBeVisible();
+  await expect(page.locator('select[name=subtype]')).toBeVisible();
+  await expect(page.getByTestId('complainant-business')).toBeVisible();
+  await expect(page.locator('input[name=frictionOccurred]')).toBeVisible();
+  await expect(page.locator('footer a[href="/console/"]')).toBeVisible();
+
+  // Switch across every top tab and verify panel content renders
+  await page.getByTestId('tab-mine').click();
+  await expect(page.locator('#mine')).toBeVisible();
+  await expect(page.locator('#nearby')).toBeVisible();
+
+  await page.getByTestId('tab-forum').click();
+  await expect(page.locator('#forum')).toBeVisible();
+
+  await page.getByTestId('tab-polls').click();
+  await expect(page.locator('#polls')).toBeVisible();
+
+  await page.getByTestId('tab-ground').click();
+  await expect(page.locator('#ground')).toBeVisible();
+
+  await page.getByTestId('tab-works').click();
+  await expect(page.locator('#works')).toBeVisible();
+
+  await page.getByTestId('tab-accountability').click();
+  await expect(page.locator('#accountability')).toBeVisible();
+
+  await page.getByTestId('tab-transparency').click();
+  await expect(page.locator('#transparency h2')).toBeVisible();
+  await expect(page.getByTestId('public-scorecard')).toBeVisible();
+
+  await page.getByTestId('tab-emergency').click();
+  await expect(page.locator('#emergency h2')).toBeVisible();
+
+  await page.getByTestId('tab-dropbox').click();
+  await expect(page.locator('#dropbox h2')).toBeVisible();
+
+  await page.getByTestId('tab-privacy').click();
+  await expect(page.locator('#privacy')).toBeVisible();
+  await expect(page.locator('#feedback')).toBeVisible();
+  await expect(page.locator('#charter')).toBeVisible();
 });

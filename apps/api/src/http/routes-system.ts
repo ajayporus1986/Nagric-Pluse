@@ -20,15 +20,17 @@ export function registerSystemRoutes(app: App, deps: AppDeps): void {
 
   app.get('/readyz', { config: { access: { kind: 'public' } } }, async (_req, reply) => {
     const checks: Record<string, boolean> = {};
-    // Each pool is checked separately so a misconfigured module role shows up by name.
-    for (const [name, pool] of Object.entries(pools)) {
-      try {
-        await pool.query('SELECT 1');
-        checks[`db_${name}`] = true;
-      } catch {
-        checks[`db_${name}`] = false;
-      }
-    }
+    // Each pool is checked in parallel so a stalled pool fails fast without blocking others sequentially.
+    await Promise.all(
+      Object.entries(pools).map(async ([name, pool]) => {
+        try {
+          await pool.query('SELECT 1');
+          checks[`db_${name}`] = true;
+        } catch {
+          checks[`db_${name}`] = false;
+        }
+      })
+    );
     try {
       policy.current();
       checks.policy = true;

@@ -7,6 +7,7 @@ import { get, post } from '../api';
 import { ErrorBox, Pill, useAction, useAsync } from '../components';
 import { useT } from '../i18n';
 import type { Capabilities } from '../types';
+import { SourcesIngestAndLineagePanel } from './Phase2Panels';
 
 type Source = { code: string; name: string; domain: string; ownerOrg: string; url: string; access: string; status: string; connector: string | null; provides: string; notes: string | null };
 type Conn = { code: string; description: string; enabled: boolean; intervalMinutes: number; baseUrl: string | null; authEnv: string | null; hostAllowed: boolean | null; keyPresent: boolean | null; records: number; lastRun: { status: string; started_at: string; fetched: number; inserted: number; changed: number; error_code: string | null } | null };
@@ -70,6 +71,7 @@ export function SourcesPage({ nodeId, caps }: { nodeId: string; caps: Capabiliti
           </tbody>
         </table>
       </div>
+      <SourcesIngestAndLineagePanel nodeId={nodeId} onSaved={() => { src.reload(); conns.reload(); }} />
     </section>
   );
 }
