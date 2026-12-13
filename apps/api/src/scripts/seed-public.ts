@@ -8,9 +8,10 @@ import { buildLgdScopeNodes } from './lgd/build-lgd-nodes.js';
 import { ALL_COURTS, ALL_ENTITIES, ALL_SERVICES } from './india-ministries-services.js';
 import { seedDemoCitizens, seedDemoCoverage } from './seed-demo.js';
 import { seedSampleAll } from './seed-sample-all.js';
+import { UMANG_ENTITIES, UMANG_SERVICES } from './umang-directory.js';
 
-const ENTITIES = ALL_ENTITIES;
-const SERVICES = ALL_SERVICES;
+const ENTITIES = [...ALL_ENTITIES, ...UMANG_ENTITIES];
+const SERVICES = [...ALL_SERVICES, ...UMANG_SERVICES];
 
 /**
  * The source-act label every seeded service carries. Unmistakably demo, so a
