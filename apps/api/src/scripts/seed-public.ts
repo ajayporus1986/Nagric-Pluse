@@ -10,9 +10,17 @@ import { seedDemoCitizens, seedDemoCoverage } from './seed-demo.js';
 import { seedSampleAll } from './seed-sample-all.js';
 import { UMANG_ENTITIES, UMANG_SERVICES } from './umang-directory.js';
 import { APISETU_ENTITIES, APISETU_SERVICES } from './apisetu-directory.js';
+import { buildLocalBodyEntities, buildLocalBodyServices } from './local-body-directory.js';
 
-const ENTITIES = [...ALL_ENTITIES, ...UMANG_ENTITIES, ...APISETU_ENTITIES];
-const SERVICES = [...ALL_SERVICES, ...UMANG_SERVICES, ...APISETU_SERVICES];
+const ENTITIES = [...ALL_ENTITIES, ...UMANG_ENTITIES, ...APISETU_ENTITIES, ...buildLocalBodyEntities()];
+const SERVICES = [...ALL_SERVICES, ...UMANG_SERVICES, ...APISETU_SERVICES, ...buildLocalBodyServices()];
+
+/** Splits an array into fixed-size chunks, for batched multi-row inserts. */
+function chunk<T>(arr: readonly T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+  return out;
+}
 
 /**
  * The source-act label every seeded service carries. Unmistakably demo, so a
@@ -62,26 +70,41 @@ async function main(): Promise<void> {
     const { rows: uRows } = await db.query<{ id: string }>('SELECT id FROM iam.users LIMIT 1');
     const createdBy = uRows[0]?.id ?? '00000000-0000-4000-8000-000000000000';
 
+    // Batched via UNNEST rather than one round trip per row: at local-body scale
+    // (tens of thousands of entities, hundreds of thousands of services) a
+    // query-per-row loop would take hours. Each chunk is one INSERT.
     const entityIds = new Map<string, string>();
-    for (const e of ENTITIES) {
-      if (!haveNodes.has(e.nodeId)) continue;
-      const existing = await db.query<{ id: string }>(
-        'SELECT id FROM org.entities WHERE canonical_code = $1',
-        [e.canonicalCode]
-      );
-      if (existing.rows[0]) {
-        entityIds.set(e.canonicalCode, existing.rows[0].id);
-        continue;
-      }
-      const ins = await db.query<{ id: string }>(
+    const liveEntities = ENTITIES.filter((e) => haveNodes.has(e.nodeId));
+    for (const batch of chunk(liveEntities, 10000)) {
+      await db.query(
         `INSERT INTO org.entities
            (node_id, kind, entity_level, canonical_code, name_en, name_hi, contact_en, contact_hi, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-         ON CONFLICT (canonical_code) WHERE canonical_code IS NOT NULL DO NOTHING
-         RETURNING id`,
-        [e.nodeId, e.kind, e.entityLevel, e.canonicalCode, e.nameEn, e.nameHi, e.contactEn, e.contactHi, createdBy]
+         SELECT * FROM UNNEST(
+           $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::uuid[]
+         )
+         ON CONFLICT (canonical_code) WHERE canonical_code IS NOT NULL DO NOTHING`,
+        [
+          batch.map((e) => e.nodeId),
+          batch.map((e) => e.kind),
+          batch.map((e) => e.entityLevel),
+          batch.map((e) => e.canonicalCode),
+          batch.map((e) => e.nameEn),
+          batch.map((e) => e.nameHi),
+          batch.map((e) => e.contactEn),
+          batch.map((e) => e.contactHi),
+          batch.map(() => createdBy),
+        ]
       );
-      if (ins.rows[0]) entityIds.set(e.canonicalCode, ins.rows[0].id);
+    }
+    // One lookup pass (chunked to keep each IN-array a sane size) maps every
+    // canonical code — newly inserted or already present — to its row id.
+    const allCanonicalCodes = [...new Set(liveEntities.map((e) => e.canonicalCode))];
+    for (const batch of chunk(allCanonicalCodes, 10000)) {
+      const { rows } = await db.query<{ id: string; canonical_code: string }>(
+        'SELECT id, canonical_code FROM org.entities WHERE canonical_code = ANY($1::text[])',
+        [batch]
+      );
+      for (const r of rows) entityIds.set(r.canonical_code, r.id);
     }
 
     // The services themselves are real notified services, but their seeded SLA days
@@ -91,16 +114,31 @@ async function main(): Promise<void> {
     // statutory deadline. 0055_demo_provenance.sql dropped that default; each seeded
     // row now carries an obviously-demo source label, source_act_verified = false (so
     // the citizen's letter asserts no legal deadline) and is_demo = true.
-    for (const s of SERVICES) {
-      if (!haveNodes.has(s.nodeId)) continue;
+    const liveServices = SERVICES.filter((s) => haveNodes.has(s.nodeId));
+    for (const batch of chunk(liveServices, 10000)) {
       await db.query(
         `INSERT INTO registry.services
            (node_id, code, name_en, name_hi, department_en, department_hi, sla_days, entity_id, created_by,
             source_act_en, source_act_hi, source_act_verified, is_demo)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,false,true)
+         SELECT v.*, false, true FROM UNNEST(
+           $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::int[], $8::uuid[], $9::uuid[],
+           $10::text[], $11::text[]
+         ) AS v(node_id, code, name_en, name_hi, department_en, department_hi, sla_days, entity_id, created_by,
+                source_act_en, source_act_hi)
          ON CONFLICT (node_id, code) DO NOTHING`,
-        [s.nodeId, s.code, s.nameEn, s.nameHi, s.departmentEn, s.departmentHi, s.slaDays, entityIds.get(s.canonicalCode) ?? null, createdBy,
-          DEMO_ACT.en, DEMO_ACT.hi]
+        [
+          batch.map((s) => s.nodeId),
+          batch.map((s) => s.code),
+          batch.map((s) => s.nameEn),
+          batch.map((s) => s.nameHi),
+          batch.map((s) => s.departmentEn),
+          batch.map((s) => s.departmentHi),
+          batch.map((s) => s.slaDays),
+          batch.map((s) => entityIds.get(s.canonicalCode) ?? null),
+          batch.map(() => createdBy),
+          batch.map(() => DEMO_ACT.en),
+          batch.map(() => DEMO_ACT.hi),
+        ]
       );
     }
     // Re-running the seeder over a database created before 0055 relabels the rows it
@@ -111,7 +149,7 @@ async function main(): Promise<void> {
         WHERE code = ANY($3::text[])
           AND NOT source_act_verified
           AND source_act_en <> $1`,
-      [DEMO_ACT.en, DEMO_ACT.hi, SERVICES.map((s) => s.code)]
+      [DEMO_ACT.en, DEMO_ACT.hi, liveServices.map((s) => s.code)]
     );
 
     // Seed sample public offices if none exist yet for D144
