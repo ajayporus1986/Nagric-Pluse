@@ -304,7 +304,7 @@ async function main(): Promise<void> {
     // Trigger API PolicyService live reload so newly seeded States/Districts/Towns are visible immediately.
     await db.query(`SELECT pg_notify('policy_changed', 'seed-public')`);
 
-    console.log(`seed-public: ${extraNodes.length} geo nodes added (${haveNodes.size} total), ${entityIds.size} entities, ${SERVICES.length} services, ${ALL_COURTS.length} courts ensured`);
+    console.log(`seed-public: ${lgdNodes.length} geo nodes added (${haveNodes.size} total), ${entityIds.size} entities, ${SERVICES.length} services, ${ALL_COURTS.length} courts ensured`);
   } finally {
     await db.end();
   }

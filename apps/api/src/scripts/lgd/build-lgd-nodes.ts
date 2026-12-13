@@ -111,8 +111,27 @@ export function buildLgdScopeNodes(existingNodeIds: ReadonlySet<string>): LgdSco
     lgdCode: null, nameEn: 'India', nameHi: 'भारत'
   });
 
+  // Legacy state IDs that a district package may already have created before
+  // this LGD builder runs (today: only the GB Nagar pilot's own 'UP' node,
+  // lgdCode '9', installed by districts/UP-144/district.json via
+  // platform/district-package.ts). Map each LGD state id to the legacy id
+  // already present, so we neither create a duplicate state node for the
+  // same real-world state nor leave its districts pointing at a parent
+  // that was never created.
+  const LEGACY_STATE_ALIAS: Record<string, string> = { ST_UP: 'UP' };
+  const stateIdFor = (lgdStateId: string): string => {
+    const legacy = LEGACY_STATE_ALIAS[lgdStateId];
+    return legacy && existingNodeIds.has(legacy) ? legacy : lgdStateId;
+  };
+
   // States and Union Territories
   for (const st of LGD_STATES) {
+    const id = stateIdFor(st.id);
+    if (id !== st.id) {
+      // Legacy node already exists under a different id for this same
+      // state (e.g. 'UP' instead of 'ST_UP') — don't create a duplicate.
+      continue;
+    }
     pushUnique({
       id: st.id,
       parentId: 'IN',
@@ -130,7 +149,7 @@ export function buildLgdScopeNodes(existingNodeIds: ReadonlySet<string>): LgdSco
 
     pushUnique({
       id: d.id,
-      parentId: d.stateId,
+      parentId: stateIdFor(d.stateId),
       level: 'DISTRICT',
       lgdCode: d.lgdCode,
       nameEn: d.nameEn,
