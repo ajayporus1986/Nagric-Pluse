@@ -184,6 +184,15 @@ export async function runAggregationWindow(
       };
       const idempKey = `M2:${opts.podId}:${opts.periodKind}:${startIso}`;
       const sealed = encryptEnvelope(opts.ring, 'M2', idempKey, payload, key?.privateKey ?? null);
+      // The hub's verification route is POST /api/v1/hub/ingest, never
+      // /api/v1/mover/inbound (that generic envelope endpoint has no route
+      // for the flat, plaintext-but-signed Merkle-batch body hub/ingest
+      // expects). opts.hubUrl is only the hub pod's bare base URL (set from
+      // FEDERATION_HUB_URL, e.g. "http://pod-IN-NATIONAL-api:8080"), so the
+      // ingest path must be appended here before the URL is stored as
+      // mover.outbound.receiver_url -- storing the bare host, as earlier code
+      // did, made every real M2 delivery attempt 404 against the hub.
+      const hubIngestUrl = opts.hubUrl ? `${opts.hubUrl.replace(/\/+$/, '')}/api/v1/hub/ingest` : null;
 
       let kemWrapped: string | null = null;
       let payloadEncPqc: string | null = null;
@@ -212,7 +221,7 @@ export async function runAggregationWindow(
                expires_at = now() + interval '24 hours', updated_at = now()
          RETURNING id`,
         [
-          opts.podId, opts.hubPodId, opts.hubUrl ?? null, idempKey, sealed.payloadEnc, sealed.payloadHash, sealed.signature, key?.keyId ?? null,
+          opts.podId, opts.hubPodId, hubIngestUrl, idempKey, sealed.payloadEnc, sealed.payloadHash, sealed.signature, key?.keyId ?? null,
           kemWrapped, payloadEncPqc, signaturePqc, opts.actorId ?? null
         ]
       );

@@ -597,6 +597,18 @@ export async function deliverOutboundMovements(
     idempotency_key: string; lineage_id: string; payload_enc: string; payload_hash: Buffer;
     signature: Buffer | null; expires_at: string; attempts: number;
     kem_wrapped: string | null; payload_enc_pqc: string | null; signature_pqc: Buffer | null;
+    // M2 (aggregate-to-hub rollup) only: the BATCH-level hybrid signature
+    // (hybridSign over batchSignMessage(podId, periodStart, periodKind,
+    // merkleRoot), stored in agg.batches.signature_pqc) -- this is NOT the
+    // same bytes as o.signature_pqc above, which is the ENVELOPE-level
+    // hybrid signature from sealEnvelopeHybrid (authenticating the mover
+    // envelope's own ciphertext/KEM-wrap, used by mover/inbound's M3-style
+    // confidential handoff verification). /api/v1/hub/ingest verifies the
+    // Merkle batch, so it needs the batch-level signature, never the
+    // envelope-level one -- conflating the two was a real bug: both are
+    // well-formed hybrid signatures of correct byte length, so it passed
+    // every structural check and still failed verification.
+    agg_signature_pqc: Buffer | null;
   };
   // Claim a batch and release DB locks/advisory lock before issuing outbound HTTP requests.
   const rows = (await exclusive(moverPool, LOCK.moverDeliver, async (c) => {
@@ -604,9 +616,10 @@ export async function deliverOutboundMovements(
       `SELECT o.id, o.contract_id, o.sender_pod, o.receiver_pod,
               coalesce(o.receiver_url, CASE WHEN pr.endpoint_url IS NOT NULL THEN rtrim(pr.endpoint_url, '/') || '/api/v1/mover/inbound' ELSE NULL END) AS receiver_url,
               o.idempotency_key, o.lineage_id, o.payload_enc, o.payload_hash, o.signature, o.expires_at, o.attempts,
-              o.kem_wrapped, o.payload_enc_pqc, o.signature_pqc
+              o.kem_wrapped, o.payload_enc_pqc, o.signature_pqc, ab.signature_pqc AS agg_signature_pqc
          FROM mover.outbound o
          LEFT JOIN platform.pod_roots pr ON pr.pod_id = o.receiver_pod AND pr.status = 'ACTIVE'
+         LEFT JOIN agg.batches ab ON ab.envelope_id = o.id
         WHERE o.state = 'PENDING' AND o.next_attempt_at <= now()
         ORDER BY o.next_attempt_at ASC
         LIMIT $1
@@ -719,8 +732,19 @@ export async function deliverOutboundMovements(
     // outbound row is hybrid-sealed, based on whether the receiver pod had
     // already published a hybrid KEM key then.
     const isPqcSealed = Boolean(row.kem_wrapped && row.payload_enc_pqc && row.signature_pqc);
+    // The M2 aggregate-to-hub rollup is not a confidential handoff like M3's
+    // case transfer -- it is a k=20-suppressed, Laplace-noised, publicly
+    // verifiable Merkle-signed batch, and its receiver is POST
+    // /api/v1/hub/ingest, which expects that batch as a flat, signed,
+    // PLAINTEXT JSON body (podId/periodStart/periodKind/merkleRootHex/
+    // signatureHex/cells/...), never the generic encrypted mover envelope
+    // body below. The envelope is still always sealed classically (and
+    // hybrid-sealed when the hub has a published hybrid key) so the
+    // plaintext payload can always be recovered by decrypting the classical
+    // envelope here, the same way the non-PQC branch below already does.
+    const isHubRollup = row.contract_id === 'M2';
     let payload: unknown;
-    if (!isPqcSealed) {
+    if (!isPqcSealed || isHubRollup) {
       try {
         payload = decryptEnvelopePayload(ring, row.contract_id, row.idempotency_key, row.payload_enc);
       } catch (err) {
@@ -734,17 +758,27 @@ export async function deliverOutboundMovements(
         method: 'POST',
         redirect: 'error',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          contractId: row.contract_id,
-          senderPod: row.sender_pod,
-          idempotencyKey: row.idempotency_key,
-          lineageId: row.lineage_id,
-          expiresAt: new Date(row.expires_at).toISOString(),
-          payloadHashHex: row.payload_hash.toString('hex'),
-          ...(isPqcSealed
-            ? { kemWrapped: row.kem_wrapped, payloadEncPqc: row.payload_enc_pqc, signaturePqcHex: row.signature_pqc!.toString('hex') }
-            : { signatureHex: row.signature!.toString('hex'), payload })
-        }),
+        body: JSON.stringify(
+          isHubRollup
+            ? {
+                ...(payload as object),
+                // Use the BATCH-level hybrid signature (agg.batches.signature_pqc),
+                // never o.signature_pqc (the envelope-level hybrid signature) --
+                // see the DueRow.agg_signature_pqc doc-comment above for why.
+                ...(row.agg_signature_pqc ? { signaturePqcHex: row.agg_signature_pqc.toString('hex') } : {})
+              }
+            : {
+                contractId: row.contract_id,
+                senderPod: row.sender_pod,
+                idempotencyKey: row.idempotency_key,
+                lineageId: row.lineage_id,
+                expiresAt: new Date(row.expires_at).toISOString(),
+                payloadHashHex: row.payload_hash.toString('hex'),
+                ...(isPqcSealed
+                  ? { kemWrapped: row.kem_wrapped, payloadEncPqc: row.payload_enc_pqc, signaturePqcHex: row.signature_pqc!.toString('hex') }
+                  : { signatureHex: row.signature!.toString('hex'), payload })
+              }
+        ),
         signal: AbortSignal.timeout(10_000)
       });
       const text = await resp.text();
