@@ -1,0 +1,20 @@
+-- 0066_agg_hub_rollup_update_grants.sql
+--
+-- Fixes a real, previously-undiscovered least-privilege gap found by actually
+-- running the M2 aggregate-to-hub rollup path (agg/routes.ts's
+-- runAggregationWindow, re-used idempotency upsert) against a live database
+-- with the np_agg_rw role, rather than a mocked connection.
+--
+-- 0036_security_grants_and_hardening.sql granted np_agg_rw UPDATE on
+-- mover.outbound restricted to (payload_enc, payload_hash, signature, key_id,
+-- expires_at, updated_at) -- enough for the M3 case-transfer re-seal path at
+-- the time, but the M2 hub-rollup "ON CONFLICT (idempotency_key) DO UPDATE"
+-- clause in agg/routes.ts also sets receiver_url, kem_wrapped,
+-- payload_enc_pqc and signature_pqc. Postgres checks UPDATE privilege against
+-- every column named in a SET clause, including ones carried over unchanged
+-- on conflict, so the previously-ungranted four columns made every repeat
+-- (idempotent retry/refresh) of a hybrid-PQC-sealed M2 batch fail with
+-- "permission denied for table outbound" the moment a real database role was
+-- exercised end to end -- this was never caught by unit tests, which mock the
+-- database connection and never check column-level grants.
+GRANT UPDATE (receiver_url, kem_wrapped, payload_enc_pqc, signature_pqc) ON mover.outbound TO np_agg_rw;

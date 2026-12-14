@@ -1,0 +1,26 @@
+-- Real, dynamic-testing-discovered bug fix (M2 aggregate-to-hub rollup path):
+--
+-- deliverOutboundMovements (apps/api/src/worker/jobs.ts) sends the M2
+-- (aggregate rollup) outbound row's PQC signature to the hub's
+-- POST /api/v1/hub/ingest route for cryptographic verification of the
+-- Merkle-signed batch. That route verifies the hybrid signature that was
+-- computed in apps/api/src/agg/routes.ts via
+--   hybridSign(batchSignMessage(podId, periodStart, periodKind, merkleRoot), ...)
+-- and stored in agg.batches.signature_pqc -- NOT the mover.outbound.signature_pqc
+-- column, which holds a DIFFERENT hybrid signature: the one produced by
+-- sealEnvelopeHybrid() over the mover envelope's own ciphertext/KEM-wrap
+-- material (used for M3-style confidential case-transfer verification in
+-- mover/routes.ts POST /inbound). Conflating the two during delivery was a
+-- real, previously-undiscovered bug: both signatures are well-formed hybrid
+-- (Ed25519 + ML-DSA-65) signatures of the correct byte length, so the bug
+-- passed every structural check yet always failed cryptographic verification
+-- at the hub.
+--
+-- The fix (apps/api/src/worker/jobs.ts) LEFT JOINs agg.batches ON
+-- agg.batches.envelope_id = mover.outbound.id so the worker can send the
+-- correct batch-level agg.batches.signature_pqc for M2 rows instead. The
+-- mover module's login role (np_mover_rw) has never had any grant at all on
+-- the agg schema, so this migration grants exactly the column-level access
+-- that new JOIN needs: no more.
+GRANT USAGE ON SCHEMA agg TO np_mover_rw;
+GRANT SELECT (envelope_id, signature_pqc) ON agg.batches TO np_mover_rw;

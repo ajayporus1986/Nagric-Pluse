@@ -1,0 +1,240 @@
+# Nagrik Pulse FEDERATED pod — one of the 14 pods in ops/pods.json (10
+# district + 2 state + 1 UT + 1 national), templated from the single-host
+# docker/compose.yaml. Same hardening, same per-module DB roles; the
+# difference is that every pod joins a shared external network so pods can
+# reach each other's real HTTP endpoints by container name, and every pod's
+# identity (FEDERATION_POD_ID, its signing/PQC key files) is parameterized
+# instead of hardcoded.
+#
+# Bring up ONE pod:
+#   docker compose -p pod-${POD_ID} -f docker/compose.pod.yaml --env-file docker/pods/${POD_ID}.env up -d
+#
+# ops/gen-pod-envs.mjs writes one docker/pods/<POD_ID>.env per entry in
+# ops/pods.json (unique DB passwords, host ports, and the federation
+# identity), so all 14 pods can be generated and -- resources permitting --
+# run at once on a single Docker host. A sandbox proof run brings up only a
+# handful live; see ops/README.md for what that is meant to demonstrate.
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp"]
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "50m", max-file: "10" }
+
+x-db-urls: &db-urls
+  DATABASE_URL_PLATFORM: postgres://np_platform:${NP_DB_PASSWORD_PLATFORM:?}@db:5432/nagrik_pulse
+  DATABASE_URL_IAM: postgres://np_iam:${NP_DB_PASSWORD_IAM:?}@db:5432/nagrik_pulse
+  DATABASE_URL_AUDIT: postgres://np_audit:${NP_DB_PASSWORD_AUDIT:?}@db:5432/nagrik_pulse
+  DATABASE_URL_AUDIT_RELAY: postgres://np_relay:${NP_DB_PASSWORD_RELAY:?}@db:5432/nagrik_pulse
+  DATABASE_URL_REGISTRY: postgres://np_registry:${NP_DB_PASSWORD_REGISTRY:?}@db:5432/nagrik_pulse
+  DATABASE_URL_CITIZEN: postgres://np_citizen:${NP_DB_PASSWORD_CITIZEN:?}@db:5432/nagrik_pulse
+  DATABASE_URL_ORG: postgres://np_org:${NP_DB_PASSWORD_ORG:?}@db:5432/nagrik_pulse
+  DATABASE_URL_INTAKE: postgres://np_intake:${NP_DB_PASSWORD_INTAKE:?}@db:5432/nagrik_pulse
+  DATABASE_URL_CASE: postgres://np_case:${NP_DB_PASSWORD_CASE:?}@db:5432/nagrik_pulse
+  DATABASE_URL_ACCOUNTABILITY: postgres://np_accountability:${NP_DB_PASSWORD_ACCOUNTABILITY:?}@db:5432/nagrik_pulse
+  DATABASE_URL_MEDIA: postgres://np_media:${NP_DB_PASSWORD_MEDIA:?}@db:5432/nagrik_pulse
+  DATABASE_URL_NOTIFY: postgres://np_notify:${NP_DB_PASSWORD_NOTIFY:?}@db:5432/nagrik_pulse
+  DATABASE_URL_CONSENT: postgres://np_consent:${NP_DB_PASSWORD_CONSENT:?}@db:5432/nagrik_pulse
+  DATABASE_URL_APPEAL: postgres://np_appeal:${NP_DB_PASSWORD_APPEAL:?}@db:5432/nagrik_pulse
+  DATABASE_URL_AI: postgres://np_ai:${NP_DB_PASSWORD_AI:?}@db:5432/nagrik_pulse
+  DATABASE_URL_INTEG: postgres://np_integ:${NP_DB_PASSWORD_INTEG:?}@db:5432/nagrik_pulse
+  DATABASE_URL_AGG: postgres://np_agg:${NP_DB_PASSWORD_AGG:?}@db:5432/nagrik_pulse
+  DATABASE_URL_MOVER: postgres://np_mover:${NP_DB_PASSWORD_MOVER:?}@db:5432/nagrik_pulse
+  DATABASE_URL_HUB: postgres://np_hub:${NP_DB_PASSWORD_HUB:?}@db:5432/nagrik_pulse
+  DATABASE_URL_BRIDGE: postgres://np_bridge:${NP_DB_PASSWORD_BRIDGE:?}@db:5432/nagrik_pulse
+  DATABASE_URL_GEO: postgres://np_geo:${NP_DB_PASSWORD_GEO:?}@db:5432/nagrik_pulse
+  DATABASE_URL_PARTY: postgres://np_party:${NP_DB_PASSWORD_PARTY:?}@db:5432/nagrik_pulse
+  DATABASE_URL_MCC: postgres://np_mcc:${NP_DB_PASSWORD_MCC:?}@db:5432/nagrik_pulse
+  DATABASE_URL_GOV: postgres://np_gov:${NP_DB_PASSWORD_GOV:?}@db:5432/nagrik_pulse
+  DATABASE_URL_FORUM: postgres://np_forum:${NP_DB_PASSWORD_FORUM:?}@db:5432/nagrik_pulse
+  DATABASE_URL_LEARN: postgres://np_learn:${NP_DB_PASSWORD_LEARN:?}@db:5432/nagrik_pulse
+  DATABASE_URL_WORKS: postgres://np_works:${NP_DB_PASSWORD_WORKS:?}@db:5432/nagrik_pulse
+  DATABASE_URL_AUDIT_GROUND: postgres://np_audit_ground:${NP_DB_PASSWORD_AUDIT_GROUND:?}@db:5432/nagrik_pulse
+  DATABASE_URL_INTEGRITY: postgres://np_integrity:${NP_DB_PASSWORD_INTEGRITY:?}@db:5432/nagrik_pulse
+  DATABASE_URL_EMERGENCY: postgres://np_emergency:${NP_DB_PASSWORD_EMERGENCY:?}@db:5432/nagrik_pulse
+  DATABASE_URL_DROPBOX: postgres://np_dropbox:${NP_DB_PASSWORD_DROPBOX:?}@db:5432/nagrik_pulse
+  DATABASE_URL_FILES: postgres://np_files:${NP_DB_PASSWORD_FILES:?}@db:5432/nagrik_pulse
+  DATABASE_URL_VAULT: postgres://np_vault:${NP_DB_PASSWORD_VAULT:?}@db:5432/nagrik_pulse
+  DATABASE_URL_POLL: postgres://np_poll:${NP_DB_PASSWORD_POLL:?}@db:5432/nagrik_pulse
+  DATABASE_URL_PUB: postgres://np_pub:${NP_DB_PASSWORD_PUB:?}@db:5432/nagrik_pulse
+  DATABASE_URL_CHANNEL: postgres://np_channel:${NP_DB_PASSWORD_CHANNEL:?}@db:5432/nagrik_pulse
+  DATABASE_URL_INTEL: postgres://np_intel:${NP_DB_PASSWORD_INTEL:?}@db:5432/nagrik_pulse
+  DATABASE_URL_CRISIS: postgres://np_crisis:${NP_DB_PASSWORD_CRISIS:?}@db:5432/nagrik_pulse
+  DATABASE_URL_BUSINESS: postgres://np_business:${NP_DB_PASSWORD_BUSINESS:?}@db:5432/nagrik_pulse
+  DATABASE_URL_CRIME: postgres://np_crime:${NP_DB_PASSWORD_CRIME:?}@db:5432/nagrik_pulse
+  DATABASE_URL_JUDICIARY: postgres://np_judiciary:${NP_DB_PASSWORD_JUDICIARY:?}@db:5432/nagrik_pulse
+
+services:
+  db:
+    image: postgres:16
+    container_name: pod-${POD_ID}-db
+    environment:
+      POSTGRES_DB: nagrik_pulse
+      POSTGRES_USER: np_owner
+      POSTGRES_PASSWORD: ${NP_DB_OWNER_PASSWORD:?}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    volumes: ["db-data:/var/lib/postgresql/data"]
+    ports: ["127.0.0.1:${DB_PORT:?}:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U np_owner -d nagrik_pulse"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [internal]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    shm_size: 256m
+
+  migrate:
+    image: ${API_IMAGE:-nagrik-pulse/api:local}
+    pull_policy: never
+    container_name: pod-${POD_ID}-migrate
+    command: ["sh", "-c", "node dist/scripts/migrate.js && node dist/scripts/db-roles.js"]
+    environment:
+      MIGRATION_DATABASE_URL: postgres://np_owner:${NP_DB_OWNER_PASSWORD:?}@db:5432/nagrik_pulse
+      NP_DB_PASSWORD_PLATFORM: ${NP_DB_PASSWORD_PLATFORM:?}
+      NP_DB_PASSWORD_IAM: ${NP_DB_PASSWORD_IAM:?}
+      NP_DB_PASSWORD_AUDIT: ${NP_DB_PASSWORD_AUDIT:?}
+      NP_DB_PASSWORD_RELAY: ${NP_DB_PASSWORD_RELAY:?}
+      NP_DB_PASSWORD_REGISTRY: ${NP_DB_PASSWORD_REGISTRY:?}
+      NP_DB_PASSWORD_CITIZEN: ${NP_DB_PASSWORD_CITIZEN:?}
+      NP_DB_PASSWORD_ORG: ${NP_DB_PASSWORD_ORG:?}
+      NP_DB_PASSWORD_INTAKE: ${NP_DB_PASSWORD_INTAKE:?}
+      NP_DB_PASSWORD_CASE: ${NP_DB_PASSWORD_CASE:?}
+      NP_DB_PASSWORD_ACCOUNTABILITY: ${NP_DB_PASSWORD_ACCOUNTABILITY:?}
+      NP_DB_PASSWORD_MEDIA: ${NP_DB_PASSWORD_MEDIA:?}
+      NP_DB_PASSWORD_NOTIFY: ${NP_DB_PASSWORD_NOTIFY:?}
+      NP_DB_PASSWORD_CONSENT: ${NP_DB_PASSWORD_CONSENT:?}
+      NP_DB_PASSWORD_APPEAL: ${NP_DB_PASSWORD_APPEAL:?}
+      NP_DB_PASSWORD_AI: ${NP_DB_PASSWORD_AI:?}
+      NP_DB_PASSWORD_INTEG: ${NP_DB_PASSWORD_INTEG:?}
+      NP_DB_PASSWORD_AGG: ${NP_DB_PASSWORD_AGG:?}
+      NP_DB_PASSWORD_MOVER: ${NP_DB_PASSWORD_MOVER:?}
+      NP_DB_PASSWORD_HUB: ${NP_DB_PASSWORD_HUB:?}
+      NP_DB_PASSWORD_BRIDGE: ${NP_DB_PASSWORD_BRIDGE:?}
+      NP_DB_PASSWORD_GEO: ${NP_DB_PASSWORD_GEO:?}
+      NP_DB_PASSWORD_PARTY: ${NP_DB_PASSWORD_PARTY:?}
+      NP_DB_PASSWORD_MCC: ${NP_DB_PASSWORD_MCC:?}
+      NP_DB_PASSWORD_GOV: ${NP_DB_PASSWORD_GOV:?}
+      NP_DB_PASSWORD_FORUM: ${NP_DB_PASSWORD_FORUM:?}
+      NP_DB_PASSWORD_LEARN: ${NP_DB_PASSWORD_LEARN:?}
+      NP_DB_PASSWORD_WORKS: ${NP_DB_PASSWORD_WORKS:?}
+      NP_DB_PASSWORD_AUDIT_GROUND: ${NP_DB_PASSWORD_AUDIT_GROUND:?}
+      NP_DB_PASSWORD_INTEGRITY: ${NP_DB_PASSWORD_INTEGRITY:?}
+      NP_DB_PASSWORD_EMERGENCY: ${NP_DB_PASSWORD_EMERGENCY:?}
+      NP_DB_PASSWORD_DROPBOX: ${NP_DB_PASSWORD_DROPBOX:?}
+      NP_DB_PASSWORD_FILES: ${NP_DB_PASSWORD_FILES:?}
+      NP_DB_PASSWORD_VAULT: ${NP_DB_PASSWORD_VAULT:?}
+      NP_DB_PASSWORD_POLL: ${NP_DB_PASSWORD_POLL:?}
+      NP_DB_PASSWORD_PUB: ${NP_DB_PASSWORD_PUB:?}
+      NP_DB_PASSWORD_CHANNEL: ${NP_DB_PASSWORD_CHANNEL:?}
+      NP_DB_PASSWORD_INTEL: ${NP_DB_PASSWORD_INTEL:?}
+      NP_DB_PASSWORD_CRISIS: ${NP_DB_PASSWORD_CRISIS:?}
+      NP_DB_PASSWORD_BUSINESS: ${NP_DB_PASSWORD_BUSINESS:?}
+      NP_DB_PASSWORD_CRIME: ${NP_DB_PASSWORD_CRIME:?}
+      NP_DB_PASSWORD_JUDICIARY: ${NP_DB_PASSWORD_JUDICIARY:?}
+      FIELD_ENCRYPTION_KEYS: ${NP_FIELD_ENCRYPTION_KEYS:?}
+      FIELD_ENCRYPTION_ACTIVE_KEY: ${NP_FIELD_ENCRYPTION_ACTIVE_KEY:?}
+      CITIZEN_LOOKUP_KEY: ${NP_CITIZEN_LOOKUP_KEY:?}
+    depends_on: { db: { condition: service_healthy } }
+    networks: [internal]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+
+  api:
+    image: ${API_IMAGE:-nagrik-pulse/api:local}
+    pull_policy: never
+    container_name: pod-${POD_ID}-api
+    <<: *hardening
+    environment:
+      <<: *db-urls
+      NODE_ENV: ${NP_NODE_ENV:-production}
+      LOG_LEVEL: ${NP_LOG_LEVEL:-info}
+      PORT: "8080"
+      PUBLIC_ORIGIN: ${NP_PUBLIC_ORIGIN:?}
+      COOKIE_SECURE: ${NP_COOKIE_SECURE:-true}
+      TRUST_PROXY: "1"
+      RATE_LIMIT_PER_IP_PER_MIN: ${NP_RATE_LIMIT_PER_IP_PER_MIN:-600}
+      FIELD_ENCRYPTION_KEYS: ${NP_FIELD_ENCRYPTION_KEYS:?}
+      FIELD_ENCRYPTION_ACTIVE_KEY: ${NP_FIELD_ENCRYPTION_ACTIVE_KEY:?}
+      CITIZEN_LOOKUP_KEY: ${NP_CITIZEN_LOOKUP_KEY:?}
+      OTP_TTL_SECONDS: ${NP_OTP_TTL_SECONDS:-300}
+      OTP_MAX_ATTEMPTS: ${NP_OTP_MAX_ATTEMPTS:-5}
+      CITIZEN_SESSION_IDLE_MINUTES: ${NP_CITIZEN_SESSION_IDLE_MINUTES:-30}
+      CITIZEN_SESSION_ABSOLUTE_HOURS: ${NP_CITIZEN_SESSION_ABSOLUTE_HOURS:-72}
+      SMS_PROVIDER: ${NP_SMS_PROVIDER:?}
+      SMS_WEBHOOK_URL: ${NP_SMS_WEBHOOK_URL:-}
+      SMS_WEBHOOK_SECRET: ${NP_SMS_WEBHOOK_SECRET:-}
+      DEMO_OTP: ${NP_DEMO_OTP:-false}
+      MEDIA_DIR: /var/lib/nagrik-pulse/media
+      MEDIA_SCANNER: none
+      AI_ALLOWED_HOSTS: ${NP_AI_ALLOWED_HOSTS:-}
+      INTEG_ALLOWED_HOSTS: ${NP_INTEG_ALLOWED_HOSTS:-}
+      # --- Federation identity: what makes this container a specific pod ---
+      FEDERATION_POD_ID: ${POD_ID:?}
+      FEDERATION_ALLOWED_HOSTS: ${FEDERATION_ALLOWED_HOSTS:?}
+      FEDERATION_SIGNING_KEY_FILE: /run/secrets/federation_signing_key
+      FEDERATION_PQC_KEY_FILE: /run/secrets/federation_pqc_key
+      FEDERATION_HUB_POD_ID: ${FEDERATION_HUB_POD_ID:-}
+      FEDERATION_HUB_URL: ${FEDERATION_HUB_URL:-}
+    volumes: ["media-data:/var/lib/nagrik-pulse/media"]
+    ports: ["127.0.0.1:${HTTP_PORT:?}:8080"]
+    secrets: [federation_signing_key, federation_pqc_key]
+    depends_on: { migrate: { condition: service_completed_successfully } }
+    networks: [internal, federation]
+
+  worker:
+    image: ${API_IMAGE:-nagrik-pulse/api:local}
+    pull_policy: never
+    container_name: pod-${POD_ID}-worker
+    <<: *hardening
+    command: ["node", "dist/worker/main.js"]
+    environment:
+      <<: *db-urls
+      NODE_ENV: ${NP_NODE_ENV:-production}
+      LOG_LEVEL: ${NP_LOG_LEVEL:-info}
+      FIELD_ENCRYPTION_KEYS: ${NP_FIELD_ENCRYPTION_KEYS:?}
+      FIELD_ENCRYPTION_ACTIVE_KEY: ${NP_FIELD_ENCRYPTION_ACTIVE_KEY:?}
+      SMS_PROVIDER: ${NP_SMS_PROVIDER:?}
+      SMS_WEBHOOK_URL: ${NP_SMS_WEBHOOK_URL:-}
+      SMS_WEBHOOK_SECRET: ${NP_SMS_WEBHOOK_SECRET:-}
+      DEMO_OTP: ${NP_DEMO_OTP:-false}
+      INTEG_ALLOWED_HOSTS: ${NP_INTEG_ALLOWED_HOSTS:-}
+      FEDERATION_POD_ID: ${POD_ID:?}
+      FEDERATION_ALLOWED_HOSTS: ${FEDERATION_ALLOWED_HOSTS:?}
+      FEDERATION_SIGNING_KEY_FILE: /run/secrets/federation_signing_key
+      FEDERATION_PQC_KEY_FILE: /run/secrets/federation_pqc_key
+      FEDERATION_HUB_POD_ID: ${FEDERATION_HUB_POD_ID:-}
+      FEDERATION_HUB_URL: ${FEDERATION_HUB_URL:-}
+      AUDIT_SIGNING_KEY_FILE: /run/secrets/federation_signing_key
+    secrets: [federation_signing_key, federation_pqc_key]
+    depends_on: { migrate: { condition: service_completed_successfully } }
+    networks: [internal, federation]
+    healthcheck: { disable: true }
+
+secrets:
+  federation_signing_key:
+    file: ${FEDERATION_SIGNING_KEY_FILE:?}
+  federation_pqc_key:
+    file: ${FEDERATION_PQC_KEY_FILE:?}
+
+volumes:
+  db-data:
+  media-data:
+
+networks:
+  internal:
+  # Shared across every pod's compose project so pods can reach each other's
+  # api container by name (pod-<POD_ID>-api) -- this is the one network
+  # boundary zero-trust federation actually crosses, and FEDERATION_ALLOWED_HOSTS
+  # is the allowlist that still gates which of those hostnames a pod's
+  # outbound mover delivery is willing to call.
+  federation:
+    name: np_federation
+    external: true

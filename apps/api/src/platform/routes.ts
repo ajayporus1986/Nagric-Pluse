@@ -2,11 +2,12 @@
  * Lego registry HTTP API: jurisdiction tree, module states, capability map,
  * change requests with quorum, and the emergency kill switch.
  */
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { capabilityMap, featureAvailability, type TraceStep } from '@np/policy';
-import { ROLES, type ScopeLevel } from '@np/shared';
+import { ROLES, isAncestorOrSelf, type ScopeLevel } from '@np/shared';
 import type { FastifyRequest } from 'fastify';
-import { AppError } from '../core/errors.js';
+import { AppError, isAppError } from '../core/errors.js';
 import { query, withTx } from '../db/pools.js';
 import { writeAudit } from '../audit/outbox.js';
 import type { App, AppDeps } from '../http/app.js';
@@ -38,10 +39,18 @@ export function registerPlatformRoutes(app: App, deps: AppDeps): void {
     return r.rows[0].node_id;
   }
 
-  // ---- GET /roles (catalogue for the UI) ----------------------------------
-  app.get('/api/v1/roles', { config: { access: { kind: 'session' } } }, async () => ({
-    roles: ROLES.filter((r) => r.staff).map((r) => ({ code: r.code, realm: r.realm, nameEn: r.nameEn, nameHi: r.nameHi, sensitive: r.sensitive, levels: r.levels }))
-  }));
+  // ---- GET /roles (catalogue for the UI, including registered custom roles)
+  app.get('/api/v1/roles', { config: { access: { kind: 'session' } } }, async () => {
+    const custom = [...(policy.current().snapshot.customRoles?.values() ?? [])].map((r) => ({
+      code: r.code, realm: r.realm, nameEn: r.nameEn, nameHi: r.nameHi, sensitive: r.sensitive, levels: r.levels, custom: true
+    }));
+    return {
+      roles: [
+        ...ROLES.filter((r) => r.staff).map((r) => ({ code: r.code, realm: r.realm, nameEn: r.nameEn, nameHi: r.nameHi, sensitive: r.sensitive, levels: r.levels, custom: false })),
+        ...custom
+      ]
+    };
+  });
 
   // ---- GET /scopes/tree ---------------------------------------------------
   app.get(
@@ -117,6 +126,151 @@ export function registerPlatformRoutes(app: App, deps: AppDeps): void {
     }
   );
 
+  // ---- GET /public/lego-state (for live Citizen & Public Portal modular UI) ----
+  app.get(
+    '/api/v1/public/lego-state',
+    {
+      config: { access: { kind: 'public' } },
+      schema: { querystring: z.object({ nodeId: nodeId.optional() }).strict() }
+    },
+    async (req) => {
+      const st = policy.current();
+      const targetNode = req.query.nodeId ?? policy.rootId();
+      const path = policy.pathOf(targetNode);
+      const now = new Date();
+      const modules: Record<string, boolean> = {};
+      const features: Record<string, boolean> = {};
+      const detail: { id: string; name: { en: string; hi: string }; realm: string; invariant: boolean; enabled: boolean }[] = [];
+
+      for (const m of st.snapshot.modules.values()) {
+        let modEnabled = false;
+        for (const f of m.features) {
+          const avail = featureAvailability(st.snapshot, f.code, path, now);
+          features[f.code] = avail;
+          if (avail) modEnabled = true;
+        }
+        modules[m.id] = modEnabled;
+        detail.push({ id: m.id, name: m.name, realm: m.realm, invariant: m.invariant, enabled: modEnabled });
+      }
+      return { nodeId: targetNode, modules, features, detail };
+    }
+  );
+
+  // ---- POST /platform/lego/toggle (direct Super Admin enable/disable + hierarchy overrides) -----
+  app.post(
+    '/api/v1/platform/lego/toggle',
+    {
+      config: { access: { kind: 'feature', feature: 'platform.modules', action: 'update', node: (req) => (req.body as { nodeId: string }).nodeId } },
+      schema: {
+        body: z.object({
+          nodeId,
+          kind: z.enum(['MODULE_SETTING', 'FEATURE_SETTING', 'REALM_SETTING']),
+          key: z.string().min(2).max(96),
+          state: z.enum(['ENABLED', 'DISABLED', 'INHERIT']),
+          mandated: z.boolean().optional(),
+          overrideParent: z.boolean().optional(),
+          overrideReason: z.string().trim().max(500).optional(),
+          confirmDependencies: z.boolean().optional()
+        }).strict()
+      }
+    },
+    async (req) => {
+      const auth = authOf(req);
+      const st = policy.current();
+      const b = req.body;
+
+      // Explicit LEGO dependency guard: refuse disabling a required module without acknowledging dependents.
+      const dependents: string[] = [];
+      if (b.kind === 'MODULE_SETTING' && b.state === 'DISABLED') {
+        for (const m of st.snapshot.modules.values()) {
+          if (m.requires.includes(b.key)) {
+            const onHere = st.snapshot.moduleSettings.get(b.nodeId)?.get(m.id) !== 'DISABLED' && (m.defaultEnabled || st.snapshot.moduleSettings.get(b.nodeId)?.get(m.id) === 'ENABLED');
+            if (onHere) dependents.push(m.id);
+          }
+        }
+        if (dependents.length > 0 && !b.confirmDependencies) {
+          throw new AppError('NP-SIM-0003', { moduleId: b.key, dependents });
+        }
+      }
+
+      const payload =
+        b.kind === 'MODULE_SETTING'
+          ? { moduleId: b.key, state: b.state }
+          : b.kind === 'FEATURE_SETTING'
+            ? { featureCode: b.key, state: b.state }
+            : { realm: b.key, state: b.state };
+
+      await withTx(pools.platform, async (c) => {
+        await validateChange(c, st, b.kind, b.nodeId, payload);
+        await applyChange(
+          c,
+          { id: randomUUID(), kind: b.kind, node_id: b.nodeId, payload, proposed_by: auth.userId },
+          auth.userId,
+          req.ip
+        );
+        if (b.state !== 'INHERIT' && (b.kind === 'MODULE_SETTING' || b.kind === 'FEATURE_SETTING')) {
+          if (b.kind === 'MODULE_SETTING') {
+            await c.query(
+              `UPDATE platform.module_settings
+                  SET mandated = COALESCE($3, mandated),
+                      override_parent = COALESCE($4, override_parent),
+                      override_reason = COALESCE($5, override_reason),
+                      updated_by = $6,
+                      updated_at = now()
+                WHERE node_id = $1 AND module_id = $2`,
+              [b.nodeId, b.key, b.mandated ?? null, b.overrideParent ?? null, b.overrideReason ?? null, auth.userId]
+            );
+          } else {
+            await c.query(
+              `UPDATE platform.feature_settings
+                  SET mandated = COALESCE($3, mandated),
+                      override_parent = COALESCE($4, override_parent),
+                      override_reason = COALESCE($5, override_reason),
+                      updated_by = $6,
+                      updated_at = now()
+                WHERE node_id = $1 AND feature_code = $2`,
+              [b.nodeId, b.key, b.mandated ?? null, b.overrideParent ?? null, b.overrideReason ?? null, auth.userId]
+            );
+          }
+        }
+        await c.query(
+          `INSERT INTO platform.config_changes (node_id, config_scope, config_key, previous_value, new_value, reason, author_id, approver_id)
+           VALUES ($1, 'MODULE', $2, NULL, $3::jsonb, $4, $5, $5)`,
+          [
+            b.nodeId,
+            `${b.kind}:${b.key}`,
+            JSON.stringify({ state: b.state, mandated: Boolean(b.mandated), overrideParent: Boolean(b.overrideParent) }),
+            b.overrideReason ?? 'Direct Super Admin LEGO toggle',
+            auth.userId
+          ]
+        );
+        await writeAudit(c, 'platform', {
+          action: 'platform.lego.toggled',
+          actorId: auth.userId,
+          actorRoles: rolesOf(req),
+          featureCode: 'platform.modules',
+          scopePath: policy.pathOf(b.nodeId).join('.'),
+          targetType: b.kind.toLowerCase(),
+          targetId: b.key,
+          decision: req.decision?.decision ?? null,
+          ip: req.ip,
+          detail: { nodeId: b.nodeId, kind: b.kind, key: b.key, state: b.state, mandated: Boolean(b.mandated), overrideParent: Boolean(b.overrideParent) }
+        });
+      });
+
+      await policy.reload('lego_toggle');
+      return {
+        ok: true,
+        nodeId: b.nodeId,
+        kind: b.kind,
+        key: b.key,
+        state: b.state,
+        dependentsAffected: dependents,
+        conflicts: policy.conflicts(b.nodeId)
+      };
+    }
+  );
+
   // ---- GET /modules -------------------------------------------------------
   app.get(
     '/api/v1/modules',
@@ -130,7 +284,7 @@ export function registerPlatformRoutes(app: App, deps: AppDeps): void {
       const now = new Date();
       const explicitModule = new Map(st.rows.moduleSettings.filter((r) => r.nodeId === req.query.nodeId).map((r) => [r.moduleId, r.state]));
       const explicitFeature = new Map(st.rows.featureSettings.filter((r) => r.nodeId === req.query.nodeId).map((r) => [r.featureCode, r.state]));
-      const kills = st.rows.killSwitches.filter((k) => k.expiresAt > now && path.join('.').startsWith(k.path.join('.')));
+      const kills = st.rows.killSwitches.filter((k) => k.expiresAt > now && isAncestorOrSelf(k.path, path));
       return {
         nodeId: req.query.nodeId,
         realms: st.rows.realmSettings.filter((r) => r.nodeId === req.query.nodeId),
@@ -256,8 +410,12 @@ export function registerPlatformRoutes(app: App, deps: AppDeps): void {
         // Row lock serialises concurrent votes on the same request.
         const r = await c.query<{
           id: string; kind: ChangeKind; node_id: string; payload: Record<string, unknown>; status: string; required_approvals: number;
-          proposed_by: string; expires_at: Date;
-        }>('SELECT id, kind, node_id, payload, status, required_approvals, proposed_by, expires_at FROM platform.change_requests WHERE id = $1 FOR UPDATE', [req.params.id]);
+          quorum_kind: 'GOVERNOR' | 'CROSS_GROUP'; gov_decision_id: string | null; proposed_by: string; expires_at: Date;
+        }>(
+          `SELECT id, kind, node_id, payload, status, required_approvals, quorum_kind, gov_decision_id, proposed_by, expires_at
+             FROM platform.change_requests WHERE id = $1 FOR UPDATE`,
+          [req.params.id]
+        );
         const cr = r.rows[0];
         if (!cr) throw new AppError('NP-CR-0001', { id: req.params.id });
         if (cr.status !== 'PENDING') throw new AppError('NP-CR-0002', { status: cr.status });
@@ -271,11 +429,23 @@ export function registerPlatformRoutes(app: App, deps: AppDeps): void {
         let subject: string | null = null;
         let stillValid = true;
         let invalidCode: string | undefined;
+        await c.query('SAVEPOINT validate_vote');
         try {
           subject = (await validateChange(c, st, cr.kind, cr.node_id, cr.payload)).subjectUserId;
+          await c.query('RELEASE SAVEPOINT validate_vote');
         } catch (e) {
+          await c.query('ROLLBACK TO SAVEPOINT validate_vote');
+          if (!isAppError(e) || e.code === 'NP-CR-0004') throw e;
           stillValid = false;
-          invalidCode = (e as AppError).code;
+          invalidCode = e.code;
+        }
+        if (subject === null) {
+          if (cr.kind === 'ROLE_GRANT' || cr.kind === 'USER_ENABLE' || cr.kind === 'USER_DISABLE' || cr.kind === 'USER_RESET_CREDENTIALS') {
+            subject = typeof cr.payload.userId === 'string' ? cr.payload.userId : null;
+          } else if (cr.kind === 'ROLE_REVOKE' && typeof cr.payload.assignmentId === 'string') {
+            const ra = await c.query<{ user_id: string }>('SELECT user_id FROM iam.role_assignments WHERE id = $1', [cr.payload.assignmentId]);
+            subject = ra.rows[0]?.user_id ?? null;
+          }
         }
         if (subject === auth.userId) throw new AppError('NP-CR-0004', { kind: cr.kind });
 
@@ -298,6 +468,29 @@ export function registerPlatformRoutes(app: App, deps: AppDeps): void {
         const approvals = Number(count.rows[0]!.n);
         await audit('platform.change_request.approved', { approvals, required: cr.required_approvals });
         if (approvals < cr.required_approvals) return { status: 'PENDING', approvals, required: cr.required_approvals };
+
+        if (cr.quorum_kind === 'CROSS_GROUP') {
+          if (!cr.gov_decision_id) throw new AppError('NP-GOV-0003', {});
+          const gd = await c.query<{ council_id: string; outcome: string }>('SELECT council_id, outcome FROM gov.decisions WHERE id = $1', [cr.gov_decision_id]);
+          if (!gd.rows[0] || gd.rows[0].outcome !== 'PASSED') throw new AppError('NP-GOV-0003', {});
+          const seatGroups = await c.query<{ seat_group: string }>(
+            'SELECT DISTINCT seat_group FROM gov.seats WHERE council_id = $1 AND active',
+            [gd.rows[0].council_id]
+          );
+          const tallies = await c.query<{ seat_group: string; yes: string; no: string }>(
+            `SELECT seat_group,
+                    count(*) FILTER (WHERE NOT recused AND vote = 'APPROVE')::text AS yes,
+                    count(*) FILTER (WHERE NOT recused AND vote = 'REJECT')::text AS no
+               FROM gov.votes WHERE decision_id = $1 GROUP BY seat_group`,
+            [cr.gov_decision_id]
+          );
+          const map = new Map(tallies.rows.map((t) => [t.seat_group, { yes: Number(t.yes), no: Number(t.no) }]));
+          const allPassed = seatGroups.rowCount! > 0 && seatGroups.rows.every((g) => {
+            const tv = map.get(g.seat_group);
+            return Boolean(tv && tv.yes > tv.no);
+          });
+          if (!allPassed) throw new AppError('NP-GOV-0003', {});
+        }
 
         // Quorum reached: apply now, or reject with a specific code if it can no longer apply.
         if (!stillValid) {
@@ -339,7 +532,18 @@ export function registerPlatformRoutes(app: App, deps: AppDeps): void {
           [req.params.id, auth.userId]
         );
         if (!r.rowCount) throw new AppError('NP-CR-0002', { reason: 'not pending or not the proposer' });
-        await writeAudit(c, 'platform', { action: 'platform.change_request.withdrawn', actorId: auth.userId, actorRoles: rolesOf(req), targetType: 'change_request', targetId: req.params.id, ip: req.ip });
+        const scopePath = policy.current().nodes.get(r.rows[0]!.node_id)?.path.join('.') ?? null;
+        await writeAudit(c, 'platform', {
+          action: 'platform.change_request.withdrawn',
+          actorId: auth.userId,
+          actorRoles: rolesOf(req),
+          featureCode: 'platform.change_requests',
+          scopePath,
+          targetType: 'change_request',
+          targetId: req.params.id,
+          decision: req.decision?.decision ?? null,
+          ip: req.ip
+        });
         return { status: 'WITHDRAWN' };
       });
     }
@@ -430,4 +634,176 @@ export function registerPlatformRoutes(app: App, deps: AppDeps): void {
       return { ok: true };
     }
   );
+
+  // ---- POST /platform/simulate (remediated standalone + persisted policy simulator) ----------
+  app.post(
+    '/api/v1/platform/simulate',
+    {
+      config: { access: { kind: 'feature', feature: 'platform.modules', action: 'view', node: (req) => (req.body as { nodeId: string }).nodeId } },
+      schema: {
+        body: z.object({
+          nodeId,
+          kind: z.enum(['MODULE_SETTING', 'FEATURE_SETTING', 'REALM_SETTING', 'PERMISSION', 'KILL_SWITCH_RATIFY', 'SERVICE_SLA_SET', 'ROLE_GRANT', 'CUSTOM_ROLE_SET']),
+          payload: z.record(z.string(), z.unknown()),
+          title: z.string().trim().min(3).max(240).optional(),
+          objectives: z.string().trim().max(2000).optional(),
+          stakeholders: z.array(z.string().trim().min(1).max(120)).max(25).optional(),
+          financialImpactInr: z.number().min(0).max(1e12).optional(),
+          feasibilityScore: z.number().min(0).max(100).optional(),
+          riskLevel: z.enum(['LOW', 'MEDIUM', 'HIGH', 'CRITICAL']).optional(),
+          timelineDays: z.number().int().min(1).max(3650).optional(),
+          projectedOutcomes: z.record(z.string(), z.unknown()).optional(),
+          supportingMediaIds: z.array(z.string().uuid()).max(10).optional(),
+          save: z.boolean().optional()
+        }).strict()
+      }
+    },
+    async (req) => {
+      const auth = authOf(req);
+      const st = policy.current();
+      const b = req.body;
+      let ch: ReturnType<typeof validateChange> extends Promise<infer T> ? T : never;
+      let noChange = false;
+      try {
+        ch = await withTx(pools.platform, (c) => validateChange(c, st, b.kind, b.nodeId, b.payload));
+      } catch (e) {
+        // When exploring what-if scenarios on already-active settings, compute a baseline preview instead of crashing.
+        if (e instanceof AppError && e.code === 'NP-CR-0005') {
+          noChange = true;
+          ch = { kind: b.kind, nodeId: b.nodeId, payload: b.payload, targetKey: `${b.kind}:PREVIEW`, subjectUserId: null };
+        } else {
+          throw e;
+        }
+      }
+      const rawSubtree = policy.subtree(b.nodeId, IMPACT_NODE_CAP + 1);
+      const truncated = rawSubtree.length > IMPACT_NODE_CAP;
+      const subtree = rawSubtree.slice(0, IMPACT_NODE_CAP);
+      const impact = computeImpact(st, ch, subtree, truncated);
+      let simulationId: string | null = null;
+      await withTx(pools.platform, async (c) => {
+        if (b.save || b.title) {
+          const ins = await c.query<{ id: string }>(
+            `INSERT INTO platform.simulations
+               (node_id, title, cr_kind, payload, objectives, stakeholders, financial_impact_inr,
+                feasibility_score, risk_level, timeline_days, impact_summary, projected_outcomes, supporting_media_ids, created_by)
+             VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13,$14)
+             RETURNING id`,
+            [
+              b.nodeId,
+              b.title ?? `${b.kind} scenario at ${b.nodeId}`,
+              b.kind,
+              JSON.stringify(b.payload),
+              b.objectives ?? null,
+              b.stakeholders ?? [],
+              b.financialImpactInr ?? 0,
+              b.feasibilityScore ?? 75,
+              b.riskLevel ?? 'MEDIUM',
+              b.timelineDays ?? 30,
+              JSON.stringify(impact),
+              JSON.stringify(b.projectedOutcomes ?? { noChange, affectedSubtreeNodes: subtree.length }),
+              b.supportingMediaIds ?? [],
+              auth.userId
+            ]
+          );
+          simulationId = ins.rows[0]!.id;
+        }
+        await writeAudit(c, 'platform', {
+          action: 'platform.simulation.run',
+          actorId: auth.userId,
+          actorRoles: rolesOf(req),
+          featureCode: 'platform.modules',
+          scopePath: policy.pathOf(b.nodeId).join('.'),
+          targetType: 'simulation',
+          targetId: simulationId ?? b.kind,
+          decision: req.decision?.decision ?? null,
+          ip: req.ip,
+          detail: { kind: b.kind, saved: Boolean(simulationId), noChange, nodesChecked: subtree.length }
+        });
+      });
+      return { simulated: true, simulationId, noChange, nodeId: b.nodeId, kind: b.kind, impact };
+    }
+  );
+
+  // ---- GET /platform/custom-roles & /platform/pod-roots -------------------
+  app.get(
+    '/api/v1/platform/custom-roles',
+    {
+      config: { access: { kind: 'feature', feature: 'platform.modules', action: 'view', node: (req) => (req.query as { nodeId?: string }).nodeId ?? policy.rootId() } },
+      schema: { querystring: z.object({ nodeId: nodeId.optional() }).strict() }
+    },
+    async (req) => {
+      const targetLevel = req.query.nodeId ? policy.node(req.query.nodeId).level : null;
+      const r = await query<{ code: string; realm: string; name_en: string; name_hi: string; levels: string[]; sensitive: boolean; active: boolean }>(
+        pools.platform,
+        `SELECT code, realm, name_en, name_hi, levels, sensitive, active
+           FROM platform.custom_roles
+          WHERE ($1::text IS NULL OR $1 = ANY(levels))
+          ORDER BY code`,
+        [targetLevel]
+      );
+      return { roles: r.rows.map((x) => ({ code: x.code, realm: x.realm, nameEn: x.name_en, nameHi: x.name_hi, levels: x.levels, sensitive: x.sensitive, active: x.active })) };
+    }
+  );
+
+  app.get(
+    '/api/v1/platform/pod-roots',
+    {
+      config: { access: { kind: 'feature', feature: 'platform.scope', action: 'view', node: (req) => (req.query as { nodeId?: string }).nodeId ?? policy.rootId() } },
+      schema: { querystring: z.object({ nodeId: nodeId.optional() }).strict() }
+    },
+    async (req) => {
+      const targetNode = req.query.nodeId ?? policy.rootId();
+      const subtree = policy.subtree(targetNode, 5000);
+      const r = await query<{
+        pod_id: string; node_id: string; pod_tier: string; parent_pod_id: string | null;
+        display_name_en: string | null; display_name_hi: string | null;
+        status: string; endpoint_url: string | null; config_version: number; mandated_features: string[];
+      }>(
+        pools.platform,
+        `SELECT pod_id, node_id, pod_tier, parent_pod_id, display_name_en, display_name_hi, status, endpoint_url, config_version, mandated_features
+           FROM platform.pod_roots
+          WHERE node_id = ANY($1::text[])
+          ORDER BY pod_id`,
+        [subtree]
+      );
+      return {
+        podRoots: r.rows.map((p) => ({
+          podId: p.pod_id,
+          nodeId: p.node_id,
+          podTier: p.pod_tier,
+          parentPodId: p.parent_pod_id,
+          displayNameEn: p.display_name_en,
+          displayNameHi: p.display_name_hi,
+          status: p.status,
+          endpointUrl: p.endpoint_url,
+          configVersion: p.config_version,
+          mandatedFeatures: p.mandated_features
+        }))
+      };
+    }
+  );
+
+  // ---- GET /events/stream (F77 Live Server-Sent Events for console) --------
+  app.get('/api/v1/events/stream', { config: { access: { kind: 'session' } } }, async (req, reply) => {
+    reply.hijack();
+    const raw = reply.raw;
+    raw.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no'
+    });
+    const send = (ev: string, data: unknown) => {
+      if (!raw.writableEnded) raw.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+    send('ready', { podId: cfg.FEDERATION_POD_ID, at: new Date().toISOString() });
+    const unsub = policy.subscribe((table) => send('policy_changed', { table, at: new Date().toISOString() }));
+    const hb = setInterval(() => send('ping', { at: Date.now() }), 25_000);
+    hb.unref();
+    req.raw.on('close', () => {
+      unsub();
+      clearInterval(hb);
+      if (!raw.writableEnded) raw.end();
+    });
+  });
 }

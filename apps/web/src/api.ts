@@ -18,7 +18,9 @@ export class ApiError extends Error {
     message: string,
     readonly status: number,
     readonly requestId?: string,
-    readonly fields?: { path: string; message: string }[]
+    readonly fields?: { path: string; message: string }[],
+    readonly diagnosticId?: string,
+    readonly guidance?: string
   ) {
     super(message);
     this.name = 'ApiError';
@@ -48,7 +50,7 @@ export function setApiLocale(l: Locale): void {
 }
 
 /** Codes that mean "you are not signed in any more" (staff and citizen sessions). */
-const SESSION_CODES: ErrorCode[] = ['NP-AUTH-0001', 'NP-SESS-0001', 'NP-SESS-0002', 'NP-AUTH-0004', 'NP-CIT-0006', 'NP-CIT-0007'];
+const SESSION_CODES: ErrorCode[] = ['NP-AUTH-0001', 'NP-SESS-0001', 'NP-SESS-0002', 'NP-AUTH-0004', 'NP-CIT-0006', 'NP-CIT-0007', 'NP-CIT-0008'];
 
 /** Performs a JSON request; throws ApiError on any failure. */
 export async function api<T>(
@@ -87,10 +89,12 @@ export async function api<T>(
   }
   if (res.ok) return data as T;
 
-  // Error body: { error: { code, message, requestId, fields } }.
-  const err = (data as { error?: { code?: unknown; message?: string; requestId?: string; fields?: { path: string; message: string }[] } })?.error;
+  // Error body: { error: { code, message, requestId, diagnosticId, guidance, fields } }.
+  const err = (data as { error?: { code?: unknown; message?: string; requestId?: string; diagnosticId?: string; guidance?: string; fields?: { path: string; message: string }[] } })?.error;
   const code: ErrorCode = isErrorCode(err?.code) ? err.code : 'NP-INT-0001';
-  const apiErr = new ApiError(code, err?.message ?? ERRORS[code][locale], res.status, err?.requestId ?? res.headers.get('x-request-id') ?? undefined, err?.fields);
+  const reqId = err?.requestId ?? res.headers.get('x-request-id') ?? undefined;
+  const diagId = err?.diagnosticId ?? (reqId ? `DIAG-${reqId}` : undefined);
+  const apiErr = new ApiError(code, err?.message ?? ERRORS[code][locale], res.status, reqId, err?.fields, diagId, err?.guidance);
   if (SESSION_CODES.includes(code)) onSessionLost();
   // Server-side faults (5xx) are reported with the request id so logs can be correlated.
   if (res.status >= 500) reportClientError('error', code, `${method} ${path} failed with ${res.status}`, apiErr.requestId);
@@ -108,7 +112,10 @@ export const put = <T>(path: string, body?: unknown, locale?: Locale) => api<T>(
  * Uploads one file as evidence or closure proof (F07): declare, then send the
  * bytes. Returns the media id once the server has checked and stored it.
  */
-export async function uploadMedia(file: File, opts: { purpose?: 'EVIDENCE' | 'CLOSURE_PROOF'; anonymous?: boolean; location?: { lat: number; lng: number } } = {}): Promise<{ id: string; uploadToken?: string }> {
+export async function uploadMedia(
+  file: File,
+  opts: { purpose?: 'EVIDENCE' | 'CLOSURE_PROOF' | 'GROUND_AUDIT' | 'OFFICIAL_TIP'; anonymous?: boolean; location?: { lat: number; lng: number } } = {}
+): Promise<{ id: string; uploadToken?: string }> {
   const d = await post<{ id: string; uploadUrl: string; uploadToken?: string }>('/api/v1/media/uploads', {
     mime: file.type, size: file.size, purpose: opts.purpose ?? 'EVIDENCE', anonymous: opts.anonymous ?? false, ...(opts.location ? { location: opts.location } : {})
   });

@@ -1,0 +1,19 @@
+{
+  "$comment": "The 14-pod federation registry: 10 district pods, 2 state pods, 1 UT pod, 1 national pod. Each podId matches FEDERATION_POD_ID / platform.scope_nodes conventions already used elsewhere in the codebase (apps/api/src/core/config.ts, districts/). httpPort/dbPort are host-side ports for docker/compose.pod.yaml -- unique per pod so all 14 CAN run on one Docker host at once, though a sandbox proof run only brings a few up live (see ops/README.md).",
+  "pods": [
+    { "podId": "UP-144", "tier": "district", "name": "Gautam Buddha Nagar (UP)", "rootNodeId": "UP-144", "parentPodId": "ST-UP", "httpPort": 18101, "dbPort": 15101 },
+    { "podId": "UP-104", "tier": "district", "name": "Lucknow (UP)", "rootNodeId": "UP-104", "parentPodId": "ST-UP", "httpPort": 18102, "dbPort": 15102 },
+    { "podId": "MH-519", "tier": "district", "name": "Mumbai Suburban (MH)", "rootNodeId": "MH-519", "parentPodId": "ST-MH", "httpPort": 18103, "dbPort": 15103 },
+    { "podId": "MH-522", "tier": "district", "name": "Pune (MH)", "rootNodeId": "MH-522", "parentPodId": "ST-MH", "httpPort": 18104, "dbPort": 15104 },
+    { "podId": "KA-528", "tier": "district", "name": "Bengaluru Urban (KA)", "rootNodeId": "KA-528", "parentPodId": "ST-MH", "httpPort": 18105, "dbPort": 15105 },
+    { "podId": "TN-603", "tier": "district", "name": "Chennai (TN)", "rootNodeId": "TN-603", "parentPodId": "ST-MH", "httpPort": 18106, "dbPort": 15106 },
+    { "podId": "WB-336", "tier": "district", "name": "Kolkata (WB)", "rootNodeId": "WB-336", "parentPodId": "ST-UP", "httpPort": 18107, "dbPort": 15107 },
+    { "podId": "GJ-472", "tier": "district", "name": "Ahmedabad (GJ)", "rootNodeId": "GJ-472", "parentPodId": "ST-MH", "httpPort": 18108, "dbPort": 15108 },
+    { "podId": "RJ-087", "tier": "district", "name": "Jaipur (RJ)", "rootNodeId": "RJ-087", "parentPodId": "ST-UP", "httpPort": 18109, "dbPort": 15109 },
+    { "podId": "BR-221", "tier": "district", "name": "Patna (BR)", "rootNodeId": "BR-221", "parentPodId": "ST-UP", "httpPort": 18110, "dbPort": 15110 },
+    { "podId": "ST-UP", "tier": "state", "name": "Uttar Pradesh (state hub)", "rootNodeId": "ST_UP", "parentPodId": "IN-NATIONAL", "httpPort": 18201, "dbPort": 15201 },
+    { "podId": "ST-MH", "tier": "state", "name": "Maharashtra (state hub)", "rootNodeId": "ST_MH", "parentPodId": "IN-NATIONAL", "httpPort": 18202, "dbPort": 15202 },
+    { "podId": "UT-DL", "tier": "ut", "name": "Delhi NCT (UT hub)", "rootNodeId": "UT_DL", "parentPodId": "IN-NATIONAL", "httpPort": 18301, "dbPort": 15301 },
+    { "podId": "IN-NATIONAL", "tier": "national", "name": "National hub", "rootNodeId": "IN", "parentPodId": null, "httpPort": 18401, "dbPort": 15401 }
+  ]
+}

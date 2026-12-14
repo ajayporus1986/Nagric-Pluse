@@ -9,6 +9,7 @@ import { loadConfig, describeConfig } from './core/config.js';
 import { createLogger } from './core/logger.js';
 import { isAppError } from './core/errors.js';
 import { closePools, createPools } from './db/pools.js';
+import { DEMO_CITIZENS, demoIdentityLines } from './citizen/demo-otp.js';
 import { ConsoleOtpSender, WebhookOtpSender, type OtpSender } from './citizen/otp-sender.js';
 import { buildApp } from './http/app.js';
 import { ALL_MANIFESTS } from './modules/manifests.js';
@@ -33,6 +34,15 @@ async function main(): Promise<void> {
   const cfg = loadConfig();
   const log = createLogger('api', cfg.LOG_LEVEL);
   log.info({ config: describeConfig(cfg) }, 'starting');
+
+  // Say so loudly: fixed, documented OTP codes are live for the demo numbers. Only
+  // ever possible outside production — core/config.ts refuses to boot with it set.
+  if (cfg.DEMO_OTP) {
+    log.warn(
+      { demoIdentities: DEMO_CITIZENS.map((d) => ({ mobile: d.mobile, otp: d.otp, state: d.state })) },
+      `[dev-only] fixed demo OTP codes are ACTIVE for ${DEMO_CITIZENS.length} demo numbers:\n${demoIdentityLines().join('\n')}`
+    );
+  }
 
   const ring = buildKeyRing(cfg.FIELD_ENCRYPTION_KEYS, cfg.FIELD_ENCRYPTION_ACTIVE_KEY);
   const pools = createPools(cfg, log);

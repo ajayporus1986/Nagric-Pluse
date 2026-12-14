@@ -13,12 +13,14 @@
 export type ScrubKind = 'AADHAAR' | 'PHONE' | 'PAN' | 'EMAIL';
 
 const RULES: ReadonlyArray<{ kind: ScrubKind; re: RegExp }> = [
-  // Aadhaar: 12 digits, first 2–9, optionally grouped 4-4-4. Before PHONE so a
+  // Mobile with explicit country/trunk prefix first so +91 / 9198... never triggers the 12-digit Aadhaar rule.
+  { kind: 'PHONE', re: /(?<![\d])(?:\+?91[\s-]?|0)[6-9](?:[\s-]?\d){9}(?![\d])/g },
+  // Aadhaar: 12 digits, first 2–9, optionally grouped 4-4-4. Before bare 10-digit PHONE so a
   // 12-digit run is never half-matched as a mobile number.
   { kind: 'AADHAAR', re: /(?<![\d])[2-9]\d{3}[\s-]?\d{4}[\s-]?\d{4}(?![\d])/g },
-  // Mobile: optional +91 / 91 / 0 prefix, then 10 digits starting 6–9, allowing one space or dash after the 5th digit.
-  { kind: 'PHONE', re: /(?<![\d])(?:\+?91[\s-]?|0)?[6-9]\d{4}[\s-]?\d{5}(?![\d])/g },
-  { kind: 'PAN', re: /\b[A-Z]{5}\d{4}[A-Z]\b/g },
+  // Bare 10-digit Indian mobile number, allowing optional single space or dash groupings.
+  { kind: 'PHONE', re: /(?<![\d])[6-9](?:[\s-]?\d){9}(?![\d])/g },
+  { kind: 'PAN', re: /\b[A-Za-z]{5}\d{4}[A-Za-z]\b/g },
   { kind: 'EMAIL', re: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g }
 ];
 

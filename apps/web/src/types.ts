@@ -5,7 +5,7 @@ export interface SessionInfo {
   user: { id: string; username: string; displayName: string; locale: 'hi' | 'en' };
   next: 'CHANGE_PASSWORD' | 'MFA_ENROLL' | 'MFA_VERIFY' | 'READY';
   csrfToken: string;
-  assignments: { role: string; nodeId: string; nodeNameEn: string; nodeNameHi: string; level?: string }[];
+  assignments: { role: string; nodeId: string; nodeNameEn: string; nodeNameHi: string; level?: string; actingFor?: string }[];
 }
 
 export interface TreeNode {

@@ -26,16 +26,30 @@ import type { App, AppDeps } from '../http/app.js';
 import { resolveActor, staffMay } from '../http/actor.js';
 import { bucketKey } from '../iam/rate-limit.js';
 import { safeEqual, sha256 } from '../security/crypto.js';
-import { MEDIA_MIMES, contentMatches, distanceMetres, hasEicar, jpegGps, stripMetadata, type MediaMime } from './content.js';
+import { MEDIA_MIMES, STRIPPABLE_MIMES, contentMatches, distanceMetres, hasEicar, jpegGps, stripMetadata, type MediaMime } from './content.js';
 import { ClamdScanner, NoScanner, type Scanner } from './scanner.js';
 import { MediaStore } from './store.js';
 
 const uuidParam = z.object({ id: z.string().uuid() }).strict();
-const ANON_MIMES: MediaMime[] = ['image/jpeg', 'image/png'];
+const ANON_EVIDENCE_MIMES: MediaMime[] = ['image/jpeg', 'image/png'];
+/**
+ * What an anonymous ground-audit or official-tip uploader may send.
+ *
+ * This used to include application/pdf, video/mp4 and video/webm, for which
+ * `stripMetadata` returns the bytes unchanged with `stripped: false` — so an
+ * MP4 shot on a phone reached the staff reviewing an anonymous corruption tip
+ * with its GPS track and device identifiers intact, and nothing refused or
+ * even warned. WebP is kept because `stripWebp` now really does clean it; the
+ * other three are not, because this module cannot clean them (see
+ * STRIPPABLE_MIMES in content.ts for why MP4 in particular is not safe to edit
+ * by removing atoms).
+ */
+const ANON_GROUND_OR_TIP_MIMES: MediaMime[] = ['image/jpeg', 'image/png', 'image/webp'];
 
 type Row = {
   id: string; owner_kind: 'CITIZEN' | 'ANONYMOUS' | 'STAFF'; owner_id: string | null; upload_token_hash: Buffer | null; purpose: string;
   mime: MediaMime; declared_size: number; size: number | null; status: string; key_enc: string | null; grievance_id: string | null; node_id: string | null;
+  metadata_stripped: boolean | null;
 };
 
 export function registerMediaRoutes(app: App, deps: AppDeps): void {
@@ -45,7 +59,7 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
   const linkKey = Buffer.from(hkdfSync('sha256', ring.keys.get(ring.active)!, Buffer.alloc(0), 'np.media.link.v1', 32));
   const MB = 1024 * 1024;
   const capOf = (m: MediaMime): number =>
-    (m.startsWith('image/') ? cfg.MEDIA_MAX_IMAGE_MB : m === 'application/pdf' ? cfg.MEDIA_MAX_DOCUMENT_MB : m === 'video/mp4' ? cfg.MEDIA_MAX_VIDEO_MB : cfg.MEDIA_MAX_AUDIO_MB) * MB;
+    (m.startsWith('image/') ? cfg.MEDIA_MAX_IMAGE_MB : m === 'application/pdf' ? cfg.MEDIA_MAX_DOCUMENT_MB : m.startsWith('video/') ? cfg.MEDIA_MAX_VIDEO_MB : cfg.MEDIA_MAX_AUDIO_MB) * MB;
   const maxCap = Math.max(...MEDIA_MIMES.map(capOf));
   const sign = (id: string, exp: number) => createHmac('sha256', linkKey).update(`${id}|${exp}`).digest('base64url');
 
@@ -55,7 +69,7 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
   async function load(id: string): Promise<Row> {
     const r = await query<Row>(
       pools.media,
-      'SELECT id, owner_kind, owner_id, upload_token_hash, purpose, mime, declared_size, size, status, key_enc, grievance_id, node_id FROM media.objects WHERE id = $1',
+      'SELECT id, owner_kind, owner_id, upload_token_hash, purpose, mime, declared_size, size, status, key_enc, grievance_id, node_id, metadata_stripped FROM media.objects WHERE id = $1',
       [id]
     );
     if (!r.rows[0]) throw new AppError('NP-MEDIA-0001', { id });
@@ -78,7 +92,7 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
       schema: {
         body: z.object({
           mime: z.string().max(100), size: z.number().int().min(1),
-          purpose: z.enum(['EVIDENCE', 'CLOSURE_PROOF']).default('EVIDENCE'),
+          purpose: z.enum(['EVIDENCE', 'CLOSURE_PROOF', 'GROUND_AUDIT', 'OFFICIAL_TIP']).default('EVIDENCE'),
           anonymous: z.boolean().default(false),
           // F34: where a closure proof was taken, as reported by the officer's device (EXIF GPS, if present, takes precedence).
           location: z.object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180) }).strict().optional()
@@ -99,7 +113,13 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
       if (actor.kind === 'STAFF') { ownerKind = 'STAFF'; ownerId = actor.auth.userId; }
       else if (actor.kind === 'CITIZEN' && !b.anonymous) { ownerKind = 'CITIZEN'; ownerId = actor.citizen.citizenId; }
       else {
-        if (!ANON_MIMES.includes(mime)) throw new AppError('NP-MEDIA-0009', {});
+        const allowed = b.purpose === 'GROUND_AUDIT' || b.purpose === 'OFFICIAL_TIP' ? ANON_GROUND_OR_TIP_MIMES : ANON_EVIDENCE_MIMES;
+        if (!allowed.includes(mime)) {
+          // A type we cannot clean gets the specific refusal, which tells the
+          // uploader what to send instead; a type we can clean but which is not
+          // allowed for this purpose keeps the existing code.
+          throw new AppError(STRIPPABLE_MIMES.includes(mime) ? 'NP-MEDIA-0009' : 'NP-SEC-0005', { mime, purpose: b.purpose });
+        }
         ownerKind = 'ANONYMOUS';
         token = randomBytes(32).toString('base64url');
       }
@@ -132,7 +152,7 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
       if (!Buffer.isBuffer(body) || req.headers['content-type']?.split(';')[0]?.trim() !== o.mime) throw new AppError('NP-MEDIA-0002', { contentType: req.headers['content-type'] });
       if (body.length > capOf(o.mime)) throw new AppError('NP-MEDIA-0003', { size: body.length });
 
-      const reject = async (status: 'REJECTED' | 'INFECTED', result: string, scannerName: string, signature: string | null, code: 'NP-MEDIA-0004' | 'NP-MEDIA-0005') => {
+      const reject = async (status: 'REJECTED' | 'INFECTED', result: string, scannerName: string, signature: string | null, code: 'NP-MEDIA-0004' | 'NP-MEDIA-0005' | 'NP-SEC-0005') => {
         await withTx(pools.media, async (c) => {
           await c.query('INSERT INTO media.scans (object_id, scanner, result, signature) VALUES ($1,$2,$3,$4)', [o.id, scannerName, result, signature]);
           await c.query('UPDATE media.objects SET status = $2, reject_reason = $3, uploaded_at = now() WHERE id = $1', [o.id, status, result]);
@@ -156,20 +176,33 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
       const clean = stripMetadata(o.mime, body);
       if (!clean) await reject('REJECTED', 'TYPE_MISMATCH', 'builtin', null, 'NP-MEDIA-0004');
       const { bytes, stripped } = clean!;
+      // Defence in depth, and the invariant that stops this coming back if the
+      // allowed list above is ever widened again: bytes we could not clean are
+      // never accepted from an anonymous uploader.
+      if (o.owner_kind === 'ANONYMOUS' && !stripped) {
+        await reject('REJECTED', 'METADATA_NOT_STRIPPABLE', 'builtin', null, 'NP-SEC-0005');
+      }
       const digest = createHash('sha256').update(bytes).digest();
       const keyEnc = await store.put(o.id, bytes);
-      await withTx(pools.media, async (c) => {
-        await c.query('INSERT INTO media.scans (object_id, scanner, result) VALUES ($1,$2,$3)', [o.id, scan.scanner, scan.result]);
-        await c.query(
-          `UPDATE media.objects SET status = 'READY', size = $2, sha256 = $3, key_enc = $4, metadata_stripped = $5, uploaded_at = now(), ready_at = now() WHERE id = $1`,
-          [o.id, bytes.length, digest, keyEnc, stripped]
-        );
-        if (gps) await c.query(`UPDATE media.objects SET capture_lat = $2, capture_lng = $3, capture_source = 'EXIF' WHERE id = $1`, [o.id, gps.lat, gps.lng]);
-        await writeAudit(c, 'media', {
-          action: 'media.ready', actorId: o.owner_id, targetType: 'media', targetId: o.id, ip: o.owner_kind === 'ANONYMOUS' ? null : req.ip,
-          detail: { mime: o.mime, size: bytes.length, scanner: scan.scanner, scan: scan.result, metadataStripped: stripped }
+      try {
+        await withTx(pools.media, async (c) => {
+          const cur = await c.query<{ status: string }>('SELECT status FROM media.objects WHERE id = $1 FOR UPDATE', [o.id]);
+          if (!cur.rows[0] || cur.rows[0].status !== 'PENDING') throw new AppError('NP-MEDIA-0007', { status: cur.rows[0]?.status ?? 'UNKNOWN' });
+          await c.query('INSERT INTO media.scans (object_id, scanner, result) VALUES ($1,$2,$3)', [o.id, scan.scanner, scan.result]);
+          await c.query(
+            `UPDATE media.objects SET status = 'READY', size = $2, sha256 = $3, key_enc = $4, metadata_stripped = $5, uploaded_at = now(), ready_at = now() WHERE id = $1`,
+            [o.id, bytes.length, digest, keyEnc, stripped]
+          );
+          if (gps) await c.query(`UPDATE media.objects SET capture_lat = $2, capture_lng = $3, capture_source = 'EXIF' WHERE id = $1`, [o.id, gps.lat, gps.lng]);
+          await writeAudit(c, 'media', {
+            action: 'media.ready', actorId: o.owner_id, targetType: 'media', targetId: o.id, ip: o.owner_kind === 'ANONYMOUS' ? null : req.ip,
+            detail: { mime: o.mime, size: bytes.length, scanner: scan.scanner, scan: scan.result, metadataStripped: stripped }
+          });
         });
-      });
+      } catch (e) {
+        await store.remove(o.id).catch(() => undefined);
+        throw e;
+      }
       return { id: o.id, status: 'READY', size: bytes.length, sha256: digest.toString('hex'), metadataStripped: stripped };
     }
   );
@@ -201,7 +234,8 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
       await withTx(pools.media, async (c) => {
         const n = await c.query<{ n: number }>("SELECT count(*)::int AS n FROM media.objects WHERE grievance_id = $1 AND status = 'READY'", [gr.id]);
         if (n.rows[0]!.n >= cfg.MEDIA_MAX_PER_GRIEVANCE) throw new AppError('NP-MEDIA-0011', {});
-        await c.query('UPDATE media.objects SET grievance_id = $2, node_id = $3, linked_at = now() WHERE id = $1 AND grievance_id IS NULL', [o.id, gr.id, gr.node_id]);
+        const upd = await c.query('UPDATE media.objects SET grievance_id = $2, node_id = $3, linked_at = now() WHERE id = $1 AND grievance_id IS NULL', [o.id, gr.id, gr.node_id]);
+        if (!upd.rowCount) throw new AppError('NP-MEDIA-0007', { status: 'ALREADY_LINKED' });
         if (o.purpose === 'CLOSURE_PROOF') {
           // F34: distance from the complaint; flagged off-site beyond the service radius, or when either location is missing.
           const geo = await c.query<{ glat: string | null; glng: string | null; clat: string | null; clng: string | null; radius: number | null }>(
@@ -248,7 +282,14 @@ export function registerMediaRoutes(app: App, deps: AppDeps): void {
           writeAudit(c, 'media', { action: 'media.viewed', actorId: actor.auth.userId, featureCode: 'intake.grievances', scopePath: policy.pathOf(o.node_id!).join('.'), targetType: 'media', targetId: o.id, ip: req.ip })
         );
       }
-      return { url: `/api/v1/media/${o.id}/content?exp=${exp}&sig=${sign(o.id, exp)}`, expiresAt: new Date(exp * 1000).toISOString(), mime: o.mime, size: o.size };
+      return {
+        url: `/api/v1/media/${o.id}/content?exp=${exp}&sig=${sign(o.id, exp)}`,
+        expiresAt: new Date(exp * 1000).toISOString(), mime: o.mime, size: o.size,
+        // Nothing used to tell a reviewer that a file still carried its
+        // original metadata. For a staff or citizen upload this is allowed, but
+        // the person opening it should know.
+        metadataStripped: o.metadata_stripped
+      };
     }
   );
 

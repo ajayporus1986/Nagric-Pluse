@@ -47,14 +47,42 @@ const officeCreateBody = z
     departmentHi: localizedName(200),
     addressEn: z.string().trim().max(500).optional(),
     addressHi: z.string().trim().max(500).optional(),
-    phone
+    phone,
+    officeCode: z.string().trim().max(60).optional(),
+    officeType: z.string().trim().max(80).default('ADMINISTRATIVE'),
+    entityId: z.string().uuid().optional(),
+    departmentCode: z.string().trim().max(60).optional(),
+    ministryName: z.string().trim().max(200).optional(),
+    country: z.string().trim().max(80).default('India'),
+    stateUt: z.string().trim().max(120).optional(),
+    division: z.string().trim().max(120).optional(),
+    district: z.string().trim().max(120).optional(),
+    city: z.string().trim().max(120).optional(),
+    municipality: z.string().trim().max(160).optional(),
+    blockName: z.string().trim().max(120).optional(),
+    village: z.string().trim().max(120).optional(),
+    pinCode: z.string().regex(/^[1-9][0-9]{5}$/).optional(),
+    latitude: z.number().min(-90).max(90).optional(),
+    longitude: z.number().min(-180).max(180).optional(),
+    officialEmail: z.string().email().max(200).optional(),
+    parentOfficeId: z.string().uuid().nullable().optional(),
+    headDesignation: z.string().trim().max(160).optional(),
+    operationalStatus: z.enum(['ACTIVE', 'INACTIVE', 'SUSPENDED', 'MERGED', 'ARCHIVED']).default('ACTIVE')
   })
   .strict();
-const officeUpdateBody = officeCreateBody.omit({ nodeId: true }).partial().extend({ active: z.boolean().optional() }).strict();
+const officeUpdateBody = officeCreateBody.omit({ nodeId: true }).partial().strict();
 
 const postCreateBody = z.object({ officeId: z.string().uuid(), titleEn: localizedName(200), titleHi: localizedName(200) }).strict();
-const postUpdateBody = z.object({ titleEn: localizedName(200).optional(), titleHi: localizedName(200).optional(), active: z.boolean().optional() }).strict();
+const postUpdateBody = z.object({ titleEn: localizedName(200).optional(), titleHi: localizedName(200).optional() }).strict();
 const holderAssignBody = z.object({ userId: z.string().uuid(), assignedFrom: z.string().date().optional() }).strict();
+
+/**
+ * What `registry.services.source_act_en/_hi` say when nobody has confirmed the
+ * notifying Act. 0055_demo_provenance.sql dropped the column DEFAULT that used
+ * to assert a UP state Act for every service, so this is the honest stand-in.
+ * Exported so the seeders and tests use the same wording.
+ */
+export const UNVERIFIED_ACT = { en: 'Statutory source not verified', hi: 'वैधानिक स्रोत असत्यापित' } as const;
 
 const serviceCreateBody = z
   .object({
@@ -70,6 +98,15 @@ const serviceCreateBody = z
     secondAppellateAuthorityHi: z.string().trim().max(300).optional(),
     slaDays: z.number().int().min(1).max(365),
     isNotified: z.boolean().optional(),
+    // The Act that actually notifies this service at this node. Optional, because
+    // the honest answer is usually "not yet confirmed": 0055_demo_provenance.sql
+    // removed the column DEFAULT that previously stamped every service with a UP
+    // state Act, so an unanswered field now records "not verified" rather than a
+    // statutory claim. intake/phase5c.ts cites the Act in a citizen's outgoing
+    // letter only when sourceActVerified is set, so both must be supplied together.
+    sourceActEn: z.string().trim().min(2).max(300).optional(),
+    sourceActHi: z.string().trim().min(2).max(300).optional(),
+    sourceActVerified: z.boolean().optional(),
     // Optional link into the org directory (Phase 1.5): lets a service point
     // at a real department/authority entity instead of only free-text
     // departmentEn/Hi. Nullable and optional so existing districts that
@@ -78,7 +115,7 @@ const serviceCreateBody = z
   })
   .strict();
 // Everything a direct edit may touch, except sla_days (see module comment).
-const serviceUpdateBody = serviceCreateBody.omit({ nodeId: true, code: true, slaDays: true }).partial().extend({ active: z.boolean().optional() }).strict();
+const serviceUpdateBody = serviceCreateBody.omit({ nodeId: true, code: true, slaDays: true }).partial().strict();
 
 export function registerRegistryRoutes(app: App, deps: AppDeps): void {
   const { pools, policy } = deps;
@@ -119,29 +156,65 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
     return r.rows[0].node_id;
   }
 
+  // ===== Verified India Post PIN Code Lookup ===============================
+  app.get(
+    '/api/v1/registry/pin-lookup/:pin',
+    {
+      config: { access: { kind: 'public' } },
+      schema: { params: z.object({ pin: z.string().regex(/^[1-9][0-9]{5}$/) }).strict() }
+    },
+    async (req) => {
+      const r = await query<Record<string, unknown>>(
+        pools.registry,
+        `SELECT pin_code AS "pinCode", post_office AS "postOffice", block_name AS "blockName",
+                city, municipality, district, division, state_ut AS "stateUt", country,
+                latitude::text, longitude::text, verified_source AS "verifiedSource"
+           FROM registry.pin_codes WHERE pin_code = $1`,
+        [req.params.pin]
+      );
+      if (!r.rows[0]) throw new AppError('NP-BIZ-0003', { pin: req.params.pin });
+      const row = r.rows[0];
+      return {
+        ...row,
+        latitude: row.latitude ? Number(row.latitude) : null,
+        longitude: row.longitude ? Number(row.longitude) : null
+      };
+    }
+  );
+
   // ===== Offices ============================================================
 
   app.get(
     '/api/v1/registry/offices',
     {
       config: { access: { kind: 'feature', feature: 'registry.offices', action: 'view', node: (req) => (req.query as { nodeId: string }).nodeId } },
-      schema: { querystring: z.object({ nodeId: nodeIdField }).strict() }
+      schema: { querystring: z.object({ nodeId: nodeIdField, q: z.string().trim().max(120).optional() }).strict() }
     },
     async (req) => {
       const subtree = policy.subtree(req.query.nodeId, 5000);
-      const { rows } = await query<{
-        id: string; node_id: string; name_en: string; name_hi: string; department_en: string; department_hi: string;
-        address_en: string | null; address_hi: string | null; phone: string | null; active: boolean;
-      }>(
+      const { rows } = await query<Record<string, unknown>>(
         pools.registry,
-        `SELECT id, node_id, name_en, name_hi, department_en, department_hi, address_en, address_hi, phone, active
-           FROM registry.offices WHERE node_id = ANY($1::text[]) AND active ORDER BY name_en LIMIT 2000`,
-        [subtree]
+        `SELECT id, node_id, name_en, name_hi, department_en, department_hi, address_en, address_hi, phone, active,
+                office_code, office_type, entity_id, department_code, ministry_name, country, state_ut, division,
+                district, city, municipality, block_name, village, pin_code, latitude::text, longitude::text,
+                official_email, parent_office_id, head_designation, operational_status
+           FROM registry.offices
+          WHERE node_id = ANY($1::text[]) AND active
+            AND ($2::text IS NULL OR name_en ILIKE '%' || $2 || '%' OR department_en ILIKE '%' || $2 || '%' OR COALESCE(pin_code,'') ILIKE '%' || $2 || '%' OR COALESCE(district,'') ILIKE '%' || $2 || '%')
+          ORDER BY name_en LIMIT 2000`,
+        [subtree, req.query.q ?? null]
       );
       return {
         offices: rows.map((r) => ({
           id: r.id, nodeId: r.node_id, nameEn: r.name_en, nameHi: r.name_hi, departmentEn: r.department_en, departmentHi: r.department_hi,
-          addressEn: r.address_en, addressHi: r.address_hi, phone: r.phone, active: r.active
+          addressEn: r.address_en, addressHi: r.address_hi, phone: r.phone, active: r.active,
+          officeCode: r.office_code ?? null, officeType: r.office_type ?? 'ADMINISTRATIVE', entityId: r.entity_id ?? null,
+          departmentCode: r.department_code ?? null, ministryName: r.ministry_name ?? null, country: r.country ?? 'India',
+          stateUt: r.state_ut ?? null, division: r.division ?? null, district: r.district ?? null, city: r.city ?? null,
+          municipality: r.municipality ?? null, blockName: r.block_name ?? null, village: r.village ?? null,
+          pinCode: r.pin_code ?? null, latitude: r.latitude ? Number(r.latitude) : null, longitude: r.longitude ? Number(r.longitude) : null,
+          officialEmail: r.official_email ?? null, parentOfficeId: r.parent_office_id ?? null,
+          headDesignation: r.head_designation ?? null, operationalStatus: r.operational_status ?? 'ACTIVE'
         }))
       };
     }
@@ -154,15 +227,35 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
       const auth = authOf(req);
       const b = req.body;
       const id = await withTx(pools.registry, async (c) => {
+        // Optional auto-enrichment from verified India Post PIN table if location fields omitted
+        let pinMeta: Record<string, string | null> | null = null;
+        if (b.pinCode) {
+          const pr = await c.query<Record<string, string | null>>(
+            'SELECT district, division, state_ut, city, municipality, block_name FROM registry.pin_codes WHERE pin_code = $1',
+            [b.pinCode]
+          );
+          pinMeta = pr.rows[0] ?? null;
+        }
         const r = await c.query<{ id: string }>(
-          `INSERT INTO registry.offices (node_id, name_en, name_hi, department_en, department_hi, address_en, address_hi, phone, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-          [b.nodeId, b.nameEn, b.nameHi, b.departmentEn, b.departmentHi, b.addressEn ?? null, b.addressHi ?? null, b.phone ?? null, auth.userId]
+          `INSERT INTO registry.offices (
+             node_id, name_en, name_hi, department_en, department_hi, address_en, address_hi, phone,
+             office_code, office_type, entity_id, department_code, ministry_name, country,
+             state_ut, division, district, city, municipality, block_name, village, pin_code,
+             latitude, longitude, official_email, parent_office_id, head_designation, operational_status, created_by
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29) RETURNING id`,
+          [
+            b.nodeId, b.nameEn, b.nameHi, b.departmentEn, b.departmentHi, b.addressEn ?? null, b.addressHi ?? null, b.phone ?? null,
+            b.officeCode ?? null, b.officeType, b.entityId ?? null, b.departmentCode ?? null, b.ministryName ?? null, b.country,
+            b.stateUt ?? pinMeta?.state_ut ?? null, b.division ?? pinMeta?.division ?? null, b.district ?? pinMeta?.district ?? null,
+            b.city ?? pinMeta?.city ?? null, b.municipality ?? pinMeta?.municipality ?? null, b.blockName ?? pinMeta?.block_name ?? null,
+            b.village ?? null, b.pinCode ?? null, b.latitude ?? null, b.longitude ?? null, b.officialEmail ?? null,
+            b.parentOfficeId ?? null, b.headDesignation ?? null, b.operationalStatus, auth.userId
+          ]
         );
         const newId = r.rows[0]!.id;
         await writeAudit(c, 'registry', {
           action: 'registry.office.created', actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'registry.offices', ip: req.ip,
-          scopePath: policy.pathOf(b.nodeId).join('.'), targetType: 'office', targetId: newId, decision: req.decision?.decision ?? null, detail: { nameEn: b.nameEn }
+          scopePath: policy.pathOf(b.nodeId).join('.'), targetType: 'office', targetId: newId, decision: req.decision?.decision ?? null, detail: { nameEn: b.nameEn, pinCode: b.pinCode ?? null }
         });
         return newId;
       });
@@ -183,9 +276,22 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
              name_en = coalesce($2, name_en), name_hi = coalesce($3, name_hi),
              department_en = coalesce($4, department_en), department_hi = coalesce($5, department_hi),
              address_en = coalesce($6, address_en), address_hi = coalesce($7, address_hi), phone = coalesce($8, phone),
-             active = coalesce($9, active), updated_at = now()
+             office_code = coalesce($9, office_code), office_type = coalesce($10, office_type),
+             entity_id = coalesce($11, entity_id), department_code = coalesce($12, department_code),
+             ministry_name = coalesce($13, ministry_name), country = coalesce($14, country),
+             state_ut = coalesce($15, state_ut), division = coalesce($16, division), district = coalesce($17, district),
+             city = coalesce($18, city), municipality = coalesce($19, municipality), block_name = coalesce($20, block_name),
+             village = coalesce($21, village), pin_code = coalesce($22, pin_code),
+             latitude = coalesce($23, latitude), longitude = coalesce($24, longitude),
+             official_email = coalesce($25, official_email), head_designation = coalesce($26, head_designation),
+             operational_status = coalesce($27, operational_status), updated_at = now()
            WHERE id = $1 AND active RETURNING node_id`,
-          [req.params.id, b.nameEn, b.nameHi, b.departmentEn, b.departmentHi, b.addressEn, b.addressHi, b.phone, b.active]
+          [
+            req.params.id, b.nameEn, b.nameHi, b.departmentEn, b.departmentHi, b.addressEn, b.addressHi, b.phone,
+            b.officeCode, b.officeType, b.entityId, b.departmentCode, b.ministryName, b.country, b.stateUt,
+            b.division, b.district, b.city, b.municipality, b.blockName, b.village, b.pinCode,
+            b.latitude, b.longitude, b.officialEmail, b.headDesignation, b.operationalStatus
+          ]
         );
         if (!r.rows[0]) throw new AppError('NP-REG-0001', { id: req.params.id });
         await writeAudit(c, 'registry', {
@@ -277,8 +383,8 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
       const b = req.body;
       await withTx(pools.registry, async (c) => {
         const r = await c.query(
-          'UPDATE registry.posts SET title_en = coalesce($2, title_en), title_hi = coalesce($3, title_hi), active = coalesce($4, active), updated_at = now() WHERE id = $1 AND active RETURNING id',
-          [req.params.id, b.titleEn, b.titleHi, b.active]
+          'UPDATE registry.posts SET title_en = coalesce($2, title_en), title_hi = coalesce($3, title_hi), updated_at = now() WHERE id = $1 AND active RETURNING id',
+          [req.params.id, b.titleEn, b.titleHi]
         );
         if (!r.rows[0]) throw new AppError('NP-REG-0002', { id: req.params.id });
         await writeAudit(c, 'registry', {
@@ -319,10 +425,12 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
       const auth = authOf(req);
       const b = req.body;
       const id = await withTx(pools.registry, async (c) => {
+        const post = await c.query('SELECT 1 FROM registry.posts WHERE id = $1 AND active FOR UPDATE', [req.params.id]);
+        if (!post.rowCount) throw new AppError('NP-REG-0002', { id: req.params.id });
         const open = await c.query('SELECT 1 FROM registry.post_holders WHERE post_id = $1 AND assigned_to IS NULL', [req.params.id]);
         if (open.rowCount) throw new AppError('NP-REG-0006', { postId: req.params.id });
-        const u = await c.query('SELECT 1 FROM iam.users WHERE id = $1', [b.userId]);
-        if (!u.rowCount) throw new AppError('NP-USER-0002', { userId: b.userId });
+        const u = await c.query<{ status: string }>('SELECT status FROM iam.users WHERE id = $1', [b.userId]);
+        if (!u.rows[0] || u.rows[0].status !== 'ACTIVE') throw new AppError('NP-USER-0002', { userId: b.userId });
         const r = await c.query<{ id: string }>(
           'INSERT INTO registry.post_holders (post_id, user_id, assigned_from, created_by) VALUES ($1, $2, coalesce($3, CURRENT_DATE), $4) RETURNING id',
           [req.params.id, b.userId, b.assignedFrom ?? null, auth.userId]
@@ -345,7 +453,7 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
     async (req) => {
       const auth = authOf(req);
       await withTx(pools.registry, async (c) => {
-        const r = await c.query('UPDATE registry.post_holders SET assigned_to = CURRENT_DATE WHERE post_id = $1 AND assigned_to IS NULL RETURNING id', [req.params.id]);
+        const r = await c.query('UPDATE registry.post_holders SET assigned_to = GREATEST(assigned_from, CURRENT_DATE) WHERE post_id = $1 AND assigned_to IS NULL RETURNING id', [req.params.id]);
         if (!r.rows[0]) throw new AppError('NP-REG-0002', { reason: 'post has no current holder', id: req.params.id });
         await writeAudit(c, 'registry', {
           action: 'registry.post.holder_ended', actorId: auth.userId, actorRoles: rolesOf(req), featureCode: 'registry.posts', ip: req.ip,
@@ -371,10 +479,12 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
         designated_officer_post_id: string | null; first_appeal_officer_post_id: string | null;
         second_appellate_authority_en: string | null; second_appellate_authority_hi: string | null;
         sla_days: number; source_act_en: string; source_act_hi: string; is_notified: boolean; active: boolean; entity_id: string | null;
+        source_act_verified: boolean; is_demo: boolean;
       }>(
         pools.registry,
         `SELECT id, node_id, code, name_en, name_hi, department_en, department_hi, designated_officer_post_id, first_appeal_officer_post_id,
-                second_appellate_authority_en, second_appellate_authority_hi, sla_days, source_act_en, source_act_hi, is_notified, active, entity_id
+                second_appellate_authority_en, second_appellate_authority_hi, sla_days, source_act_en, source_act_hi, is_notified, active, entity_id,
+                source_act_verified, is_demo
            FROM registry.services WHERE node_id = ANY($1::text[]) AND active ORDER BY name_en LIMIT 2000`,
         [subtree]
       );
@@ -383,7 +493,10 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
           id: r.id, nodeId: r.node_id, code: r.code, nameEn: r.name_en, nameHi: r.name_hi, departmentEn: r.department_en, departmentHi: r.department_hi,
           designatedOfficerPostId: r.designated_officer_post_id, firstAppealOfficerPostId: r.first_appeal_officer_post_id,
           secondAppellateAuthorityEn: r.second_appellate_authority_en, secondAppellateAuthorityHi: r.second_appellate_authority_hi,
-          slaDays: r.sla_days, sourceActEn: r.source_act_en, sourceActHi: r.source_act_hi, isNotified: r.is_notified, active: r.active, entityId: r.entity_id
+          slaDays: r.sla_days, sourceActEn: r.source_act_en, sourceActHi: r.source_act_hi, isNotified: r.is_notified, active: r.active, entityId: r.entity_id,
+          // sourceActVerified false means no statutory deadline may be asserted for this
+          // service; isDemo means the row itself is demonstration data (see 0055).
+          sourceActVerified: r.source_act_verified, isDemo: r.is_demo
         }))
       };
     }
@@ -402,14 +515,23 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
           const e = await c.query('SELECT 1 FROM org.entities WHERE id = $1 AND active', [b.entityId]);
           if (!e.rowCount) throw new AppError('NP-ORG-0001', { id: b.entityId });
         }
+        for (const postId of [b.designatedOfficerPostId, b.firstAppealOfficerPostId]) {
+          if (!postId) continue;
+          const p = await c.query('SELECT 1 FROM registry.posts WHERE id = $1 AND active', [postId]);
+          if (!p.rowCount) throw new AppError('NP-REG-0002', { id: postId });
+        }
         const r = await c.query<{ id: string }>(
           `INSERT INTO registry.services (node_id, code, name_en, name_hi, department_en, department_hi, designated_officer_post_id,
-                                           first_appeal_officer_post_id, second_appellate_authority_en, second_appellate_authority_hi, sla_days, is_notified, entity_id, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING id`,
+                                           first_appeal_officer_post_id, second_appellate_authority_en, second_appellate_authority_hi, sla_days, is_notified, entity_id, created_by,
+                                           source_act_en, source_act_hi, source_act_verified)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING id`,
           [
             b.nodeId, b.code, b.nameEn, b.nameHi, b.departmentEn, b.departmentHi, b.designatedOfficerPostId ?? null,
             b.firstAppealOfficerPostId ?? null, b.secondAppellateAuthorityEn ?? null, b.secondAppellateAuthorityHi ?? null, b.slaDays, b.isNotified ?? true,
-            b.entityId ?? null, auth.userId
+            b.entityId ?? null, auth.userId,
+            b.sourceActEn ?? UNVERIFIED_ACT.en, b.sourceActHi ?? UNVERIFIED_ACT.hi,
+            // Only a caller that supplied the Act may mark it verified.
+            (b.sourceActVerified ?? false) && b.sourceActEn !== undefined && b.sourceActHi !== undefined
           ]
         );
         const newId = r.rows[0]!.id;
@@ -436,17 +558,22 @@ export function registerRegistryRoutes(app: App, deps: AppDeps): void {
           const e = await c.query('SELECT 1 FROM org.entities WHERE id = $1 AND active', [b.entityId]);
           if (!e.rowCount) throw new AppError('NP-ORG-0001', { id: b.entityId });
         }
+        for (const postId of [b.designatedOfficerPostId, b.firstAppealOfficerPostId]) {
+          if (!postId) continue;
+          const p = await c.query('SELECT 1 FROM registry.posts WHERE id = $1 AND active', [postId]);
+          if (!p.rowCount) throw new AppError('NP-REG-0002', { id: postId });
+        }
         const r = await c.query(
           `UPDATE registry.services SET
              name_en = coalesce($2, name_en), name_hi = coalesce($3, name_hi),
              department_en = coalesce($4, department_en), department_hi = coalesce($5, department_hi),
              designated_officer_post_id = coalesce($6, designated_officer_post_id), first_appeal_officer_post_id = coalesce($7, first_appeal_officer_post_id),
              second_appellate_authority_en = coalesce($8, second_appellate_authority_en), second_appellate_authority_hi = coalesce($9, second_appellate_authority_hi),
-             is_notified = coalesce($10, is_notified), active = coalesce($11, active), entity_id = coalesce($12, entity_id), updated_at = now()
+             is_notified = coalesce($10, is_notified), entity_id = coalesce($11, entity_id), updated_at = now()
            WHERE id = $1 AND active RETURNING node_id`,
           [
             req.params.id, b.nameEn, b.nameHi, b.departmentEn, b.departmentHi, b.designatedOfficerPostId, b.firstAppealOfficerPostId,
-            b.secondAppellateAuthorityEn, b.secondAppellateAuthorityHi, b.isNotified, b.active, b.entityId
+            b.secondAppellateAuthorityEn, b.secondAppellateAuthorityHi, b.isNotified, b.entityId
           ]
         );
         if (!r.rows[0]) throw new AppError('NP-REG-0003', { id: req.params.id });

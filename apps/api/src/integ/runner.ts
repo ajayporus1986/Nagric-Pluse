@@ -64,8 +64,10 @@ export async function runConnector(pool: pg.Pool, c: Connector, trigger: 'SCHEDU
       }
       partial ||= Boolean(b.partial);
       const done = !b.cursorAfter || b.cursorAfter === cursor;
-      cursor = b.cursorAfter;
-      await pool.query(`INSERT INTO integ.cursors (connector, cursor) VALUES ($1, $2) ON CONFLICT (connector) DO UPDATE SET cursor = $2, updated_at = now()`, [c.code, cursor]);
+      if (b.cursorAfter) {
+        cursor = b.cursorAfter;
+        await pool.query(`INSERT INTO integ.cursors (connector, cursor) VALUES ($1, $2) ON CONFLICT (connector) DO UPDATE SET cursor = $2, updated_at = now()`, [c.code, cursor]);
+      }
       if (done) break;
     }
     await pool.query(`UPDATE integ.runs SET finished_at = now(), status = $2, fetched = $3, inserted = $4, changed = $5, cursor_after = $6 WHERE id = $1`,

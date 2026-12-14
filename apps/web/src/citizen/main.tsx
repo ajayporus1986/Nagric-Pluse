@@ -15,7 +15,7 @@ createRoot(root).render(
   </StrictMode>
 );
 
-// Offline shell only: the service worker caches the app's own files, never API responses.
-if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+// Offline shell only: the service worker caches /citizen/ app shell files, never API responses.
+if ('serviceWorker' in navigator && location.pathname.startsWith('/citizen') && (location.protocol === 'https:' || location.hostname === 'localhost')) {
   navigator.serviceWorker.register('/citizen/sw.js', { scope: '/citizen/' }).catch(() => undefined);
 }
