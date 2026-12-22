@@ -16,7 +16,7 @@
     "lgd:sync": "node --env-file-if-exists=../../.env dist/scripts/lgd-sync.js"
   },
   "dependencies": {
-    "@fastify/cookie": "^11.0.2",
+    "@fastify/cookie": "^11.1.6",
     "@fastify/helmet": "^13.0.1",
     "@np/policy": "workspace:*",
     "@np/shared": "workspace:*",
